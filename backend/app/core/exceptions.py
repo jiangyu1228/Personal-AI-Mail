@@ -1,0 +1,76 @@
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from app.core.middleware import get_request_id
+
+
+class AppError(Exception):
+    """业务与系统基础异常类，用于统一输出结构化错误响应。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "internal_error",
+        status_code: int = 500,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status_code = status_code
+        self.details = details
+
+
+class AuthenticationError(AppError):
+    """身份认证失败异常（401）。"""
+
+    def __init__(self, message: str = "认证失败", code: str = "unauthorized") -> None:
+        super().__init__(message, code=code, status_code=401)
+
+
+class PermissionDeniedError(AppError):
+    """权限不足或工作区越权异常（403）。"""
+
+    def __init__(self, message: str = "无权访问目标资源", code: str = "forbidden") -> None:
+        super().__init__(message, code=code, status_code=403)
+
+
+class NotFoundError(AppError):
+    """资源不存在异常（404）。"""
+
+    def __init__(self, message: str = "资源不存在", code: str = "not_found") -> None:
+        super().__init__(message, code=code, status_code=404)
+
+
+class ConflictError(AppError):
+    """状态冲突或幂等重复异常（409）。"""
+
+    def __init__(self, message: str = "操作状态冲突", code: str = "conflict") -> None:
+        super().__init__(message, code=code, status_code=409)
+
+
+class ExternalServiceError(AppError):
+    """外部依赖（QQ IMAP/SMTP、云端 LLM）调用失败异常（502）。"""
+
+    def __init__(
+        self, message: str = "外部服务调用失败", code: str = "external_service_error"
+    ) -> None:
+        super().__init__(message, code=code, status_code=502)
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    """向 FastAPI 应用注册全局异常处理器，统一错误响应格式。"""
+
+    @app.exception_handler(AppError)
+    async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
+        error_body: dict[str, Any] = {
+            "code": exc.code,
+            "message": exc.message,
+            "request_id": get_request_id(),
+        }
+        if exc.details is not None:
+            error_body["details"] = exc.details
+        return JSONResponse(status_code=exc.status_code, content={"error": error_body})

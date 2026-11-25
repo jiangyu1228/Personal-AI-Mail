@@ -1,0 +1,53 @@
+# Personal AI Mail OS 开发进度跟踪
+
+> 参考基线：[`docs/engineering-design-v0.2.md`](./engineering-design-v0.2.md) ｜ 工程约束：[`docs/architecture-constraints.md`](./architecture-constraints.md)
+
+---
+
+## 里程碑总览
+
+| 阶段 | 目标 | 状态 | 完成日期 |
+| :--- | :--- | :--- | :--- |
+| **M0** | 工程底座与存储就绪（Compose、数据库迁移、JWT 鉴权、LocalDiskStorage、CLI） | **已完成** | 2026-11-25 |
+| **M1** | QQ 邮箱同步引擎与纯文本收件箱（账号绑定、IMAP 倒序分批、MIME 解析、Next.js 收件箱） | **未开始** | - |
+| **M2** | 云端 AI 自动整理与敏感拦截（拦截规则、OpenAI 兼容接口结构化输出、自动流水线、Web AI 视图） | **未开始** | - |
+| **M3** | SMTP 发信与人工审批闭环（AI 拟稿、审批状态机幂等、QQ SMTP 执行、发送前二次确认弹窗） | **未开始** | - |
+
+---
+
+## 详细节点检查表
+
+### M0：工程底座与存储就绪
+- [x] 同步设计文档 [`docs/engineering-design-v0.2.md`](./engineering-design-v0.2.md) 与工程约束 [`docs/architecture-constraints.md`](./architecture-constraints.md)
+- [x] 编写 [`compose.yaml`](../compose.yaml)（PostgreSQL 17 + Redis 7 + FastAPI）、[`.env.example`](../.env.example)、[`.gitignore`](../.gitignore)
+- [x] 搭建 `backend/app/core/`（配置、bcrypt/JWT/Fernet 安全模块、SQLAlchemy 2.0 会话、统一异常 `AppError`、`X-Request-Id` 中间件、增强日志脱敏）
+- [x] 优化模块结构：新增 `router_registry.py`、`shared/` 共享常量及 `ai/`（`rules/`、`llm/`、`prompts/`）子目录分层
+- [x] 定义 M0~M3 核心数据模型（14 张表）与初始 Alembic 迁移 [`0001_initial_core_tables.py`](../backend/alembic/versions/0001_initial_core_tables.py)
+- [x] 实现 JWT 鉴权与工作区隔离依赖（`POST /auth/token`、`/auth/refresh`、`GET /auth/me`、`GET /auth/workspace`）
+- [x] 实现 `StorageBackend` 与 `LocalDiskStorage`（zstd 压缩、原子写、SHA-256 校验、路径穿越防护）
+- [x] 实现 `init-owner` CLI 初始化命令
+- [x] 通过单元测试（`pytest` 7/7）、`alembic upgrade head --sql` 与 `docker compose config --quiet`
+
+### M1：QQ 邮箱同步引擎与纯文本收件箱
+- [ ] 实现 `POST /accounts/imap`（QQ 16 位授权码加密存储 + 登录连通性验证）与断开接口
+- [ ] 抽象 `MailProvider` 并实现 `QQImapProvider`（`imap.qq.com:993`、Modified UTF-7 文件夹解码、近 3 个月筛选）
+- [ ] 实现倒序分批同步引擎（`BODY.PEEK[]`、每批 20~50 封、断点续传 `resume_state`、`UIDNEXT` 增量轮询与 APScheduler 调度）
+- [ ] 实现 MIME 解析落盘（`.eml` zstd 存盘、`UTF-8/GBK` 乱码容错、附件分离与 SHA-256 去重）
+- [ ] 初始化 `frontend/apps/web`（Next.js + Tailwind + shadcn/ui），实现登录、账号绑定、收件箱列表、纯文本详情、附件下载与手动同步
+
+### M2：云端 AI 自动整理与敏感拦截
+- [ ] 实现 `ai_filter_rules` CRUD 与本地前置拦截器（发件人、域名、关键词）
+- [ ] 封装统一 OpenAI 兼容接口客户端，结构化输出固定 6 类标签 + 一句话摘要 + 待办清单
+- [ ] 接入同步后自动分析流水线与“重新分析”接口
+- [ ] 前端增加分类筛选、摘要/待办展示、拦截标识与 AI 规则配置页
+
+### M3：SMTP 发信与人工审批闭环
+- [ ] 实现 AI 辅助拟稿接口（结合上下文生成草稿，不直接发送）
+- [ ] 实现 `approvals` 状态机（`pending -> approved -> executed` / `rejected`）与 `idempotency_key` 防重
+- [ ] 实现 `QQSmtpProvider`（`smtp.qq.com:465` SSL、MIME 组装与 `In-Reply-To` 线程保持）
+- [ ] 前端实现回复编辑器与发送前人工二次确认弹窗
+
+---
+
+## 更新记录
+- **2026-11-25**：完成 M0 工程底座搭建与验证，创建开发进度文档。

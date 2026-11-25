@@ -1,0 +1,84 @@
+# Personal AI Mail OS
+
+面向个人的智能邮箱助手（MVP v0.2）：优先聚焦 **QQ 邮箱（IMAP / SMTP 16 位授权码）** 增量同步、**云端 LLM 自动整理（分类 / 摘要 / 待办）与敏感前置拦截**，以及 **发信/删信人工审批闭环**。
+
+## 核心特性（规划与基线）
+
+- **QQ 邮箱同步引擎**：基于 `imapclient`（993 SSL）使用 `BODY.PEEK[]` 倒序分批拉取近 3 个月邮件（不改服务器已读状态），支持断点续传与 `UIDNEXT` 增量同步；原始 `.eml` 默认以 zstd 压缩保存至本地存储并校验 SHA-256。
+- **AI 出站前置拦截**：在组装 Prompt 发往云端 OpenAI 兼容模型（DeepSeek / 通义千问 / OpenAI 等）前，先经过本地规则引擎（发件人、域名黑名单、敏感关键词），命中规则的邮件标记为 `blocked_by_rule` 且不出站；首期不自动上传附件二进制给模型。
+- **高危操作人工审批闭环**：AI 拟稿或手动回复仅写入 `approvals` 待审批状态，前端弹窗二次确认后才通过 QQ SMTP（465 SSL）真实发送，并绑定幂等键防重。
+- **多租户隔离底座**：所有业务数据表均包含 `workspace_id` 隔离外键与 UTC `timestamptz`，后端通过 JWT 与服务端工作区依赖强校验。
+
+## 技术栈
+
+- **后端**：Python 3.11+、FastAPI、SQLAlchemy 2.0、Alembic、PostgreSQL 17、Redis 7、APScheduler、`zstandard`、`cryptography`（Fernet）
+- **前端**：Next.js（App Router）+ TypeScript + Tailwind CSS + shadcn/ui（计划于 M1 初始化）
+- **外部协议与模型**：QQ 邮箱 IMAP/SMTP（16 位授权码）、统一 OpenAI 兼容接口
+
+## 目录结构
+
+```text
+.
+├── AGENTS.md                       # 项目协作与 Git 工作流规范
+├── compose.yaml                    # PostgreSQL 17 + Redis 7 + FastAPI 编排
+├── .env.example                    # 环境变量配置模板（真实 .env 不提交）
+├── docs/
+│   ├── engineering-design-v0.2.md  # 基线工程设计与节点分工
+│   ├── architecture-constraints.md # 技术选型、安全红线与工程约束
+│   └── development-progress.md     # 开发进度与检查表
+├── backend/
+│   ├── alembic/                    # 数据库迁移脚本
+│   ├── app/
+│   │   ├── core/                   # 配置、安全加密、数据库、统一异常、中间件、日志脱敏
+│   │   ├── auth/                   # JWT 登录、刷新与工作区鉴权依赖
+│   │   ├── models/                 # SQLAlchemy 2.0 核心业务模型（集中导出）
+│   │   ├── storage/                # StorageBackend 抽象与 LocalDiskStorage
+│   │   ├── shared/                 # 跨模块共享常量与枚举
+│   │   ├── ai/                     # AI 领域（rules / llm / prompts，M2 实现）
+│   │   ├── router_registry.py      # 集中路由注册
+│   │   ├── cli.py                  # 初始化 owner 账号 CLI
+│   │   └── main.py                 # FastAPI 应用入口
+│   └── tests/                      # 单元测试（Mock 外部网络）
+└── frontend/
+    └── apps/web/                   # Next.js Web 应用目录（M1 初始化）
+```
+
+## 快速开始（M0 后端底座）
+
+### 1. 配置环境变量
+
+```powershell
+Copy-Item .env.example .env
+```
+
+> 请按需修改 `.env` 中的 `JWT_SECRET_KEY`、`CREDENTIALS_MASTER_KEY`（可用 `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` 生成）以及数据库密码。
+
+### 2. 启动容器服务
+
+```powershell
+docker compose up -d --build
+```
+
+### 3. 执行数据库迁移并初始化 Owner 账号
+
+```powershell
+docker compose exec backend alembic upgrade head
+docker compose exec backend python -m app.cli init-owner --email your@qq.com --password YourPassword123!
+```
+
+启动后可访问：
+- 健康检查：`http://localhost:8000/health`
+- Swagger 接口文档：`http://localhost:8000/docs`
+
+### 4. 本地运行后端测试
+
+```powershell
+backend\.venv\Scripts\pytest.exe -v
+```
+
+## 相关文档
+
+- 工程设计基线：[`docs/engineering-design-v0.2.md`](docs/engineering-design-v0.2.md)
+- 工程约束与架构规范：[`docs/architecture-constraints.md`](docs/architecture-constraints.md)
+- 开发进度跟踪：[`docs/development-progress.md`](docs/development-progress.md)
+- 项目协作规则：[`AGENTS.md`](AGENTS.md)

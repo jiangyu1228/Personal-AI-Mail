@@ -1,0 +1,37 @@
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables or .env file."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "Personal AI Mail OS"
+    app_env: str = "development"
+    debug: bool = True
+
+    database_url: str = "postgresql+psycopg://mailos:mailos_dev_password@localhost:5432/mailos"
+    redis_url: str = "redis://localhost:6379/0"
+
+    jwt_secret_key: str = "change-me-in-production-use-at-least-32-chars-secret"
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 30
+    refresh_token_expire_days: int = 7
+
+    credentials_master_key: str = "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
+    credentials_key_version: int = 1
+
+    storage_base_dir: Path = Path("./data/storage")
+    log_file: Path | None = None
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
