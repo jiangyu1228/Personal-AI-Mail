@@ -46,7 +46,10 @@ def trigger_account_sync_endpoint(
         requested_mode=mode,
     )
     run_id = sync_run.id
-    # 释放当前请求会话中的挂起事务，避免与短事务工厂锁冲突
+    initial_out = SyncRunOut.model_validate(sync_run)
+    # 彻底结束请求级会话中的挂起事务并清空本地 Identity Map，避免 idle in transaction 与陈旧缓存
+    if db.in_transaction():
+        db.commit()
     db.expunge_all()
 
     if background:
@@ -59,7 +62,7 @@ def trigger_account_sync_endpoint(
             storage=storage,
             batch_size=batch_size,
         )
-        return SyncRunOut.model_validate(sync_run)
+        return initial_out
 
     execute_sync_run(
         run_id=run_id,

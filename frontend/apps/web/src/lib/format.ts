@@ -44,3 +44,26 @@ export function parseFilenameFromDisposition(
   const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
   return plainMatch?.[1]?.trim() || fallback;
 }
+
+/**
+ * 判断同步任务是否已进入终态（已完成或失败中断）。
+ */
+export function isTerminalSyncStatus(status: string | null | undefined): boolean {
+  return status === "completed" || status === "failed";
+}
+
+/**
+ * 最新异步请求序号门控，防止连续点击切换邮件详情时旧响应覆盖新响应。
+ */
+export class LatestRequestGate {
+  private seq = 0;
+
+  next(): number {
+    this.seq += 1;
+    return this.seq;
+  }
+
+  isLatest(ticket: number): boolean {
+    return ticket === this.seq;
+  }
+}

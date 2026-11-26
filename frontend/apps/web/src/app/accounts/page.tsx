@@ -28,7 +28,7 @@ import {
   type EmailAccountItem,
   type SyncRunItem,
 } from "@/lib/api-client";
-import { formatMailDate } from "@/lib/format";
+import { formatMailDate, isTerminalSyncStatus } from "@/lib/format";
 
 export default function AccountsPage() {
   const router = useRouter();
@@ -77,7 +77,8 @@ export default function AccountsPage() {
       try {
         const updated = await apiClient.getSyncRun(activeRun.id);
         setActiveRun(updated);
-        if (updated.status === "completed" || updated.status === "failed") {
+        if (isTerminalSyncStatus(updated.status)) {
+          window.clearInterval(timer);
           void loadAccounts();
         }
       } catch {

@@ -26,6 +26,11 @@ def _make_snippet(body_text: str, max_len: int = 140) -> str:
     return compact[:max_len] + "…"
 
 
+def _escape_like_pattern(raw: str) -> str:
+    """转义 LIKE / ILIKE 模式中的反斜杠与通配符（% 和 _）。"""
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def list_mail_messages(
     db: Session,
     *,
@@ -52,12 +57,13 @@ def list_mail_messages(
     if is_starred is not None:
         filters.append(MailMessage.is_starred.is_(is_starred))
     if query and query.strip():
-        kw = f"%{query.strip()}%"
+        escaped = _escape_like_pattern(query.strip())
+        kw = f"%{escaped}%"
         filters.append(
             or_(
-                MailMessage.subject.ilike(kw),
-                MailMessage.sender.ilike(kw),
-                MailMessage.body_text.ilike(kw),
+                MailMessage.subject.ilike(kw, escape="\\"),
+                MailMessage.sender.ilike(kw, escape="\\"),
+                MailMessage.body_text.ilike(kw, escape="\\"),
             )
         )
 
