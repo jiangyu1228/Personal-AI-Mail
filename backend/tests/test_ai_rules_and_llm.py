@@ -48,6 +48,47 @@ def test_extract_sender_email_and_domain_with_display_name():
     assert extract_sender_domain(sender) == "mail.cmbchina.com"
 
 
+def test_filter_rules_handles_comma_in_display_name():
+    """Critical 回归：展示名含英文逗号（如 'Amazon.com, Inc. <a@amazon.com>'）不得绕过黑名单。"""
+    sender_rule_id = uuid.uuid4()
+    domain_rule_id = uuid.uuid4()
+    sender_header = "Amazon.com, Inc. <auto-confirm@amazon.com>"
+    assert extract_sender_email(sender_header) == "auto-confirm@amazon.com"
+    assert extract_sender_domain(sender_header) == "amazon.com"
+
+    res_sender = evaluate_filter_rules(
+        sender=sender_header,
+        subject="Order Confirmed",
+        body_text="Your order has shipped.",
+        rules=[
+            RuleCandidate(
+                id=sender_rule_id,
+                rule_type="sender_blacklist",
+                pattern="auto-confirm@amazon.com",
+                is_enabled=True,
+            )
+        ],
+    )
+    assert res_sender.blocked is True
+    assert res_sender.rule_id == sender_rule_id
+
+    res_domain = evaluate_filter_rules(
+        sender="Bank, China <bill@mail.cmbchina.com>",
+        subject="对账单",
+        body_text="明细",
+        rules=[
+            RuleCandidate(
+                id=domain_rule_id,
+                rule_type="domain_blacklist",
+                pattern="cmbchina.com",
+                is_enabled=True,
+            )
+        ],
+    )
+    assert res_domain.blocked is True
+    assert res_domain.rule_id == domain_rule_id
+
+
 def test_filter_rules_domain_matches_subdomain_and_exact():
     """domain_blacklist 应同时命中主域名与子域名，且忽略大小写和前导符号。"""
     rule_id = uuid.uuid4()

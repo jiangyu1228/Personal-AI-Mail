@@ -432,6 +432,17 @@ def test_post_sync_auto_analysis_callback_isolated_on_llm_failure(tmp_path):
             ]
 
     failing_llm = SpyLLMClient(fail=True)
+    lock_was_released_in_callback = False
+
+    def _callback(w_id: uuid.UUID, ids: list[uuid.UUID]) -> None:
+        nonlocal lock_was_released_in_callback
+        from app.sync.service import _get_account_lock
+
+        lock_was_released_in_callback = not _get_account_lock(acc_id).locked()
+        analyze_messages_batch(
+            SF, workspace_id=w_id, message_ids=ids, llm_client=failing_llm
+        )
+
     execute_sync_run(
         run_id=run_id,
         requested_mode="auto",
@@ -439,11 +450,10 @@ def test_post_sync_auto_analysis_callback_isolated_on_llm_failure(tmp_path):
         provider_builder=lambda *_: OneMailProvider(),
         storage=LocalDiskStorage(tmp_path),
         batch_size=10,
-        on_messages_saved=lambda w_id, ids: analyze_messages_batch(
-            SF, workspace_id=w_id, message_ids=ids, llm_client=failing_llm
-        ),
+        on_messages_saved=_callback,
     )
 
+    assert lock_was_released_in_callback is True
     with SF() as db:
         run_after = db.get(SyncRun, run_id)
         assert run_after is not None
@@ -452,5 +462,42 @@ def test_post_sync_auto_analysis_callback_isolated_on_llm_failure(tmp_path):
         assert analysis is not None
         assert analysis.status == "failed"
     assert len(failing_llm.calls) == 1
+
+
+def test_analyze_pending_respects_account_ai_enabled_flag(ai_env):
+    """Important 回归：关闭 ai_enabled 的邮箱账号不得被 /ai/analyze-pending 静默送往云端。"""
+    client, session_factory, spy_llm, ws_id, _ = ai_env
+    headers = _auth_headers(client)
+
+    with session_factory() as db:
+        disabled_acc = EmailAccount(
+            workspace_id=ws_id,
+            provider="imap_qq",
+            email_address="noai@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=False,
+        )
+        db.add(disabled_acc)
+        db.commit()
+        disabled_acc_id = disabled_acc.id
+
+    _seed_message(
+        session_factory,
+        workspace_id=ws_id,
+        account_id=disabled_acc_id,
+        sender="friend@example.com",
+        subject="私密信件",
+        body_text="不希望被 AI 分析",
+        remote_key="INBOX:1:401",
+    )
+
+    r_batch = client.post(
+        "/ai/analyze-pending?include_failed=true&background=false",
+        headers=headers,
+    )
+    assert r_batch.status_code == 200
+    assert r_batch.json()["queued_count"] == 0
+    assert len(spy_llm.calls) == 0
 
 

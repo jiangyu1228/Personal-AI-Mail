@@ -159,6 +159,7 @@ def execute_sync_run(
                 db.commit()
         return
 
+    post_sync_ai_ids: list[uuid.UUID] = []
     try:
         # 阶段 1：短事务读取凭据与启用同步的文件夹，并标记 running
         with session_factory() as db:
@@ -559,22 +560,14 @@ def execute_sync_run(
             total_planned,
         )
 
-        # 阶段 6：同步已标记 completed 后，按需触发新入库邮件的 AI 自动分析（异常隔离不影响同步结果）
+        # 仅记录待分析 ID，等 finally 释放 account_lock 后再执行阶段 6，避免 AI 批跑阻塞后续同步
         if (
             account_ai_enabled
             and newly_saved_message_ids
             and on_messages_saved is not None
             and get_settings().ai_auto_analyze_after_sync
         ):
-            try:
-                on_messages_saved(workspace_id, newly_saved_message_ids)
-            except Exception as ai_exc:
-                logger.warning(
-                    "Post-sync AI analysis callback failed run_id=%s account_id=%s err=%s",
-                    run_id,
-                    account_id,
-                    type(ai_exc).__name__,
-                )
+            post_sync_ai_ids = list(newly_saved_message_ids)
 
     except Exception as exc:
         err_code = getattr(exc, "code", "sync_unexpected_error")
@@ -593,3 +586,15 @@ def execute_sync_run(
                 db.commit()
     finally:
         account_lock.release()
+
+    # 阶段 6：在释放同步账号锁后触发新入库邮件的 AI 自动分析（异常隔离不影响同步结果）
+    if post_sync_ai_ids and on_messages_saved is not None:
+        try:
+            on_messages_saved(workspace_id, post_sync_ai_ids)
+        except Exception as ai_exc:
+            logger.warning(
+                "Post-sync AI analysis callback failed run_id=%s account_id=%s err=%s",
+                run_id,
+                account_id,
+                type(ai_exc).__name__,
+            )

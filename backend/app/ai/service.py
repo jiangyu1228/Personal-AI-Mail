@@ -12,6 +12,7 @@ import logging
 import uuid
 
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.ai.llm.client import LLMClient
@@ -19,7 +20,7 @@ from app.ai.rules.matcher import RuleCandidate, evaluate_filter_rules
 from app.ai.schemas import AIFilterRuleCreate, AIFilterRuleUpdate
 from app.core.exceptions import NotFoundError
 from app.models.ai_approval import AIAnalysis, AIFilterRule
-from app.models.identity import utc_now
+from app.models.identity import EmailAccount, utc_now
 from app.models.mail import MailMessage
 from app.shared.constants import DEFAULT_AI_FILTER_RULES
 
@@ -154,7 +155,7 @@ def list_pending_message_ids(
     include_failed: bool = False,
     limit: int = 50,
 ) -> list[uuid.UUID]:
-    """查询工作区内尚未完成分析（或失败待补跑）的邮件 ID 列表。"""
+    """查询工作区内开启 AI 的账号下尚未完成分析（或失败待补跑）的邮件 ID 列表。"""
     safe_limit = max(1, min(limit, 200))
     status_cond = (
         or_(AIAnalysis.id.is_(None), AIAnalysis.status.in_(("pending", "failed")))
@@ -163,6 +164,11 @@ def list_pending_message_ids(
     )
     stmt = (
         select(MailMessage.id)
+        .join(
+            EmailAccount,
+            (EmailAccount.id == MailMessage.account_id)
+            & (EmailAccount.workspace_id == workspace_id),
+        )
         .outerjoin(
             AIAnalysis,
             (AIAnalysis.message_id == MailMessage.id)
@@ -170,6 +176,7 @@ def list_pending_message_ids(
         )
         .where(
             MailMessage.workspace_id == workspace_id,
+            EmailAccount.ai_enabled.is_(True),
             status_cond,
         )
         .order_by(MailMessage.received_at.desc())
@@ -189,6 +196,7 @@ def _upsert_analysis(
     action_items: list[dict[str, str | None]],
     model_name: str | None,
 ) -> AIAnalysis:
+    """幂等写入或更新单封邮件的分析结果（并发插入冲突时自动回滚转为更新）。"""
     record = db.scalar(
         select(AIAnalysis).where(
             AIAnalysis.message_id == message_id,
@@ -209,6 +217,27 @@ def _upsert_analysis(
             updated_at=now,
         )
         db.add(record)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            existing = db.scalar(
+                select(AIAnalysis).where(
+                    AIAnalysis.message_id == message_id,
+                    AIAnalysis.workspace_id == workspace_id,
+                )
+            )
+            if existing is None:
+                raise
+            existing.category = category
+            existing.summary = summary
+            existing.action_items = action_items
+            existing.model_name = model_name
+            existing.status = status
+            existing.updated_at = now
+            db.commit()
+            db.refresh(existing)
+            return existing
     else:
         record.category = category
         record.summary = summary
@@ -216,8 +245,8 @@ def _upsert_analysis(
         record.model_name = model_name
         record.status = status
         record.updated_at = now
+        db.commit()
 
-    db.commit()
     db.refresh(record)
     return record
 

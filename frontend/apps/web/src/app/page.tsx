@@ -78,15 +78,24 @@ export default function InboxHomePage() {
   );
   const [detail, setDetail] = useState<MailMessageDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [reanalyzing, setReanalyzing] = useState(false);
+  const [reanalyzingMessageId, setReanalyzingMessageId] = useState<
+    string | null
+  >(null);
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
 
   const [activeRun, setActiveRun] = useState<SyncRunItem | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const listGateRef = useRef(new LatestRequestGate());
   const detailGateRef = useRef(new LatestRequestGate());
+  const selectedMessageIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    selectedMessageIdRef.current = selectedMessageId;
+  }, [selectedMessageId]);
 
   const loadMessages = useCallback(async () => {
+    const ticket = listGateRef.current.next();
     setLoadingList(true);
     setBannerError(null);
     try {
@@ -101,14 +110,20 @@ export default function InboxHomePage() {
         page,
         pageSize,
       });
-      setMessages(res.items);
-      setTotal(res.total);
+      if (listGateRef.current.isLatest(ticket)) {
+        setMessages(res.items);
+        setTotal(res.total);
+      }
     } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : "加载邮件列表失败"
-      );
+      if (listGateRef.current.isLatest(ticket)) {
+        setBannerError(
+          err instanceof Error ? err.message : "加载邮件列表失败"
+        );
+      }
     } finally {
-      setLoadingList(false);
+      if (listGateRef.current.isLatest(ticket)) {
+        setLoadingList(false);
+      }
     }
   }, [selectedAccountId, quickFilter, aiFilter, appliedQuery, page]);
 
@@ -136,29 +151,45 @@ export default function InboxHomePage() {
     void loadMessages();
   }, [loadMessages]);
 
+  const activeRunId = activeRun?.id ?? null;
+  const activeRunIsRunning =
+    activeRun?.status === "pending" || activeRun?.status === "running";
+
   useEffect(() => {
-    if (
-      !activeRun ||
-      (activeRun.status !== "pending" && activeRun.status !== "running")
-    ) {
+    if (!activeRunId || !activeRunIsRunning) {
       return;
     }
+    let postAiRefreshTimer: number | null = null;
     const timer = window.setInterval(async () => {
       try {
-        const updated = await apiClient.getSyncRun(activeRun.id);
+        const updated = await apiClient.getSyncRun(activeRunId);
         setActiveRun(updated);
         if (isTerminalSyncStatus(updated.status)) {
           window.clearInterval(timer);
           void loadMessages();
           const accs = await apiClient.listAccounts();
           setAccounts(accs);
+          // 后端在同步完成后异步执行 AI 分析，若有新入库邮件则延迟补刷一次列表
+          if (
+            updated.status === "completed" &&
+            (updated.progress?.saved ?? 0) > 0
+          ) {
+            postAiRefreshTimer = window.setTimeout(() => {
+              void loadMessages();
+            }, 2500);
+          }
         }
       } catch {
         window.clearInterval(timer);
       }
     }, 1500);
-    return () => window.clearInterval(timer);
-  }, [activeRun, loadMessages]);
+    return () => {
+      window.clearInterval(timer);
+      if (postAiRefreshTimer !== null) {
+        window.clearTimeout(postAiRefreshTimer);
+      }
+    };
+  }, [activeRunId, activeRunIsRunning, loadMessages]);
 
   async function handleSelectMessage(item: MailMessageListItem) {
     const ticket = detailGateRef.current.next();
@@ -223,12 +254,13 @@ export default function InboxHomePage() {
 
   async function handleReanalyze() {
     if (!detail) return;
-    setReanalyzing(true);
+    const targetId = detail.id;
+    setReanalyzingMessageId(targetId);
     setBannerError(null);
     try {
-      const res = await apiClient.reanalyzeMessage(detail.id);
+      const res = await apiClient.reanalyzeMessage(targetId);
       setDetail((prev) =>
-        prev && prev.id === detail.id
+        prev && prev.id === targetId
           ? {
               ...prev,
               ai_category: res.category,
@@ -241,7 +273,7 @@ export default function InboxHomePage() {
       );
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === detail.id
+          m.id === targetId
             ? {
                 ...m,
                 ai_category: res.category,
@@ -251,10 +283,16 @@ export default function InboxHomePage() {
             : m
         )
       );
+      // 若当前处于特定 AI 分类/安全拦截筛选视图，重分析后可能不再匹配该筛选，需刷新列表
+      if (aiFilter !== "all") {
+        void loadMessages();
+      }
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "重新分析失败");
+      if (selectedMessageIdRef.current === targetId) {
+        setBannerError(err instanceof Error ? err.message : "重新分析失败");
+      }
     } finally {
-      setReanalyzing(false);
+      setReanalyzingMessageId((curr) => (curr === targetId ? null : curr));
     }
   }
 
@@ -898,15 +936,19 @@ export default function InboxHomePage() {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={reanalyzing}
+                        disabled={reanalyzingMessageId === detail.id}
                         onClick={() => void handleReanalyze()}
                       >
                         <RefreshCw
                           className={`h-3.5 w-3.5 ${
-                            reanalyzing ? "animate-spin" : ""
+                            reanalyzingMessageId === detail.id
+                              ? "animate-spin"
+                              : ""
                           }`}
                         />
-                        {reanalyzing ? "分析中…" : "重新分析"}
+                        {reanalyzingMessageId === detail.id
+                          ? "分析中…"
+                          : "重新分析"}
                       </Button>
                     </div>
 
