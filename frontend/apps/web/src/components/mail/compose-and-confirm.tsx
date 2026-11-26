@@ -147,12 +147,12 @@ export function SendApprovalConfirmModal(props: {
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-send-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-md"
     >
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border bg-card shadow-2xl">
-        <div className="flex items-center justify-between border-b bg-amber-50/70 px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-5 w-5 text-amber-700" />
+      <div className="glass-dialog flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl">
+        <div className="glass-alert-warn flex items-center justify-between border-x-0 border-t-0 px-5 py-3.5">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="h-5 w-5 shrink-0 text-amber-600 dark:text-amber-300" />
             <div>
               <h2
                 id="confirm-send-title"
@@ -169,7 +169,7 @@ export function SendApprovalConfirmModal(props: {
             type="button"
             onClick={() => onClose(statusMutated)}
             disabled={submittingAction !== null}
-            className="rounded-md p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
+            className="rounded-lg p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
             aria-label="关闭确认窗口"
           >
             <X className="h-4 w-4" />
@@ -180,13 +180,13 @@ export function SendApprovalConfirmModal(props: {
           {error && (
             <div
               role="alert"
-              className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700"
+              className="glass-alert-err rounded-xl px-3.5 py-2.5 text-xs"
             >
               {error}
             </div>
           )}
 
-          <div className="space-y-1.5 rounded-lg border bg-muted/30 p-3.5 text-xs">
+          <div className="glass-subcard space-y-1.5 rounded-xl p-3.5 text-xs">
             <p>
               <strong className="text-foreground">发件账号：</strong>
               {p.account_email || p.account_id || "-"}
@@ -218,7 +218,7 @@ export function SendApprovalConfirmModal(props: {
                 <Badge variant="warning">待人工确认</Badge>
               )}
             </div>
-            <div className="max-h-64 overflow-y-auto rounded-lg border bg-background p-3.5">
+            <div className="glass-subcard max-h-64 overflow-y-auto rounded-xl p-3.5">
               <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-foreground">
                 {p.body_text || "(空正文)"}
               </pre>
@@ -226,14 +226,14 @@ export function SendApprovalConfirmModal(props: {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-card px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 px-5 py-3">
           <Button
             type="button"
             variant="ghost"
             size="sm"
             disabled={!isPending || submittingAction !== null}
             onClick={() => void handleReject()}
-            className="text-red-600 hover:bg-red-50 hover:text-red-700"
+            className="text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400"
           >
             <XCircle className="h-4 w-4" />
             {submittingAction === "reject" ? "正在驳回…" : "取消并驳回"}
@@ -464,10 +464,10 @@ export function ComposeMailModal(props: {
       role="dialog"
       aria-modal="true"
       aria-labelledby="compose-mail-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-md"
     >
-      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border bg-card shadow-2xl">
-        <div className="flex items-center justify-between border-b px-5 py-3.5">
+      <div className="glass-dialog flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl">
+        <div className="flex items-center justify-between border-b border-border/50 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <PenSquare className="h-4 w-4 text-primary" />
             <h2 id="compose-mail-title" className="text-sm font-semibold">
@@ -477,7 +477,7 @@ export function ComposeMailModal(props: {
           <button
             type="button"
             onClick={() => onClose(false)}
-            className="rounded-md p-1 text-muted-foreground hover:text-foreground"
+            className="rounded-lg p-1 text-muted-foreground hover:text-foreground"
             aria-label="关闭写信窗口"
           >
             <X className="h-4 w-4" />
@@ -492,20 +492,20 @@ export function ComposeMailModal(props: {
             {error && (
               <div
                 role="alert"
-                className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700"
+                className="glass-alert-err rounded-xl px-3.5 py-2 text-xs"
               >
                 {error}
               </div>
             )}
             {draftHint && (
-              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800">
+              <div className="glass-alert-ok rounded-xl px-3.5 py-2 text-xs">
                 {draftHint}
               </div>
             )}
 
             {/* 回复模式下展示 AI 辅助拟稿工具栏 */}
             {replyToMessageId && (
-              <div className="rounded-lg border bg-primary/5 p-3 space-y-2">
+              <div className="glass-ai-card space-y-2 rounded-xl p-3">
                 <div className="flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
                     <Sparkles className="h-3.5 w-3.5 text-primary" />
@@ -518,7 +518,7 @@ export function ComposeMailModal(props: {
                     onChange={(e) => setDraftInstruction(e.target.value)}
                     placeholder="可选输入回复要点，例如：确认周五下午三点参会，并请对方提前发议程"
                     maxLength={500}
-                    className="bg-background text-xs"
+                    className="text-xs"
                   />
                   <Button
                     type="button"
@@ -542,7 +542,7 @@ export function ComposeMailModal(props: {
                   id="compose-account"
                   value={accountId}
                   onChange={(e) => setAccountId(e.target.value)}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="flex h-9 w-full rounded-xl border border-border/80 bg-white/65 px-3 py-1 text-sm shadow-sm backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-white/15 dark:bg-slate-900/55"
                   required
                 >
                   {connectedAccounts.length === 0 ? (
@@ -599,12 +599,12 @@ export function ComposeMailModal(props: {
                 disabled={drafting}
                 onChange={(e) => setBodyText(e.target.value)}
                 placeholder="在此输入邮件正文内容…"
-                className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
+                className="flex w-full rounded-xl border border-border/80 bg-white/65 px-3 py-2 text-sm shadow-sm backdrop-blur-md placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 dark:border-white/15 dark:bg-slate-900/55"
               />
             </div>
           </div>
 
-          <div className="flex items-center justify-between border-t bg-card px-5 py-3">
+          <div className="flex items-center justify-between border-t border-border/50 px-5 py-3">
             <span className="text-xs text-muted-foreground">
               点击下一步将进入人工二次确认，确认前不会触发 SMTP 发信
             </span>

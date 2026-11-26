@@ -4,24 +4,76 @@
 
 @layer base {
   :root {
-    --background: 210 20% 98%;
+    --background: 220 45% 96%;
     --foreground: 222.2 47.4% 11.2%;
     --card: 0 0% 100%;
     --card-foreground: 222.2 47.4% 11.2%;
-    --primary: 221.2 83.2% 53.3%;
+    --primary: 226 85% 55%;
     --primary-foreground: 210 40% 98%;
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-    --accent: 210 40% 94%;
-    --accent-foreground: 222.2 47.4% 11.2%;
-    --destructive: 0 84.2% 60.2%;
+    --secondary: 220 35% 93%;
+    --secondary-foreground: 222.2 47.4% 14%;
+    --muted: 220 30% 92%;
+    --muted-foreground: 215 18% 42%;
+    --accent: 224 65% 94%;
+    --accent-foreground: 226 75% 42%;
+    --destructive: 0 80% 58%;
     --destructive-foreground: 210 40% 98%;
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
-    --ring: 221.2 83.2% 53.3%;
-    --radius: 0.6rem;
+    --border: 216 32% 86%;
+    --input: 216 32% 85%;
+    --ring: 226 85% 55%;
+    --radius: 0.75rem;
+
+    --glass-island-bg: rgba(255, 255, 255, 0.58);
+    --glass-island-border: rgba(255, 255, 255, 0.82);
+    --glass-island-shadow:
+      0 18px 40px -14px rgba(15, 23, 42, 0.1),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.88);
+    --glass-subcard-bg: rgba(255, 255, 255, 0.66);
+    --glass-subcard-border: rgba(148, 163, 184, 0.28);
+    --glass-dialog-bg: rgba(255, 255, 255, 0.84);
+    --glass-ai-bg: linear-gradient(
+      135deg,
+      rgba(255, 255, 255, 0.8),
+      rgba(238, 242, 255, 0.7)
+    );
+    --glass-ai-border: rgba(99, 102, 241, 0.3);
+    --glass-primary-grad: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
+  }
+
+  .dark {
+    --background: 224 48% 6%;
+    --foreground: 213 31% 94%;
+    --card: 222 44% 11%;
+    --card-foreground: 213 31% 94%;
+    --primary: 234 86% 67%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 222 32% 16%;
+    --secondary-foreground: 213 31% 92%;
+    --muted: 222 32% 15%;
+    --muted-foreground: 215 20% 66%;
+    --accent: 232 42% 20%;
+    --accent-foreground: 228 92% 85%;
+    --destructive: 0 72% 55%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 217 26% 20%;
+    --input: 217 26% 22%;
+    --ring: 234 86% 67%;
+
+    --glass-island-bg: rgba(15, 23, 42, 0.56);
+    --glass-island-border: rgba(255, 255, 255, 0.12);
+    --glass-island-shadow:
+      0 22px 48px -14px rgba(0, 0, 0, 0.58),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.14);
+    --glass-subcard-bg: rgba(30, 41, 59, 0.52);
+    --glass-subcard-border: rgba(255, 255, 255, 0.11);
+    --glass-dialog-bg: rgba(15, 23, 42, 0.86);
+    --glass-ai-bg: linear-gradient(
+      135deg,
+      rgba(30, 41, 59, 0.72),
+      rgba(49, 46, 129, 0.38)
+    );
+    --glass-ai-border: rgba(129, 140, 248, 0.34);
+    --glass-primary-grad: linear-gradient(135deg, #6366f1 0%, #3b82f6 100%);
   }
 
   * {
@@ -29,6 +81,122 @@
   }
 
   body {
-    @apply bg-background text-foreground antialiased;
+    @apply bg-background text-foreground antialiased selection:bg-primary/20;
   }
+}
+
+@keyframes glassFloatSlow {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(18px, -16px, 0) scale(1.05);
+  }
+}
+
+@layer components {
+  .glass-canvas-bg {
+    background: linear-gradient(130deg, #dbeafe 0%, #ede9fe 46%, #cffafe 100%);
+    transition: background 280ms ease;
+  }
+
+  .dark .glass-canvas-bg {
+    background: linear-gradient(130deg, #060913 0%, #0f172a 48%, #161129 100%);
+  }
+
+  .glass-orb-1 {
+    background: rgba(59, 130, 246, 0.32);
+    animation: glassFloatSlow 12s ease-in-out infinite;
+  }
+  .dark .glass-orb-1 {
+    background: rgba(56, 189, 248, 0.24);
+  }
+
+  .glass-orb-2 {
+    background: rgba(168, 85, 247, 0.26);
+    animation: glassFloatSlow 15s ease-in-out infinite;
+    animation-delay: -5s;
+  }
+  .dark .glass-orb-2 {
+    background: rgba(139, 92, 246, 0.26);
+  }
+
+  .glass-orb-3 {
+    background: rgba(6, 182, 212, 0.22);
+    animation: glassFloatSlow 18s ease-in-out infinite;
+    animation-delay: -9s;
+  }
+  .dark .glass-orb-3 {
+    background: rgba(79, 70, 229, 0.2);
+  }
+
+  .glass-island {
+    background: var(--glass-island-bg);
+    border: 1px solid var(--glass-island-border);
+    box-shadow: var(--glass-island-shadow);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+  }
+
+  .glass-subcard {
+    background: var(--glass-subcard-bg);
+    border: 1px solid var(--glass-subcard-border);
+    backdrop-filter: blur(14px) saturate(150%);
+    -webkit-backdrop-filter: blur(14px) saturate(150%);
+  }
+
+  .glass-dialog {
+    background: var(--glass-dialog-bg);
+    border: 1px solid var(--glass-island-border);
+    box-shadow: var(--glass-island-shadow);
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+  }
+
+  .glass-ai-card {
+    background: var(--glass-ai-bg);
+    border: 1px solid var(--glass-ai-border);
+    backdrop-filter: blur(16px) saturate(160%);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+  }
+
+  .btn-primary-glow {
+    background: var(--glass-primary-grad);
+    color: #ffffff;
+    box-shadow:
+      0 6px 16px -4px rgba(59, 130, 246, 0.42),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.28);
+  }
+  .btn-primary-glow:hover {
+    filter: brightness(1.06);
+  }
+
+  .glass-alert-ok {
+    @apply border border-emerald-300/70 bg-emerald-50/80 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-200;
+  }
+
+  .glass-alert-err {
+    @apply border border-rose-300/70 bg-rose-50/85 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200;
+  }
+
+  .glass-alert-warn {
+    @apply border border-amber-300/75 bg-amber-50/80 text-amber-950 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200;
+  }
+}
+
+/* 细腻半透明滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
 }

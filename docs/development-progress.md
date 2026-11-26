@@ -50,6 +50,7 @@
 ---
 
 ## 更新记录
+- **2026-11-26**：完成 Web 前端 **悬浮玻璃拟态 v2（Floating Glass）光暗双模式** 全局视觉升级（全局动态弥散极光背景、1px 边缘折射内高光、悬浮岛式三栏收件箱、首字渐变头像、AI 微光整理卡、全站一键切换晨雾浅色/极光暗夜及防闪烁初始化；前端 `npm test` 6/6、`typecheck`、`next build` 通过）。
 - **2026-11-26**：完成 M3 SMTP 发信与人工审批闭环全部前后端模块开发、独立代码审查与全部 Important 项加固（含逗号展示名 MIME 兼容、Unicode 行分隔符与畸形域名拦截、末尾真实回复地址提取防欺骗、二次确认失败状态同步防 409 死锁、账号 `ai_enabled` 拟稿校验与 `connect` 异常连接释放；后端 `pytest` 39/39 通过，前端 `npm test` 6/6、`typecheck`、`next build` 通过，`alembic upgrade head --sql` 与 `docker compose config --quiet` 通过，M0~M3 全里程碑达成）。
 - **2026-11-26**：完成 M2 云端 AI 自动整理与敏感拦截全部前后端模块开发、独立代码审查及 7 项审查加固（含逗号显示名黑名单绕过修复、同步锁在 AI 回调前释放、`analyze-pending` 遵循账号 `ai_enabled`、并发 upsert 冲突回滚转更新、前端列表竞态保护与按邮件隔离重分析状态；后端 `pytest` 29/29 通过，前端 `npm test` 4/4、`typecheck`、`next build` 通过，`alembic upgrade head --sql` 与 `docker compose config --quiet` 通过）。
 - **2026-11-26**：完成 M0 + M1 代码审查 8 项加固（日志占位符脱敏修复、生产环境默认密钥防护、`auth` 错误响应统一、外部 IMAP 调用前释放挂起事务、搜索通配符转义、增量断点模式保留、`Dockerfile` 构建顺序、前端中断刷新与详情防竞态；后端 `pytest` 16/16 通过，前端 `npm test` 3/3、`typecheck`、`next build` 通过）。
