@@ -36,6 +36,7 @@ import {
   extractReplyAddress,
   type ComposeInitialValues,
 } from "@/components/mail/compose-and-confirm";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -66,6 +67,35 @@ const AI_CATEGORIES = [
   "其他",
 ] as const;
 
+const AVATAR_GRADIENTS = [
+  "from-blue-500 to-indigo-600",
+  "from-violet-500 to-purple-600",
+  "from-emerald-500 to-teal-600",
+  "from-amber-500 to-orange-600",
+  "from-sky-500 to-blue-600",
+  "from-rose-500 to-pink-600",
+] as const;
+
+function getSenderInitialAndGradient(sender: string): {
+  initial: string;
+  gradient: string;
+} {
+  const cleaned = (sender || "")
+    .replace(/<[^>]*>/g, "")
+    .replace(/["'()（）【】\[\]]/g, "")
+    .trim();
+  const source = cleaned || sender || "M";
+  const initial = Array.from(source)[0]?.toUpperCase() || "M";
+  let hash = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    hash = (hash * 31 + source.charCodeAt(i)) >>> 0;
+  }
+  return {
+    initial,
+    gradient: AVATAR_GRADIENTS[hash % AVATAR_GRADIENTS.length],
+  };
+}
+
 export default function InboxHomePage() {
   const router = useRouter();
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -91,6 +121,9 @@ export default function InboxHomePage() {
     string | null
   >(null);
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
+  const [checkedTodoKeys, setCheckedTodoKeys] = useState<Record<string, boolean>>(
+    {}
+  );
 
   const [activeRun, setActiveRun] = useState<SyncRunItem | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -182,7 +215,6 @@ export default function InboxHomePage() {
           void loadMessages();
           const accs = await apiClient.listAccounts();
           setAccounts(accs);
-          // 后端在同步完成后异步执行 AI 分析，若有新入库邮件则延迟补刷一次列表
           if (
             updated.status === "completed" &&
             (updated.progress?.saved ?? 0) > 0
@@ -296,7 +328,6 @@ export default function InboxHomePage() {
             : m
         )
       );
-      // 若当前处于特定 AI 分类/安全拦截筛选视图，重分析后可能不再匹配该筛选，需刷新列表
       if (aiFilter !== "all") {
         void loadMessages();
       }
@@ -348,27 +379,32 @@ export default function InboxHomePage() {
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between p-4">
-      <div className="space-y-6">
-        <div className="flex items-center justify-between">
+      <div className="space-y-5 overflow-y-auto pr-0.5">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+            <div className="btn-primary-glow flex h-9 w-9 items-center justify-center rounded-xl text-white">
               <Mail className="h-4 w-4" />
             </div>
             <div>
-              <p className="text-sm font-semibold leading-none">AI Mail OS</p>
+              <p className="text-sm font-semibold tracking-tight leading-none">
+                AI Mail OS
+              </p>
               <p className="mt-1 text-xs text-muted-foreground">
                 {profile?.workspaces?.[0]?.name || "个人工作区"}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            className="rounded-md p-1 md:hidden"
-            onClick={() => setMobileMenuOpen(false)}
-            aria-label="关闭菜单"
-          >
-            <X className="h-5 w-5" />
-          </button>
+          <div className="flex items-center gap-1">
+            <ThemeToggle />
+            <button
+              type="button"
+              className="rounded-lg p-1 text-muted-foreground hover:text-foreground md:hidden"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="关闭菜单"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-2">
@@ -382,7 +418,7 @@ export default function InboxHomePage() {
               setComposeOpen(true);
             }}
           >
-            <PenSquare className="h-4 w-4" />
+            <PenSquare className="h-3.5 w-3.5" />
             写邮件
           </Button>
           <Button
@@ -395,21 +431,21 @@ export default function InboxHomePage() {
             disabled={isSyncing}
           >
             <RefreshCw
-              className={`h-4 w-4 ${isSyncing ? "animate-spin" : ""}`}
+              className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`}
             />
-            {isSyncing ? "同步中…" : "手动同步"}
+            {isSyncing ? "同步中…" : "同步"}
           </Button>
         </div>
 
         <nav className="space-y-1">
           <p className="px-2 pb-1 text-xs font-medium text-muted-foreground">
-            视图筛选
+            收件视图
           </p>
           {(
             [
               { key: "all", label: "全部邮件", icon: Inbox },
               { key: "unread", label: "未读邮件", icon: Mail },
-              { key: "starred", label: "星标邮件", icon: Star },
+              { key: "starred", label: "星标收藏", icon: Star },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
@@ -423,10 +459,10 @@ export default function InboxHomePage() {
                   setPage(1);
                   setMobileMenuOpen(false);
                 }}
-                className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${
+                className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition-all ${
                   active
-                    ? "bg-primary/10 font-medium text-primary"
-                    : "text-foreground hover:bg-accent"
+                    ? "bg-primary/15 font-semibold text-primary shadow-sm dark:bg-primary/25 dark:text-indigo-200"
+                    : "text-foreground/85 hover:bg-white/45 dark:hover:bg-white/5"
                 }`}
               >
                 <Icon className="h-4 w-4" />
@@ -436,20 +472,20 @@ export default function InboxHomePage() {
           })}
         </nav>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <div className="flex items-center justify-between px-2">
             <span className="text-xs font-medium text-muted-foreground">
               AI 智能分类
             </span>
             <Link
               href="/settings/ai-rules"
-              className="text-xs text-primary hover:underline"
+              className="text-xs font-medium text-primary hover:underline"
               onClick={() => setMobileMenuOpen(false)}
             >
               规则
             </Link>
           </div>
-          <div className="flex flex-wrap gap-1 px-1">
+          <div className="flex flex-wrap gap-1.5 px-1">
             <button
               type="button"
               onClick={() => {
@@ -457,10 +493,10 @@ export default function InboxHomePage() {
                 setPage(1);
                 setMobileMenuOpen(false);
               }}
-              className={`rounded-md px-2 py-1 text-xs transition-colors ${
+              className={`rounded-lg px-2.5 py-1 text-xs transition-all ${
                 aiFilter === "all"
-                  ? "bg-primary/10 font-medium text-primary"
-                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                  ? "bg-primary/15 font-semibold text-primary dark:bg-primary/25 dark:text-indigo-200"
+                  : "glass-subcard text-muted-foreground hover:text-foreground"
               }`}
             >
               全部
@@ -474,10 +510,10 @@ export default function InboxHomePage() {
                   setPage(1);
                   setMobileMenuOpen(false);
                 }}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition-all ${
                   aiFilter === cat
-                    ? "bg-primary/10 font-medium text-primary"
-                    : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                    ? "bg-primary/15 font-semibold text-primary dark:bg-primary/25 dark:text-indigo-200"
+                    : "glass-subcard text-muted-foreground hover:text-foreground"
                 }`}
               >
                 <Tag className="h-3 w-3" />
@@ -491,10 +527,10 @@ export default function InboxHomePage() {
                 setPage(1);
                 setMobileMenuOpen(false);
               }}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors ${
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition-all ${
                 aiFilter === "blocked"
-                  ? "bg-amber-100 font-medium text-amber-800"
-                  : "text-amber-700/80 hover:bg-amber-50"
+                  ? "glass-alert-warn font-semibold"
+                  : "border border-amber-400/30 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
               }`}
             >
               <ShieldAlert className="h-3 w-3" />
@@ -510,7 +546,7 @@ export default function InboxHomePage() {
             </span>
             <Link
               href="/accounts"
-              className="text-xs text-primary hover:underline"
+              className="text-xs font-medium text-primary hover:underline"
               onClick={() => setMobileMenuOpen(false)}
             >
               管理
@@ -524,10 +560,10 @@ export default function InboxHomePage() {
               setPage(1);
               setMobileMenuOpen(false);
             }}
-            className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs transition-colors ${
+            className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-xs transition-all ${
               selectedAccountId === ""
-                ? "bg-accent font-medium"
-                : "hover:bg-accent/60"
+                ? "bg-primary/12 font-semibold text-primary dark:bg-primary/20 dark:text-indigo-200"
+                : "hover:bg-white/45 dark:hover:bg-white/5"
             }`}
           >
             <span>全部已绑定邮箱</span>
@@ -542,18 +578,18 @@ export default function InboxHomePage() {
                 setPage(1);
                 setMobileMenuOpen(false);
               }}
-              className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+              className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition-all ${
                 selectedAccountId === acc.id
-                  ? "bg-accent font-medium"
-                  : "hover:bg-accent/60"
+                  ? "bg-primary/12 font-semibold text-primary dark:bg-primary/20 dark:text-indigo-200"
+                  : "hover:bg-white/45 dark:hover:bg-white/5"
               }`}
             >
               <span className="truncate">{acc.email_address}</span>
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
                   acc.connection_status === "connected"
-                    ? "bg-emerald-500"
-                    : "bg-slate-300"
+                    ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
+                    : "bg-slate-400"
                 }`}
               />
             </button>
@@ -570,17 +606,17 @@ export default function InboxHomePage() {
         </div>
       </div>
 
-      <div className="space-y-2 border-t pt-3">
+      <div className="space-y-1 border-t border-border/50 pt-3">
         <Link href="/approvals" className="block">
           <Button variant="ghost" size="sm" className="w-full justify-start">
             <ClipboardCheck className="h-4 w-4" />
-            发信审批记录
+            发信审批中心
           </Button>
         </Link>
         <Link href="/settings/ai-rules" className="block">
           <Button variant="ghost" size="sm" className="w-full justify-start">
             <ShieldAlert className="h-4 w-4" />
-            AI 拦截规则设置
+            AI 敏感拦截规则
           </Button>
         </Link>
         <Link href="/accounts" className="block">
@@ -596,80 +632,43 @@ export default function InboxHomePage() {
           onClick={handleLogout}
         >
           <LogOut className="h-4 w-4" />
-          退出登录 ({profile?.email || ""})
+          <span className="truncate">
+            退出登录 {profile?.email ? `(${profile.email})` : ""}
+          </span>
         </Button>
       </div>
     </div>
   );
 
+  const detailAvatar = detail
+    ? getSenderInitialAndGradient(detail.sender)
+    : null;
+
   return (
-    <div className="flex h-screen overflow-hidden bg-background">
-      {/* 桌面端固定侧边栏 */}
-      <aside className="hidden w-64 shrink-0 border-r bg-card md:block">
+    <div className="flex h-screen gap-3 overflow-hidden p-2 sm:p-3.5">
+      {/* 1. 桌面端悬浮导航岛 */}
+      <aside className="glass-island hidden w-64 shrink-0 overflow-hidden rounded-2xl md:block">
         {sidebarContent}
       </aside>
 
       {/* 移动端抽屉侧边栏 */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 flex md:hidden">
-          <div className="w-72 bg-card shadow-xl">{sidebarContent}</div>
+        <div className="fixed inset-0 z-50 flex p-2 md:hidden">
+          <div className="glass-dialog w-72 overflow-hidden rounded-2xl">
+            {sidebarContent}
+          </div>
           <div
-            className="flex-1 bg-black/30"
+            className="flex-1 bg-slate-950/40 backdrop-blur-xs"
             onClick={() => setMobileMenuOpen(false)}
           />
         </div>
       )}
 
-      {/* 右侧主区域 */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* 顶部搜索与状态栏 */}
-        <header className="flex items-center gap-2 border-b bg-card px-3 py-2.5 sm:px-4">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="md:hidden"
-            onClick={() => setMobileMenuOpen(true)}
-            aria-label="打开导航菜单"
-          >
-            <Menu className="h-5 w-5" />
-          </Button>
-
-          <form
-            onSubmit={handleSearchSubmit}
-            className="flex flex-1 items-center gap-2"
-          >
-            <div className="relative flex-1 max-w-xl">
-              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-              <Input
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="搜索主题、发件人或邮件纯文本内容…"
-                className="pl-9"
-              />
-            </div>
-            <Button type="submit" variant="secondary" size="sm">
-              搜索
-            </Button>
-            {appliedQuery && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setSearchInput("");
-                  setAppliedQuery("");
-                  setPage(1);
-                }}
-              >
-                清除
-              </Button>
-            )}
-          </form>
-        </header>
-
-        {/* 同步进度提示或错误横幅 */}
+      {/* 右侧工作空间（包含顶部状态横幅 + 悬浮双岛：列表岛与阅读岛） */}
+      <div className="flex min-w-0 flex-1 flex-col gap-3">
+        {/* 同步进度、成功或错误横幅（仅在存在通知时悬浮显示） */}
         {activeRun && (
-          <div className="flex items-center justify-between border-b bg-primary/5 px-4 py-1.5 text-xs">
+          <div className="glass-island flex items-center justify-between rounded-2xl px-4 py-2 text-xs">
             <span>
               {activeRun.status === "completed"
                 ? `同步完成：共检查 ${activeRun.progress?.total ?? 0} 封，新入库 ${activeRun.progress?.saved ?? 0} 封`
@@ -688,7 +687,7 @@ export default function InboxHomePage() {
         )}
 
         {bannerSuccess && (
-          <div className="flex items-center justify-between border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-800">
+          <div className="glass-alert-ok flex items-center justify-between rounded-2xl px-4 py-2 text-xs backdrop-blur-md">
             <span>{bannerSuccess}</span>
             <button type="button" onClick={() => setBannerSuccess(null)}>
               关闭
@@ -699,7 +698,7 @@ export default function InboxHomePage() {
         {bannerError && (
           <div
             role="alert"
-            className="flex items-center justify-between border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700"
+            className="glass-alert-err flex items-center justify-between rounded-2xl px-4 py-2 text-xs backdrop-blur-md"
           >
             <span>{bannerError}</span>
             <button type="button" onClick={() => setBannerError(null)}>
@@ -708,46 +707,92 @@ export default function InboxHomePage() {
           </div>
         )}
 
-        {/* 列表 + 纯文本详情双栏 */}
-        <div className="flex min-h-0 flex-1">
-          {/* 邮件列表栏 */}
+        {/* 悬浮双岛：中间邮件列表岛 + 右侧详情阅读岛 */}
+        <div className="flex min-h-0 flex-1 gap-3">
+          {/* 2. 中间邮件列表悬浮岛 */}
           <section
-            className={`flex w-full flex-col border-r bg-card md:w-96 lg:w-[420px] shrink-0 ${
+            className={`glass-island w-full shrink-0 flex-col overflow-hidden rounded-2xl md:w-96 lg:w-[410px] ${
               selectedMessageId ? "hidden md:flex" : "flex"
             }`}
           >
-            <div className="flex items-center justify-between border-b px-4 py-2 text-xs text-muted-foreground">
-              <span>共 {total} 封邮件</span>
-              <div className="flex items-center gap-1">
+            {/* 搜索头 */}
+            <div className="border-b border-border/50 p-3 space-y-2.5">
+              <form
+                onSubmit={handleSearchSubmit}
+                className="flex items-center gap-2"
+              >
                 <Button
+                  type="button"
                   variant="ghost"
                   size="icon"
-                  className="h-7 w-7"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  aria-label="上一页"
+                  className="h-8 w-8 shrink-0 md:hidden"
+                  onClick={() => setMobileMenuOpen(true)}
+                  aria-label="打开导航菜单"
                 >
-                  <ChevronLeft className="h-4 w-4" />
+                  <Menu className="h-4 w-4" />
                 </Button>
-                <span>
-                  {page} / {totalPages}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  aria-label="下一页"
-                >
-                  <ChevronRight className="h-4 w-4" />
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+                  <Input
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    placeholder="搜索主题、发件人或纯文本…"
+                    className="pl-9 text-xs"
+                  />
+                </div>
+                <Button type="submit" variant="secondary" size="sm">
+                  搜索
                 </Button>
+                {appliedQuery && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setSearchInput("");
+                      setAppliedQuery("");
+                      setPage(1);
+                    }}
+                  >
+                    清除
+                  </Button>
+                )}
+              </form>
+
+              <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
+                <span>共 {total} 封邮件</span>
+                <div className="flex items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-6 w-6"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    aria-label="上一页"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </Button>
+                  <span>
+                    {page} / {totalPages}
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-6 w-6"
+                    disabled={page >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    aria-label="下一页"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y">
+            {/* 邮件卡片列表 */}
+            <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
               {loadingList ? (
-                <div className="p-6 text-center text-sm text-muted-foreground">
+                <div className="p-8 text-center text-sm text-muted-foreground">
                   正在加载收件箱…
                 </div>
               ) : messages.length === 0 ? (
@@ -772,32 +817,48 @@ export default function InboxHomePage() {
               ) : (
                 messages.map((msg) => {
                   const selected = msg.id === selectedMessageId;
+                  const avatar = getSenderInitialAndGradient(msg.sender);
+                  const previewText =
+                    msg.ai_status === "failed"
+                      ? msg.snippet || msg.ai_summary || "(空正文)"
+                      : msg.ai_summary || msg.snippet || "(空正文)";
                   return (
                     <button
                       key={msg.id}
                       type="button"
                       onClick={() => void handleSelectMessage(msg)}
-                      className={`w-full space-y-1.5 px-4 py-3 text-left transition-colors hover:bg-accent/50 ${
-                        selected ? "bg-accent" : ""
+                      className={`relative w-full space-y-1.5 rounded-xl border p-3 text-left transition-all ${
+                        selected
+                          ? "border-primary/35 bg-white/85 shadow-md dark:border-indigo-400/35 dark:bg-indigo-500/15"
+                          : "border-transparent hover:border-white/50 hover:bg-white/45 dark:hover:border-white/10 dark:hover:bg-white/5"
                       }`}
                     >
+                      {selected && (
+                        <span className="btn-primary-glow absolute bottom-2.5 left-0 top-2.5 w-1 rounded-r-full" />
+                      )}
+
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
-                          {!msg.is_read && (
-                            <span
-                              className="h-2 w-2 shrink-0 rounded-full bg-primary"
-                              title="未读"
-                            />
-                          )}
                           <span
-                            className={`truncate text-sm ${
+                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br ${avatar.gradient} text-xs font-bold text-white shadow-xs`}
+                          >
+                            {avatar.initial}
+                          </span>
+                          <span
+                            className={`truncate text-xs ${
                               msg.is_read
-                                ? "text-foreground"
+                                ? "font-medium text-foreground/90"
                                 : "font-semibold text-foreground"
                             }`}
                           >
                             {msg.sender}
                           </span>
+                          {!msg.is_read && (
+                            <span
+                              className="h-2 w-2 shrink-0 rounded-full bg-primary shadow-[0_0_8px_rgba(59,130,246,0.6)]"
+                              title="未读"
+                            />
+                          )}
                         </div>
                         <span className="shrink-0 text-[11px] text-muted-foreground">
                           {formatMailDate(msg.received_at)}
@@ -807,7 +868,7 @@ export default function InboxHomePage() {
                       <div className="flex items-center justify-between gap-2">
                         <p
                           className={`truncate text-sm ${
-                            msg.is_read ? "text-foreground/90" : "font-medium"
+                            msg.is_read ? "text-foreground/90" : "font-semibold"
                           }`}
                         >
                           {msg.subject || "(无主题)"}
@@ -835,17 +896,17 @@ export default function InboxHomePage() {
                           {msg.ai_status === "blocked_by_rule" && (
                             <Badge variant="warning">
                               <ShieldAlert className="mr-1 h-3 w-3" />
-                              已由安全规则拦截
+                              安全规则拦截
                             </Badge>
                           )}
                           {msg.ai_status === "failed" && (
-                            <Badge variant="outline">AI 分析未完成</Badge>
+                            <Badge variant="outline">AI 待重试</Badge>
                           )}
                         </div>
                       )}
 
-                      <p className="line-clamp-2 text-xs text-muted-foreground">
-                        {msg.ai_summary || msg.snippet || "(空正文)"}
+                      <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                        {previewText}
                       </p>
                     </button>
                   );
@@ -854,15 +915,25 @@ export default function InboxHomePage() {
             </div>
           </section>
 
-          {/* 邮件纯文本详情栏 */}
+          {/* 3. 右侧邮件阅读与 AI 面板悬浮岛 */}
           <section
-            className={`min-w-0 flex-1 flex-col bg-background ${
+            className={`glass-island min-w-0 flex-1 flex-col overflow-hidden rounded-2xl ${
               selectedMessageId ? "flex" : "hidden md:flex"
             }`}
           >
             {!selectedMessageId ? (
-              <div className="flex flex-1 items-center justify-center p-8 text-sm text-muted-foreground">
-                在左侧选择一封邮件查看纯文本详情与附件
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+                <div className="glass-subcard flex h-12 w-12 items-center justify-center rounded-2xl text-primary">
+                  <Sparkles className="h-6 w-6" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-medium text-foreground">
+                    选择一封邮件开始阅读
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    支持查看纯文本原文、AI 一句话摘要、待办提取与安全回复拟稿
+                  </p>
+                </div>
               </div>
             ) : loadingDetail || !detail ? (
               <div className="flex flex-1 items-center justify-center p-8 text-sm text-muted-foreground">
@@ -871,18 +942,24 @@ export default function InboxHomePage() {
             ) : (
               <div className="flex min-h-0 flex-1 flex-col">
                 {/* 详情操作顶栏 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-card px-4 py-2.5">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="md:hidden"
-                    onClick={() => setSelectedMessageId(null)}
-                  >
-                    <ArrowLeft className="h-4 w-4" />
-                    返回列表
-                  </Button>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 px-4 py-3 sm:px-5">
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="md:hidden"
+                      onClick={() => setSelectedMessageId(null)}
+                    >
+                      <ArrowLeft className="h-4 w-4" />
+                      返回
+                    </Button>
+                    <span className="hidden text-xs text-muted-foreground sm:inline">
+                      {detail.folder_name || "INBOX"}
+                      {detail.account_email ? ` · ${detail.account_email}` : ""}
+                    </span>
+                  </div>
 
-                  <div className="flex items-center gap-2 ml-auto">
+                  <div className="ml-auto flex items-center gap-2">
                     <Button
                       size="sm"
                       onClick={() => {
@@ -896,7 +973,7 @@ export default function InboxHomePage() {
                       }}
                     >
                       <Reply className="h-3.5 w-3.5" />
-                      回复邮件
+                      回复并拟稿
                     </Button>
                     <Button
                       variant="outline"
@@ -934,39 +1011,47 @@ export default function InboxHomePage() {
                   </div>
                 </div>
 
-                {/* 邮件头、附件区与纯文本正文 */}
-                <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
-                  <div className="space-y-2 border-b pb-4">
-                    <h2 className="text-lg font-semibold leading-snug break-words">
-                      {detail.subject || "(无主题)"}
-                    </h2>
-                    <div className="space-y-1 text-xs text-muted-foreground">
-                      <p>
-                        <strong className="text-foreground">发件人：</strong>
-                        {detail.sender}
-                      </p>
-                      {detail.to_recipients.length > 0 && (
+                {/* 邮件头、AI 微光整理卡、附件区与纯文本正文 */}
+                <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
+                  <div className="flex items-start gap-3.5 border-b border-border/50 pb-4">
+                    {detailAvatar && (
+                      <div
+                        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br ${detailAvatar.gradient} text-sm font-bold text-white shadow-md`}
+                      >
+                        {detailAvatar.initial}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <h2 className="text-lg font-semibold leading-snug break-words">
+                        {detail.subject || "(无主题)"}
+                      </h2>
+                      <div className="space-y-0.5 text-xs text-muted-foreground">
                         <p className="break-all">
-                          <strong className="text-foreground">收件人：</strong>
-                          {detail.to_recipients.join(", ")}
+                          <strong className="text-foreground">发件人：</strong>
+                          {detail.sender}
                         </p>
-                      )}
-                      {detail.cc_recipients.length > 0 && (
-                        <p className="break-all">
-                          <strong className="text-foreground">抄送：</strong>
-                          {detail.cc_recipients.join(", ")}
+                        {detail.to_recipients.length > 0 && (
+                          <p className="break-all">
+                            <strong className="text-foreground">收件人：</strong>
+                            {detail.to_recipients.join(", ")}
+                          </p>
+                        )}
+                        {detail.cc_recipients.length > 0 && (
+                          <p className="break-all">
+                            <strong className="text-foreground">抄送：</strong>
+                            {detail.cc_recipients.join(", ")}
+                          </p>
+                        )}
+                        <p>
+                          <strong className="text-foreground">时间：</strong>
+                          {formatMailDate(detail.received_at)}
                         </p>
-                      )}
-                      <p>
-                        <strong className="text-foreground">时间：</strong>
-                        {formatMailDate(detail.received_at)}
-                        {detail.folder_name && ` · 文件夹：${detail.folder_name}`}
-                      </p>
+                      </div>
                     </div>
                   </div>
 
-                  {/* AI 整理摘要、拦截状态与待办清单卡片 */}
-                  <div className="rounded-xl border bg-card p-4 space-y-3">
+                  {/* AI 微光整理卡片 */}
+                  <div className="glass-ai-card space-y-3 rounded-2xl p-4 shadow-sm">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
@@ -979,20 +1064,21 @@ export default function InboxHomePage() {
                         {detail.ai_status === "blocked_by_rule" && (
                           <Badge variant="warning">
                             <ShieldAlert className="mr-1 h-3 w-3" />
-                            已由安全规则拦截（未发送至云端）
+                            已由本地安全规则拦截（零云端外发）
                           </Badge>
                         )}
                         {detail.ai_status === "failed" && (
                           <Badge variant="outline">
-                            <AlertTriangle className="mr-1 h-3 w-3 text-amber-600" />
-                            分析失败
+                            <AlertTriangle className="mr-1 h-3 w-3 text-amber-500" />
+                            分析未完成
                           </Badge>
                         )}
-                        {detail.ai_model_name && (
-                          <span className="text-[11px] text-muted-foreground">
-                            {detail.ai_model_name}
-                          </span>
-                        )}
+                        {detail.ai_model_name &&
+                          detail.ai_model_name !== "local_rule_engine" && (
+                            <span className="text-[11px] text-muted-foreground">
+                              {detail.ai_model_name}
+                            </span>
+                          )}
                       </div>
                       <Button
                         size="sm"
@@ -1014,7 +1100,7 @@ export default function InboxHomePage() {
                     </div>
 
                     {detail.ai_summary ? (
-                      <p className="text-sm text-foreground/90 leading-relaxed">
+                      <p className="text-sm leading-relaxed text-foreground/95">
                         {detail.ai_summary}
                       </p>
                     ) : (
@@ -1025,30 +1111,48 @@ export default function InboxHomePage() {
 
                     {detail.ai_action_items &&
                       detail.ai_action_items.length > 0 && (
-                        <div className="space-y-1.5 border-t pt-2.5">
+                        <div className="space-y-2 border-t border-border/50 pt-3">
                           <p className="text-xs font-medium text-muted-foreground">
-                            提取待办（{detail.ai_action_items.length} 项）
+                            提取待办清单（{detail.ai_action_items.length} 项）
                           </p>
                           <ul className="space-y-1.5">
-                            {detail.ai_action_items.map((item, idx) => (
-                              <li
-                                key={`${item.title}-${idx}`}
-                                className="flex items-start justify-between gap-2 text-xs"
-                              >
-                                <span className="inline-flex items-start gap-1.5 text-foreground">
-                                  <CheckSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
-                                  <span>{item.title}</span>
-                                </span>
-                                {item.due_hint && (
-                                  <Badge
-                                    variant="secondary"
-                                    className="shrink-0"
+                            {detail.ai_action_items.map((item, idx) => {
+                              const todoKey = `${detail.id}:${idx}`;
+                              const checked = Boolean(checkedTodoKeys[todoKey]);
+                              return (
+                                <li key={`${item.title}-${idx}`}>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCheckedTodoKeys((prev) => ({
+                                        ...prev,
+                                        [todoKey]: !checked,
+                                      }))
+                                    }
+                                    className="glass-subcard flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-all hover:brightness-105"
                                   >
-                                    {item.due_hint}
-                                  </Badge>
-                                )}
-                              </li>
-                            ))}
+                                    <span
+                                      className={`inline-flex items-start gap-2 ${
+                                        checked
+                                          ? "line-through text-muted-foreground"
+                                          : "font-medium text-foreground"
+                                      }`}
+                                    >
+                                      <CheckSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+                                      <span>{item.title}</span>
+                                    </span>
+                                    {item.due_hint && (
+                                      <Badge
+                                        variant="default"
+                                        className="shrink-0"
+                                      >
+                                        {item.due_hint}
+                                      </Badge>
+                                    )}
+                                  </button>
+                                </li>
+                              );
+                            })}
                           </ul>
                         </div>
                       )}
@@ -1063,7 +1167,7 @@ export default function InboxHomePage() {
                         {detail.attachments.map((att) => (
                           <div
                             key={att.id}
-                            className="flex items-center justify-between gap-3 rounded-lg border bg-card px-3 py-2 text-xs"
+                            className="glass-subcard flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-xs"
                           >
                             <div className="min-w-0 space-y-0.5">
                               <p className="truncate font-medium">
@@ -1091,7 +1195,7 @@ export default function InboxHomePage() {
                     </div>
                   )}
 
-                  <article className="rounded-xl border bg-card p-4 sm:p-5">
+                  <article className="glass-subcard rounded-2xl p-4 sm:p-5 shadow-xs">
                     <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-foreground">
                       {detail.body_text || "(该邮件不含可展示的纯文本内容)"}
                     </pre>
@@ -1112,7 +1216,7 @@ export default function InboxHomePage() {
           setComposeOpen(false);
           const rcpts = (executed.payload.to_recipients || []).join(", ");
           setBannerSuccess(
-            `邮件已通过人工确认并由 QQ SMTP 成功发出（收件人：${rcpts}）`
+            `邮件已通过人工二次确认并由 QQ SMTP 成功发出（收件人：${rcpts}）`
           );
         }}
       />

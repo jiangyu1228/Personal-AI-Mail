@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -174,12 +175,12 @@ export default function AIRulesSettingsPage() {
   const currentMeta = RULE_TYPE_META[ruleType];
 
   return (
-    <div className="min-h-screen bg-background">
-      <header className="border-b bg-card">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-3 sm:px-6">
+    <div className="min-h-screen p-4 sm:p-6">
+      <div className="mx-auto max-w-4xl space-y-5">
+        <header className="glass-island flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 sm:px-5">
           <div className="flex items-center gap-3">
             <Link href="/">
-              <Button variant="ghost" size="sm">
+              <Button variant="outline" size="sm">
                 <ArrowLeft className="h-4 w-4" />
                 返回收件箱
               </Button>
@@ -193,23 +194,23 @@ export default function AIRulesSettingsPage() {
               </p>
             </div>
           </div>
-        </div>
-      </header>
+          <ThemeToggle showLabel />
+        </header>
 
-      <main className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-6">
-        {notice && (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
-            {notice}
-          </div>
-        )}
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700"
-          >
-            {error}
-          </div>
-        )}
+        <main className="space-y-5">
+          {notice && (
+            <div className="glass-alert-ok rounded-2xl px-4 py-2.5 text-xs backdrop-blur-md">
+              {notice}
+            </div>
+          )}
+          {error && (
+            <div
+              role="alert"
+              className="glass-alert-err rounded-2xl px-4 py-2.5 text-xs backdrop-blur-md"
+            >
+              {error}
+            </div>
+          )}
 
         {/* 快捷操作区 */}
         <Card>
@@ -219,7 +220,7 @@ export default function AIRulesSettingsPage() {
               隐私保护与批量整理
             </CardTitle>
             <CardDescription>
-              云端模型参数由服务端 `.env` 统一管理；规则变更仅影响后续新邮件与手动重新分析，不会自动消耗历史邮件额度。
+              云端模型参数由服务端 .env 统一管理；规则变更仅影响后续新邮件与手动重新分析，不会自动消耗历史邮件额度。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-2">
@@ -266,7 +267,7 @@ export default function AIRulesSettingsPage() {
                   id="rule-type"
                   value={ruleType}
                   onChange={(e) => setRuleType(e.target.value as AIRuleType)}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="flex h-9 w-full rounded-xl border border-border/80 bg-white/65 px-3 py-1 text-sm shadow-sm backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-white/15 dark:bg-slate-900/55"
                 >
                   <option value="keyword_block">关键词拦截</option>
                   <option value="domain_blacklist">域名黑名单</option>
@@ -376,7 +377,8 @@ export default function AIRulesSettingsPage() {
             )}
           </CardContent>
         </Card>
-      </main>
+        </main>
+      </div>
     </div>
   );
 }

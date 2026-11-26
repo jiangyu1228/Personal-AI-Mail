@@ -4,6 +4,7 @@ import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Lock, Mail } from "lucide-react";
 
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -38,13 +39,18 @@ export default function LoginPage() {
   }
 
   return (
-    <main className="flex min-h-screen items-center justify-center p-4">
+    <main className="relative flex min-h-screen items-center justify-center p-4">
+      <div className="fixed right-4 top-4 z-20">
+        <ThemeToggle showLabel />
+      </div>
       <Card className="w-full max-w-md">
-        <CardHeader className="space-y-2 text-center">
-          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-primary/10 text-primary">
+        <CardHeader className="space-y-2.5 text-center">
+          <div className="btn-primary-glow mx-auto flex h-12 w-12 items-center justify-center rounded-2xl text-white">
             <Mail className="h-6 w-6" />
           </div>
-          <CardTitle className="text-xl">Personal AI Mail OS</CardTitle>
+          <CardTitle className="text-xl tracking-tight">
+            Personal AI Mail OS
+          </CardTitle>
           <CardDescription>
             使用管理员邮箱与密码登录你的个人工作区
           </CardDescription>
@@ -80,7 +86,7 @@ export default function LoginPage() {
             {errorMsg && (
               <div
                 role="alert"
-                className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                className="glass-alert-err rounded-xl px-3.5 py-2.5 text-xs"
               >
                 {errorMsg}
               </div>
