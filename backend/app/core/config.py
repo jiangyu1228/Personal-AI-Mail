@@ -31,6 +31,17 @@ class Settings(BaseSettings):
     storage_base_dir: Path = Path("./data/storage")
     log_file: Path | None = None
 
+    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+    qq_imap_host: str = "imap.qq.com"
+    qq_imap_port: int = 993
+    imap_timeout_seconds: float = 20.0
+
+    sync_batch_size: int = 25
+    sync_default_months: int = 3
+    sync_scheduler_enabled: bool = False
+    sync_interval_minutes: int = 5
+
 
 @lru_cache
 def get_settings() -> Settings:

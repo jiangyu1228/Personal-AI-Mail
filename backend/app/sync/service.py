@@ -1,0 +1,570 @@
+from dataclasses import dataclass
+from datetime import timedelta
+import logging
+import threading
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import get_settings
+from app.core.exceptions import AppError, ConflictError, NotFoundError
+from app.core.security import decrypt_secret
+from app.mail.parser import ParsedEmail, parse_raw_email
+from app.models.identity import AccountCredential, EmailAccount, utc_now
+from app.models.mail import Attachment, MailFolder, MailMessage, MailThread
+from app.models.sync import SyncRun, SyncState
+from app.providers.base import FetchedRawMessage, FolderStatus
+from app.providers.factory import MailProviderBuilder
+from app.storage.base import StorageBackend
+
+logger = logging.getLogger("app.sync")
+
+_locks_guard = threading.Lock()
+_account_locks: dict[uuid.UUID, threading.Lock] = {}
+
+
+def _get_account_lock(account_id: uuid.UUID) -> threading.Lock:
+    with _locks_guard:
+        lock = _account_locks.get(account_id)
+        if lock is None:
+            lock = threading.Lock()
+            _account_locks[account_id] = lock
+        return lock
+
+
+@dataclass(frozen=True)
+class _FolderTarget:
+    folder_id: uuid.UUID
+    remote_id: str
+
+
+@dataclass(frozen=True)
+class _PreparedItem:
+    uid: int
+    remote_key: str
+    flags: tuple[str, ...]
+    parsed: ParsedEmail
+    raw_storage_key: str
+    attachment_storage_keys: list[str]
+
+
+def create_sync_run(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    account_id: uuid.UUID,
+    requested_mode: str = "auto",
+) -> SyncRun:
+    """校验账号归属与连接状态并创建待执行的 SyncRun 记录。"""
+    account = db.scalar(
+        select(EmailAccount).where(
+            EmailAccount.id == account_id,
+            EmailAccount.workspace_id == workspace_id,
+        )
+    )
+    if account is None:
+        raise NotFoundError("邮箱账号不存在")
+    if account.connection_status != "connected":
+        raise AppError(
+            "邮箱账号未连接或已断开，请重新绑定授权码后再同步",
+            code="account_disconnected",
+            status_code=400,
+        )
+
+    active_run = db.scalar(
+        select(SyncRun).where(
+            SyncRun.account_id == account_id,
+            SyncRun.status.in_(("pending", "running")),
+        )
+    )
+    if active_run is not None:
+        raise ConflictError("该邮箱账号已有正在进行的同步任务", code="sync_already_running")
+
+    initial_mode = "incremental" if requested_mode == "auto" else requested_mode
+    sync_run = SyncRun(
+        workspace_id=workspace_id,
+        account_id=account_id,
+        mode=initial_mode,
+        status="pending",
+        progress={"total": 0, "processed": 0, "saved": 0},
+    )
+    db.add(sync_run)
+    db.commit()
+    db.refresh(sync_run)
+    return sync_run
+
+
+def list_sync_runs(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    account_id: uuid.UUID | None = None,
+    limit: int = 10,
+) -> list[SyncRun]:
+    """查询工作区内的最近同步运行记录。"""
+    stmt = select(SyncRun).where(SyncRun.workspace_id == workspace_id)
+    if account_id is not None:
+        stmt = stmt.where(SyncRun.account_id == account_id)
+    stmt = stmt.order_by(SyncRun.created_at.desc()).limit(max(1, min(limit, 50)))
+    return list(db.scalars(stmt))
+
+
+def get_sync_run(
+    db: Session, *, workspace_id: uuid.UUID, run_id: uuid.UUID
+) -> SyncRun:
+    """查询单次同步运行状态（严格限定 workspace_id）。"""
+    run = db.scalar(
+        select(SyncRun).where(
+            SyncRun.id == run_id,
+            SyncRun.workspace_id == workspace_id,
+        )
+    )
+    if run is None:
+        raise NotFoundError("同步任务记录不存在")
+    return run
+
+
+def execute_sync_run(
+    *,
+    run_id: uuid.UUID,
+    requested_mode: str,
+    session_factory: sessionmaker[Session],
+    provider_builder: MailProviderBuilder,
+    storage: StorageBackend,
+    batch_size: int = 25,
+) -> None:
+    """执行单次邮箱账号同步状态机（倒序分批 + 断点续传 + UIDNEXT 增量）。
+
+    严格遵循短事务原则：IMAP 网络请求、MIME 解析与磁盘压缩写入期间不持有数据库会话。
+    """
+    safe_batch_size = max(1, min(batch_size, 50))
+
+    with session_factory() as db:
+        run = db.get(SyncRun, run_id)
+        if run is None:
+            return
+        account_id = run.account_id
+        workspace_id = run.workspace_id
+
+    account_lock = _get_account_lock(account_id)
+    if not account_lock.acquire(blocking=False):
+        with session_factory() as db:
+            run = db.get(SyncRun, run_id)
+            if run is not None and run.status == "pending":
+                run.status = "failed"
+                run.error_code = "sync_lock_busy"
+                run.finished_at = utc_now()
+                db.commit()
+        return
+
+    try:
+        # 阶段 1：短事务读取凭据与启用同步的文件夹，并标记 running
+        with session_factory() as db:
+            run = db.get(SyncRun, run_id)
+            account = db.get(EmailAccount, account_id)
+            cred = db.scalar(
+                select(AccountCredential).where(
+                    AccountCredential.account_id == account_id
+                )
+            )
+            if run is None or account is None or cred is None:
+                if run is not None:
+                    run.status = "failed"
+                    run.error_code = "missing_credentials"
+                    run.finished_at = utc_now()
+                    db.commit()
+                return
+
+            auth_code = decrypt_secret(cred.ciphertext)
+            provider_type = account.provider
+            email_address = account.email_address
+            cutoff_dt = account.initial_cutoff_at or (
+                utc_now() - timedelta(days=30 * get_settings().sync_default_months)
+            )
+            cutoff_date = cutoff_dt.date()
+
+            folders = list(
+                db.scalars(
+                    select(MailFolder).where(
+                        MailFolder.account_id == account_id,
+                        MailFolder.workspace_id == workspace_id,
+                        MailFolder.is_sync_enabled.is_(True),
+                    )
+                )
+            )
+            if not folders:
+                inbox = MailFolder(
+                    workspace_id=workspace_id,
+                    account_id=account_id,
+                    remote_id="INBOX",
+                    name="INBOX",
+                    is_sync_enabled=True,
+                )
+                db.add(inbox)
+                db.flush()
+                folders = [inbox]
+
+            folder_targets = [
+                _FolderTarget(folder_id=f.id, remote_id=f.remote_id) for f in folders
+            ]
+            run.status = "running"
+            db.commit()
+
+        logger.info(
+            "Starting sync run_id=%s account_id=%s folders=%d",
+            run_id,
+            account_id,
+            len(folder_targets),
+        )
+
+        total_planned = 0
+        total_processed = 0
+        total_saved = 0
+        resolved_run_mode: str | None = None
+
+        # 阶段 2~4：在 IMAP 会话内逐个文件夹确定游标并分批拉取
+        provider = provider_builder(provider_type, email_address, auth_code)
+        with provider:
+            for target in folder_targets:
+                folder_status: FolderStatus = provider.get_folder_status(
+                    target.remote_id
+                )
+
+                with session_factory() as db:
+                    sync_state = db.scalar(
+                        select(SyncState).where(
+                            SyncState.account_id == account_id,
+                            SyncState.folder_id == target.folder_id,
+                        )
+                    )
+                    existing_validity = (
+                        sync_state.uid_validity if sync_state is not None else None
+                    )
+                    existing_uid_next = (
+                        sync_state.uid_next if sync_state is not None else None
+                    )
+                    existing_resume = (
+                        dict(sync_state.resume_state)
+                        if sync_state is not None and sync_state.resume_state
+                        else {}
+                    )
+
+                validity_changed = (
+                    existing_validity is not None
+                    and existing_validity != folder_status.uid_validity
+                )
+                resume_uids: list[int] = [
+                    int(u) for u in existing_resume.get("remaining_uids", [])
+                ]
+
+                if (
+                    requested_mode == "initial"
+                    or existing_validity is None
+                    or validity_changed
+                    or bool(resume_uids)
+                ):
+                    folder_mode = "initial"
+                    if (
+                        not validity_changed
+                        and existing_validity == folder_status.uid_validity
+                        and resume_uids
+                        and requested_mode != "initial"
+                    ):
+                        pending_uids = resume_uids
+                        target_uid_next = int(
+                            existing_resume.get(
+                                "target_uid_next", folder_status.uid_next
+                            )
+                        )
+                    else:
+                        found_uids = provider.search_uids_since(
+                            target.remote_id, cutoff_date
+                        )
+                        pending_uids = sorted(found_uids, reverse=True)
+                        target_uid_next = max(
+                            folder_status.uid_next,
+                            (max(pending_uids) + 1) if pending_uids else 1,
+                        )
+                elif requested_mode == "reconcile":
+                    folder_mode = "reconcile"
+                    recent_uids = provider.search_uids_since(
+                        target.remote_id, cutoff_date
+                    )
+                    candidate_keys = {
+                        u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
+                        for u in recent_uids
+                    }
+                    with session_factory() as db:
+                        known_keys = set(
+                            db.scalars(
+                                select(MailMessage.remote_key).where(
+                                    MailMessage.account_id == account_id,
+                                    MailMessage.remote_key.in_(candidate_keys.values()),
+                                )
+                            )
+                        )
+                    pending_uids = sorted(
+                        (u for u, k in candidate_keys.items() if k not in known_keys),
+                        reverse=True,
+                    )
+                    target_uid_next = max(
+                        folder_status.uid_next,
+                        existing_uid_next or 1,
+                        (max(recent_uids) + 1) if recent_uids else 1,
+                    )
+                else:
+                    folder_mode = "incremental"
+                    min_uid = max(1, int(existing_uid_next or 1))
+                    inc_uids = provider.search_uids_after(target.remote_id, min_uid)
+                    pending_uids = sorted(inc_uids, reverse=True)
+                    target_uid_next = max(
+                        folder_status.uid_next,
+                        min_uid,
+                        (max(inc_uids) + 1) if inc_uids else min_uid,
+                    )
+
+                if resolved_run_mode is None or folder_mode == "initial":
+                    resolved_run_mode = folder_mode
+
+                total_planned += len(pending_uids)
+
+                # 先持久化初始/续传游标计划，保证即使第一批就中断也可续传
+                with session_factory() as db:
+                    sync_state = db.scalar(
+                        select(SyncState).where(
+                            SyncState.account_id == account_id,
+                            SyncState.folder_id == target.folder_id,
+                        )
+                    )
+                    if sync_state is None:
+                        sync_state = SyncState(
+                            workspace_id=workspace_id,
+                            account_id=account_id,
+                            folder_id=target.folder_id,
+                        )
+                        db.add(sync_state)
+
+                    sync_state.uid_validity = folder_status.uid_validity
+                    if pending_uids:
+                        sync_state.resume_state = {
+                            "remaining_uids": pending_uids,
+                            "target_uid_next": target_uid_next,
+                        }
+                    else:
+                        sync_state.uid_next = target_uid_next
+                        sync_state.resume_state = {}
+
+                    run = db.get(SyncRun, run_id)
+                    if run is not None:
+                        run.mode = resolved_run_mode
+                        run.progress = {
+                            "total": total_planned,
+                            "processed": total_processed,
+                            "saved": total_saved,
+                        }
+                    db.commit()
+
+                # 分批拉取并逐批短事务落库
+                offset = 0
+                while offset < len(pending_uids):
+                    batch_uids = pending_uids[offset : offset + safe_batch_size]
+                    fetched_batch: list[FetchedRawMessage] = (
+                        provider.fetch_messages_peek(target.remote_id, batch_uids)
+                    )
+
+                    prepared_items: list[_PreparedItem] = []
+                    for item in fetched_batch:
+                        parsed = parse_raw_email(
+                            item.raw_bytes, fallback_received_at=item.internal_date
+                        )
+                        raw_key = (
+                            f"{workspace_id}/raw/{account_id}/"
+                            f"{parsed.content_hash}.eml.zst"
+                        )
+                        if not storage.exists(raw_key):
+                            storage.put_bytes(raw_key, item.raw_bytes, compress=True)
+
+                        att_keys: list[str] = []
+                        for att in parsed.attachments:
+                            att_key = (
+                                f"{workspace_id}/attachments/"
+                                f"{att.checksum_sha256}.zst"
+                            )
+                            if not storage.exists(att_key):
+                                storage.put_bytes(att_key, att.payload, compress=True)
+                            att_keys.append(att_key)
+
+                        remote_key = (
+                            f"{target.remote_id}:{folder_status.uid_validity}:{item.uid}"
+                        )
+                        prepared_items.append(
+                            _PreparedItem(
+                                uid=item.uid,
+                                remote_key=remote_key,
+                                flags=item.flags,
+                                parsed=parsed,
+                                raw_storage_key=raw_key,
+                                attachment_storage_keys=att_keys,
+                            )
+                        )
+
+                    remaining_after_batch = pending_uids[offset + len(batch_uids) :]
+
+                    with session_factory() as db:
+                        batch_keys = [p.remote_key for p in prepared_items]
+                        existing_keys = (
+                            set(
+                                db.scalars(
+                                    select(MailMessage.remote_key).where(
+                                        MailMessage.account_id == account_id,
+                                        MailMessage.remote_key.in_(batch_keys),
+                                    )
+                                )
+                            )
+                            if batch_keys
+                            else set()
+                        )
+
+                        batch_saved = 0
+                        for prep in prepared_items:
+                            if prep.remote_key in existing_keys:
+                                continue
+
+                            thread = db.scalar(
+                                select(MailThread).where(
+                                    MailThread.workspace_id == workspace_id,
+                                    MailThread.account_id == account_id,
+                                    MailThread.normalized_subject
+                                    == prep.parsed.normalized_subject,
+                                )
+                            )
+                            if thread is None:
+                                thread = MailThread(
+                                    workspace_id=workspace_id,
+                                    account_id=account_id,
+                                    normalized_subject=prep.parsed.normalized_subject,
+                                    last_message_at=prep.parsed.received_at,
+                                )
+                                db.add(thread)
+                                db.flush()
+                            elif (
+                                thread.last_message_at is None
+                                or prep.parsed.received_at > thread.last_message_at
+                            ):
+                                thread.last_message_at = prep.parsed.received_at
+
+                            flag_set = {f.upper() for f in prep.flags}
+                            mail_msg = MailMessage(
+                                workspace_id=workspace_id,
+                                account_id=account_id,
+                                folder_id=target.folder_id,
+                                thread_id=thread.id,
+                                remote_key=prep.remote_key,
+                                internet_message_id=prep.parsed.internet_message_id,
+                                subject=prep.parsed.subject,
+                                sender=prep.parsed.sender,
+                                to_recipients=prep.parsed.to_recipients,
+                                cc_recipients=prep.parsed.cc_recipients,
+                                body_text=prep.parsed.body_text,
+                                raw_mime_storage_key=prep.raw_storage_key,
+                                received_at=prep.parsed.received_at,
+                                is_read=("\\SEEN" in flag_set),
+                                is_starred=("\\FLAGGED" in flag_set),
+                                content_hash=prep.parsed.content_hash,
+                            )
+                            db.add(mail_msg)
+                            db.flush()
+
+                            for att_meta, att_key in zip(
+                                prep.parsed.attachments,
+                                prep.attachment_storage_keys,
+                                strict=True,
+                            ):
+                                db.add(
+                                    Attachment(
+                                        workspace_id=workspace_id,
+                                        message_id=mail_msg.id,
+                                        filename=att_meta.filename,
+                                        content_type=att_meta.content_type,
+                                        size_bytes=att_meta.size_bytes,
+                                        checksum_sha256=att_meta.checksum_sha256,
+                                        storage_key=att_key,
+                                        is_inline=att_meta.is_inline,
+                                    )
+                                )
+                            existing_keys.add(prep.remote_key)
+                            batch_saved += 1
+
+                        total_processed += len(batch_uids)
+                        total_saved += batch_saved
+
+                        sync_state = db.scalar(
+                            select(SyncState).where(
+                                SyncState.account_id == account_id,
+                                SyncState.folder_id == target.folder_id,
+                            )
+                        )
+                        if sync_state is not None:
+                            if remaining_after_batch:
+                                sync_state.resume_state = {
+                                    "remaining_uids": remaining_after_batch,
+                                    "target_uid_next": target_uid_next,
+                                }
+                            else:
+                                sync_state.uid_next = target_uid_next
+                                sync_state.resume_state = {}
+
+                        run = db.get(SyncRun, run_id)
+                        if run is not None:
+                            run.progress = {
+                                "total": total_planned,
+                                "processed": total_processed,
+                                "saved": total_saved,
+                            }
+                        db.commit()
+
+                    offset += len(batch_uids)
+
+        # 阶段 5：同步完成收尾
+        with session_factory() as db:
+            now = utc_now()
+            account = db.get(EmailAccount, account_id)
+            if account is not None:
+                account.last_synced_at = now
+            run = db.get(SyncRun, run_id)
+            if run is not None:
+                run.status = "completed"
+                run.finished_at = now
+                run.progress = {
+                    "total": total_planned,
+                    "processed": total_processed,
+                    "saved": total_saved,
+                }
+            db.commit()
+
+        logger.info(
+            "Completed sync run_id=%s account_id=%s saved=%d/%d",
+            run_id,
+            account_id,
+            total_saved,
+            total_planned,
+        )
+
+    except Exception as exc:
+        err_code = getattr(exc, "code", "sync_unexpected_error")
+        logger.warning(
+            "Sync failed run_id=%s account_id=%s error_code=%s",
+            run_id,
+            account_id,
+            err_code,
+        )
+        with session_factory() as db:
+            run = db.get(SyncRun, run_id)
+            if run is not None:
+                run.status = "failed"
+                run.error_code = str(err_code)[:128]
+                run.finished_at = utc_now()
+                db.commit()
+    finally:
+        account_lock.release()

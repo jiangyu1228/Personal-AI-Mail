@@ -53,12 +53,15 @@ class ConflictError(AppError):
 
 
 class ExternalServiceError(AppError):
-    """外部依赖（QQ IMAP/SMTP、云端 LLM）调用失败异常（502）。"""
+    """外部依赖（QQ IMAP/SMTP、云端 LLM）调用失败异常（默认 502）。"""
 
     def __init__(
-        self, message: str = "外部服务调用失败", code: str = "external_service_error"
+        self,
+        message: str = "外部服务调用失败",
+        code: str = "external_service_error",
+        status_code: int = 502,
     ) -> None:
-        super().__init__(message, code=code, status_code=502)
+        super().__init__(message, code=code, status_code=status_code)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
