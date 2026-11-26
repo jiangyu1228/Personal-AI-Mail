@@ -33,11 +33,13 @@ def list_messages_endpoint(
     folder_id: uuid.UUID | None = Query(default=None),
     is_read: bool | None = Query(default=None),
     is_starred: bool | None = Query(default=None),
+    ai_category: str | None = Query(default=None, max_length=64),
+    ai_status: str | None = Query(default=None, max_length=32),
     q: str | None = Query(default=None, max_length=200),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ) -> MailMessagePageOut:
-    """分页查询当前工作区的邮件列表，支持关键词、账号、文件夹与已读/星标筛选。"""
+    """分页查询当前工作区的邮件列表，支持关键词、账号、文件夹、已读/星标与 AI 分类/状态筛选。"""
     return list_mail_messages(
         db,
         workspace_id=workspace.id,
@@ -45,6 +47,8 @@ def list_messages_endpoint(
         folder_id=folder_id,
         is_read=is_read,
         is_starred=is_starred,
+        ai_category=ai_category,
+        ai_status=ai_status,
         query=q,
         page=page,
         page_size=page_size,

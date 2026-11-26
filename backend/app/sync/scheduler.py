@@ -3,6 +3,8 @@ import logging
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import select, update
 
+from app.ai.dependencies import build_default_llm_client
+from app.ai.service import analyze_messages_batch
 from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.models.identity import EmailAccount, utc_now
@@ -61,6 +63,7 @@ class SyncSchedulerManager:
                         requested_mode="auto",
                     )
                     run_id = run.id
+                llm_client = build_default_llm_client()
                 execute_sync_run(
                     run_id=run_id,
                     requested_mode="auto",
@@ -68,6 +71,12 @@ class SyncSchedulerManager:
                     provider_builder=build_mail_provider,
                     storage=storage,
                     batch_size=settings.sync_batch_size,
+                    on_messages_saved=lambda ws_id, ids: analyze_messages_batch(
+                        session_factory,
+                        workspace_id=ws_id,
+                        message_ids=ids,
+                        llm_client=llm_client,
+                    ),
                 )
             except Exception as exc:
                 logger.warning(

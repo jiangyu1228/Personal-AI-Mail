@@ -39,6 +39,8 @@ def list_mail_messages(
     folder_id: uuid.UUID | None = None,
     is_read: bool | None = None,
     is_starred: bool | None = None,
+    ai_category: str | None = None,
+    ai_status: str | None = None,
     query: str | None = None,
     page: int = 1,
     page_size: int = 20,
@@ -56,6 +58,10 @@ def list_mail_messages(
         filters.append(MailMessage.is_read.is_(is_read))
     if is_starred is not None:
         filters.append(MailMessage.is_starred.is_(is_starred))
+    if ai_category and ai_category.strip():
+        filters.append(AIAnalysis.category == ai_category.strip())
+    if ai_status and ai_status.strip():
+        filters.append(AIAnalysis.status == ai_status.strip())
     if query and query.strip():
         escaped = _escape_like_pattern(query.strip())
         kw = f"%{escaped}%"
@@ -67,9 +73,13 @@ def list_mail_messages(
             )
         )
 
-    total = int(
-        db.scalar(select(func.count(MailMessage.id)).where(*filters)) or 0
+    ai_join_cond = (AIAnalysis.message_id == MailMessage.id) & (
+        AIAnalysis.workspace_id == workspace_id
     )
+    count_stmt = select(func.count(MailMessage.id)).outerjoin(
+        AIAnalysis, ai_join_cond
+    ).where(*filters)
+    total = int(db.scalar(count_stmt) or 0)
 
     att_count_subq = (
         select(
@@ -88,7 +98,7 @@ def list_mail_messages(
             AIAnalysis,
         )
         .outerjoin(att_count_subq, att_count_subq.c.message_id == MailMessage.id)
-        .outerjoin(AIAnalysis, AIAnalysis.message_id == MailMessage.id)
+        .outerjoin(AIAnalysis, ai_join_cond)
         .where(*filters)
         .order_by(MailMessage.received_at.desc(), MailMessage.created_at.desc())
         .offset((safe_page - 1) * safe_size)
@@ -177,6 +187,12 @@ def get_mail_message_detail(
         ai_category=ai.category if ai is not None else None,
         ai_summary=ai.summary if ai is not None else None,
         ai_status=ai.status if ai is not None else None,
+        ai_action_items=(
+            list(ai.action_items)
+            if ai is not None and isinstance(ai.action_items, list)
+            else []
+        ),
+        ai_model_name=ai.model_name if ai is not None else None,
     )
 
 

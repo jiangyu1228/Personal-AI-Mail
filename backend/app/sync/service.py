@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
@@ -132,6 +133,7 @@ def execute_sync_run(
     provider_builder: MailProviderBuilder,
     storage: StorageBackend,
     batch_size: int = 25,
+    on_messages_saved: Callable[[uuid.UUID, list[uuid.UUID]], None] | None = None,
 ) -> None:
     """执行单次邮箱账号同步状态机（倒序分批 + 断点续传 + UIDNEXT 增量）。
 
@@ -157,6 +159,7 @@ def execute_sync_run(
                 db.commit()
         return
 
+    post_sync_ai_ids: list[uuid.UUID] = []
     try:
         # 阶段 1：短事务读取凭据与启用同步的文件夹，并标记 running
         with session_factory() as db:
@@ -178,6 +181,7 @@ def execute_sync_run(
             auth_code = decrypt_secret(cred.ciphertext)
             provider_type = account.provider
             email_address = account.email_address
+            account_ai_enabled = bool(account.ai_enabled)
             cutoff_dt = account.initial_cutoff_at or (
                 utc_now() - timedelta(days=30 * get_settings().sync_default_months)
             )
@@ -220,6 +224,7 @@ def execute_sync_run(
         total_planned = 0
         total_processed = 0
         total_saved = 0
+        newly_saved_message_ids: list[uuid.UUID] = []
         resolved_run_mode: str | None = None
 
         # 阶段 2~4：在 IMAP 会话内逐个文件夹确定游标并分批拉取
@@ -496,6 +501,7 @@ def execute_sync_run(
                                     )
                                 )
                             existing_keys.add(prep.remote_key)
+                            newly_saved_message_ids.append(mail_msg.id)
                             batch_saved += 1
 
                         total_processed += len(batch_uids)
@@ -554,6 +560,15 @@ def execute_sync_run(
             total_planned,
         )
 
+        # 仅记录待分析 ID，等 finally 释放 account_lock 后再执行阶段 6，避免 AI 批跑阻塞后续同步
+        if (
+            account_ai_enabled
+            and newly_saved_message_ids
+            and on_messages_saved is not None
+            and get_settings().ai_auto_analyze_after_sync
+        ):
+            post_sync_ai_ids = list(newly_saved_message_ids)
+
     except Exception as exc:
         err_code = getattr(exc, "code", "sync_unexpected_error")
         logger.warning(
@@ -571,3 +586,15 @@ def execute_sync_run(
                 db.commit()
     finally:
         account_lock.release()
+
+    # 阶段 6：在释放同步账号锁后触发新入库邮件的 AI 自动分析（异常隔离不影响同步结果）
+    if post_sync_ai_ids and on_messages_saved is not None:
+        try:
+            on_messages_saved(workspace_id, post_sync_ai_ids)
+        except Exception as ai_exc:
+            logger.warning(
+                "Post-sync AI analysis callback failed run_id=%s account_id=%s err=%s",
+                run_id,
+                account_id,
+                type(ai_exc).__name__,
+            )

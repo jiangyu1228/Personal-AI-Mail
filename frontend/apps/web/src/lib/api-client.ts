@@ -89,6 +89,39 @@ export interface MailMessagePage {
   page_size: number;
 }
 
+export interface AIActionItem {
+  title: string;
+  due_hint: string | null;
+}
+
+export type AIRuleType =
+  | "sender_blacklist"
+  | "domain_blacklist"
+  | "keyword_block";
+
+export interface AIFilterRuleItem {
+  id: string;
+  workspace_id: string;
+  rule_type: AIRuleType | string;
+  pattern: string;
+  is_enabled: boolean;
+  description: string | null;
+  created_at: string;
+}
+
+export interface AIAnalysisItem {
+  id: string;
+  workspace_id: string;
+  message_id: string;
+  category: string | null;
+  summary: string | null;
+  action_items: AIActionItem[];
+  model_name: string | null;
+  status: "pending" | "completed" | "blocked_by_rule" | "failed" | string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface MailMessageDetail {
   id: string;
   account_id: string;
@@ -109,6 +142,8 @@ export interface MailMessageDetail {
   ai_category: string | null;
   ai_summary: string | null;
   ai_status: string | null;
+  ai_action_items?: AIActionItem[];
+  ai_model_name?: string | null;
 }
 
 export interface SessionStore {
@@ -390,6 +425,8 @@ export function createApiClient(options?: {
       accountId?: string;
       isRead?: boolean;
       isStarred?: boolean;
+      aiCategory?: string;
+      aiStatus?: string;
       q?: string;
       page?: number;
       pageSize?: number;
@@ -399,6 +436,8 @@ export function createApiClient(options?: {
       if (params.isRead !== undefined) qs.set("is_read", String(params.isRead));
       if (params.isStarred !== undefined)
         qs.set("is_starred", String(params.isStarred));
+      if (params.aiCategory) qs.set("ai_category", params.aiCategory);
+      if (params.aiStatus) qs.set("ai_status", params.aiStatus);
       if (params.q && params.q.trim()) qs.set("q", params.q.trim());
       qs.set("page", String(params.page ?? 1));
       qs.set("page_size", String(params.pageSize ?? 20));
@@ -441,6 +480,81 @@ export function createApiClient(options?: {
       anchor.click();
       anchor.remove();
       window.URL.revokeObjectURL(url);
+    },
+
+    listAIRules(): Promise<AIFilterRuleItem[]> {
+      return requestJson<AIFilterRuleItem[]>("/ai/rules");
+    },
+
+    createAIRule(payload: {
+      rule_type: AIRuleType;
+      pattern: string;
+      description?: string;
+      is_enabled?: boolean;
+    }): Promise<AIFilterRuleItem> {
+      return requestJson<AIFilterRuleItem>("/ai/rules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    updateAIRule(
+      ruleId: string,
+      payload: {
+        rule_type?: AIRuleType;
+        pattern?: string;
+        description?: string;
+        is_enabled?: boolean;
+      }
+    ): Promise<AIFilterRuleItem> {
+      return requestJson<AIFilterRuleItem>(`/ai/rules/${ruleId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    async deleteAIRule(ruleId: string): Promise<void> {
+      await requestRaw(`/ai/rules/${ruleId}`, { method: "DELETE" });
+    },
+
+    importDefaultAIRules(): Promise<{
+      created_count: number;
+      total_rules: number;
+    }> {
+      return requestJson<{ created_count: number; total_rules: number }>(
+        "/ai/rules/import-defaults",
+        { method: "POST" }
+      );
+    },
+
+    reanalyzeMessage(messageId: string): Promise<AIAnalysisItem> {
+      return requestJson<AIAnalysisItem>(`/ai/messages/${messageId}/analyze`, {
+        method: "POST",
+      });
+    },
+
+    analyzePendingMessages(options?: {
+      includeFailed?: boolean;
+      limit?: number;
+      background?: boolean;
+    }): Promise<{ queued_count: number; background: boolean }> {
+      const qs = new URLSearchParams();
+      if (options?.includeFailed !== undefined) {
+        qs.set("include_failed", String(options.includeFailed));
+      }
+      if (options?.limit !== undefined) {
+        qs.set("limit", String(options.limit));
+      }
+      if (options?.background !== undefined) {
+        qs.set("background", String(options.background));
+      }
+      const query = qs.toString();
+      return requestJson<{ queued_count: number; background: boolean }>(
+        `/ai/analyze-pending${query ? `?${query}` : ""}`,
+        { method: "POST" }
+      );
     },
   };
 }

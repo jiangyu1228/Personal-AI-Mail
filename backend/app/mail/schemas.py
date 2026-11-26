@@ -1,7 +1,7 @@
 from datetime import datetime
 import uuid
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AttachmentOut(BaseModel):
@@ -69,6 +69,8 @@ class MailMessageDetailOut(BaseModel):
     ai_category: str | None = None
     ai_summary: str | None = None
     ai_status: str | None = None
+    ai_action_items: list[dict[str, str | None]] = Field(default_factory=list)
+    ai_model_name: str | None = None
 
 
 class UpdateMailFlagsRequest(BaseModel):

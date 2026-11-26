@@ -4,7 +4,9 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  AlertTriangle,
   ArrowLeft,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -18,7 +20,10 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  ShieldAlert,
+  Sparkles,
   Star,
+  Tag,
   X,
 } from "lucide-react";
 
@@ -41,6 +46,16 @@ import {
 } from "@/lib/format";
 
 type QuickFilter = "all" | "unread" | "starred";
+type AIFilterKey = "all" | "blocked" | (typeof AI_CATEGORIES)[number];
+
+const AI_CATEGORIES = [
+  "工作",
+  "通知",
+  "账单",
+  "订阅推广",
+  "安全验证",
+  "其他",
+] as const;
 
 export default function InboxHomePage() {
   const router = useRouter();
@@ -48,6 +63,7 @@ export default function InboxHomePage() {
   const [accounts, setAccounts] = useState<EmailAccountItem[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string>("");
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
+  const [aiFilter, setAiFilter] = useState<AIFilterKey>("all");
   const [searchInput, setSearchInput] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const [page, setPage] = useState(1);
@@ -62,14 +78,24 @@ export default function InboxHomePage() {
   );
   const [detail, setDetail] = useState<MailMessageDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [reanalyzingMessageId, setReanalyzingMessageId] = useState<
+    string | null
+  >(null);
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
 
   const [activeRun, setActiveRun] = useState<SyncRunItem | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const listGateRef = useRef(new LatestRequestGate());
   const detailGateRef = useRef(new LatestRequestGate());
+  const selectedMessageIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    selectedMessageIdRef.current = selectedMessageId;
+  }, [selectedMessageId]);
 
   const loadMessages = useCallback(async () => {
+    const ticket = listGateRef.current.next();
     setLoadingList(true);
     setBannerError(null);
     try {
@@ -77,20 +103,29 @@ export default function InboxHomePage() {
         accountId: selectedAccountId || undefined,
         isRead: quickFilter === "unread" ? false : undefined,
         isStarred: quickFilter === "starred" ? true : undefined,
+        aiCategory:
+          aiFilter !== "all" && aiFilter !== "blocked" ? aiFilter : undefined,
+        aiStatus: aiFilter === "blocked" ? "blocked_by_rule" : undefined,
         q: appliedQuery || undefined,
         page,
         pageSize,
       });
-      setMessages(res.items);
-      setTotal(res.total);
+      if (listGateRef.current.isLatest(ticket)) {
+        setMessages(res.items);
+        setTotal(res.total);
+      }
     } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : "加载邮件列表失败"
-      );
+      if (listGateRef.current.isLatest(ticket)) {
+        setBannerError(
+          err instanceof Error ? err.message : "加载邮件列表失败"
+        );
+      }
     } finally {
-      setLoadingList(false);
+      if (listGateRef.current.isLatest(ticket)) {
+        setLoadingList(false);
+      }
     }
-  }, [selectedAccountId, quickFilter, appliedQuery, page]);
+  }, [selectedAccountId, quickFilter, aiFilter, appliedQuery, page]);
 
   useEffect(() => {
     if (!apiClient.session.getAccessToken()) {
@@ -116,29 +151,45 @@ export default function InboxHomePage() {
     void loadMessages();
   }, [loadMessages]);
 
+  const activeRunId = activeRun?.id ?? null;
+  const activeRunIsRunning =
+    activeRun?.status === "pending" || activeRun?.status === "running";
+
   useEffect(() => {
-    if (
-      !activeRun ||
-      (activeRun.status !== "pending" && activeRun.status !== "running")
-    ) {
+    if (!activeRunId || !activeRunIsRunning) {
       return;
     }
+    let postAiRefreshTimer: number | null = null;
     const timer = window.setInterval(async () => {
       try {
-        const updated = await apiClient.getSyncRun(activeRun.id);
+        const updated = await apiClient.getSyncRun(activeRunId);
         setActiveRun(updated);
         if (isTerminalSyncStatus(updated.status)) {
           window.clearInterval(timer);
           void loadMessages();
           const accs = await apiClient.listAccounts();
           setAccounts(accs);
+          // 后端在同步完成后异步执行 AI 分析，若有新入库邮件则延迟补刷一次列表
+          if (
+            updated.status === "completed" &&
+            (updated.progress?.saved ?? 0) > 0
+          ) {
+            postAiRefreshTimer = window.setTimeout(() => {
+              void loadMessages();
+            }, 2500);
+          }
         }
       } catch {
         window.clearInterval(timer);
       }
     }, 1500);
-    return () => window.clearInterval(timer);
-  }, [activeRun, loadMessages]);
+    return () => {
+      window.clearInterval(timer);
+      if (postAiRefreshTimer !== null) {
+        window.clearTimeout(postAiRefreshTimer);
+      }
+    };
+  }, [activeRunId, activeRunIsRunning, loadMessages]);
 
   async function handleSelectMessage(item: MailMessageListItem) {
     const ticket = detailGateRef.current.next();
@@ -198,6 +249,50 @@ export default function InboxHomePage() {
       setBannerError(err instanceof Error ? err.message : "下载附件失败");
     } finally {
       setDownloadingAttId(null);
+    }
+  }
+
+  async function handleReanalyze() {
+    if (!detail) return;
+    const targetId = detail.id;
+    setReanalyzingMessageId(targetId);
+    setBannerError(null);
+    try {
+      const res = await apiClient.reanalyzeMessage(targetId);
+      setDetail((prev) =>
+        prev && prev.id === targetId
+          ? {
+              ...prev,
+              ai_category: res.category,
+              ai_summary: res.summary,
+              ai_status: res.status,
+              ai_action_items: res.action_items,
+              ai_model_name: res.model_name,
+            }
+          : prev
+      );
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === targetId
+            ? {
+                ...m,
+                ai_category: res.category,
+                ai_summary: res.summary,
+                ai_status: res.status,
+              }
+            : m
+        )
+      );
+      // 若当前处于特定 AI 分类/安全拦截筛选视图，重分析后可能不再匹配该筛选，需刷新列表
+      if (aiFilter !== "all") {
+        void loadMessages();
+      }
+    } catch (err) {
+      if (selectedMessageIdRef.current === targetId) {
+        setBannerError(err instanceof Error ? err.message : "重新分析失败");
+      }
+    } finally {
+      setReanalyzingMessageId((curr) => (curr === targetId ? null : curr));
     }
   }
 
@@ -313,6 +408,73 @@ export default function InboxHomePage() {
         <div className="space-y-1.5">
           <div className="flex items-center justify-between px-2">
             <span className="text-xs font-medium text-muted-foreground">
+              AI 智能分类
+            </span>
+            <Link
+              href="/settings/ai-rules"
+              className="text-xs text-primary hover:underline"
+              onClick={() => setMobileMenuOpen(false)}
+            >
+              规则
+            </Link>
+          </div>
+          <div className="flex flex-wrap gap-1 px-1">
+            <button
+              type="button"
+              onClick={() => {
+                setAiFilter("all");
+                setPage(1);
+                setMobileMenuOpen(false);
+              }}
+              className={`rounded-md px-2 py-1 text-xs transition-colors ${
+                aiFilter === "all"
+                  ? "bg-primary/10 font-medium text-primary"
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
+              }`}
+            >
+              全部
+            </button>
+            {AI_CATEGORIES.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => {
+                  setAiFilter(cat);
+                  setPage(1);
+                  setMobileMenuOpen(false);
+                }}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors ${
+                  aiFilter === cat
+                    ? "bg-primary/10 font-medium text-primary"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                }`}
+              >
+                <Tag className="h-3 w-3" />
+                {cat}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => {
+                setAiFilter("blocked");
+                setPage(1);
+                setMobileMenuOpen(false);
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors ${
+                aiFilter === "blocked"
+                  ? "bg-amber-100 font-medium text-amber-800"
+                  : "text-amber-700/80 hover:bg-amber-50"
+              }`}
+            >
+              <ShieldAlert className="h-3 w-3" />
+              安全拦截
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between px-2">
+            <span className="text-xs font-medium text-muted-foreground">
               邮箱账号
             </span>
             <Link
@@ -378,6 +540,12 @@ export default function InboxHomePage() {
       </div>
 
       <div className="space-y-2 border-t pt-3">
+        <Link href="/settings/ai-rules" className="block">
+          <Button variant="ghost" size="sm" className="w-full justify-start">
+            <ShieldAlert className="h-4 w-4" />
+            AI 拦截规则设置
+          </Button>
+        </Link>
         <Link href="/accounts" className="block">
           <Button variant="ghost" size="sm" className="w-full justify-start">
             <Settings2 className="h-4 w-4" />
@@ -611,9 +779,22 @@ export default function InboxHomePage() {
                         </div>
                       </div>
 
-                      {msg.ai_category && (
-                        <div className="flex items-center gap-1.5 pt-0.5">
-                          <Badge variant="default">{msg.ai_category}</Badge>
+                      {(msg.ai_category ||
+                        msg.ai_status === "blocked_by_rule" ||
+                        msg.ai_status === "failed") && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          {msg.ai_category && (
+                            <Badge variant="default">{msg.ai_category}</Badge>
+                          )}
+                          {msg.ai_status === "blocked_by_rule" && (
+                            <Badge variant="warning">
+                              <ShieldAlert className="mr-1 h-3 w-3" />
+                              已由安全规则拦截
+                            </Badge>
+                          )}
+                          {msg.ai_status === "failed" && (
+                            <Badge variant="outline">AI 分析未完成</Badge>
+                          )}
                         </div>
                       )}
 
@@ -721,6 +902,95 @@ export default function InboxHomePage() {
                         {detail.folder_name && ` · 文件夹：${detail.folder_name}`}
                       </p>
                     </div>
+                  </div>
+
+                  {/* AI 整理摘要、拦截状态与待办清单卡片 */}
+                  <div className="rounded-xl border bg-card p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                          <Sparkles className="h-3.5 w-3.5 text-primary" />
+                          AI 智能整理
+                        </span>
+                        {detail.ai_category && (
+                          <Badge variant="default">{detail.ai_category}</Badge>
+                        )}
+                        {detail.ai_status === "blocked_by_rule" && (
+                          <Badge variant="warning">
+                            <ShieldAlert className="mr-1 h-3 w-3" />
+                            已由安全规则拦截（未发送至云端）
+                          </Badge>
+                        )}
+                        {detail.ai_status === "failed" && (
+                          <Badge variant="outline">
+                            <AlertTriangle className="mr-1 h-3 w-3 text-amber-600" />
+                            分析失败
+                          </Badge>
+                        )}
+                        {detail.ai_model_name && (
+                          <span className="text-[11px] text-muted-foreground">
+                            {detail.ai_model_name}
+                          </span>
+                        )}
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={reanalyzingMessageId === detail.id}
+                        onClick={() => void handleReanalyze()}
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${
+                            reanalyzingMessageId === detail.id
+                              ? "animate-spin"
+                              : ""
+                          }`}
+                        />
+                        {reanalyzingMessageId === detail.id
+                          ? "分析中…"
+                          : "重新分析"}
+                      </Button>
+                    </div>
+
+                    {detail.ai_summary ? (
+                      <p className="text-sm text-foreground/90 leading-relaxed">
+                        {detail.ai_summary}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        该邮件尚未生成 AI 摘要，可点击右侧「重新分析」立即触发。
+                      </p>
+                    )}
+
+                    {detail.ai_action_items &&
+                      detail.ai_action_items.length > 0 && (
+                        <div className="space-y-1.5 border-t pt-2.5">
+                          <p className="text-xs font-medium text-muted-foreground">
+                            提取待办（{detail.ai_action_items.length} 项）
+                          </p>
+                          <ul className="space-y-1.5">
+                            {detail.ai_action_items.map((item, idx) => (
+                              <li
+                                key={`${item.title}-${idx}`}
+                                className="flex items-start justify-between gap-2 text-xs"
+                              >
+                                <span className="inline-flex items-start gap-1.5 text-foreground">
+                                  <CheckSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+                                  <span>{item.title}</span>
+                                </span>
+                                {item.due_hint && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="shrink-0"
+                                  >
+                                    {item.due_hint}
+                                  </Badge>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
                   </div>
 
                   {detail.attachments.length > 0 && (

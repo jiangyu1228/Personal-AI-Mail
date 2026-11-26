@@ -90,3 +90,73 @@ test("terminal sync status and LatestRequestGate prevent stale detail race", () 
   assert.equal(gate.isLatest(ticket1), false);
   assert.equal(gate.isLatest(ticket2), true);
 });
+
+test("apiClient supports AI filter queries, rules CRUD and message reanalysis", async () => {
+  const store = new MemorySessionStore({
+    accessToken: "token-ok",
+    workspaceId: "ws-001",
+  });
+  const requests: Array<{ url: string; method: string }> = [];
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    requests.push({ url, method });
+
+    if (url.includes("/mail/messages?")) {
+      return new Response(
+        JSON.stringify({ items: [], total: 0, page: 1, page_size: 20 }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/ai/rules/import-defaults")) {
+      return new Response(
+        JSON.stringify({ created_count: 4, total_rules: 4 }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/ai/messages/msg-1/analyze")) {
+      return new Response(
+        JSON.stringify({
+          id: "ana-1",
+          workspace_id: "ws-001",
+          message_id: "msg-1",
+          category: "工作",
+          summary: "一句话摘要",
+          action_items: [{ title: "跟进", due_hint: null }],
+          model_name: "gpt-4o-mini",
+          status: "completed",
+          created_at: "2026-11-26T00:00:00Z",
+          updated_at: "2026-11-26T00:00:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (method === "DELETE") {
+      return new Response(null, { status: 204 });
+    }
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  const client = createApiClient({
+    baseUrl: "http://localhost:8000",
+    sessionStore: store,
+    fetchImpl: fakeFetch,
+  });
+
+  await client.listMessages({ aiCategory: "工作", aiStatus: "completed" });
+  assert.ok(requests[0].url.includes("ai_category=%E5%B7%A5%E4%BD%9C"));
+  assert.ok(requests[0].url.includes("ai_status=completed"));
+
+  const imp = await client.importDefaultAIRules();
+  assert.equal(imp.created_count, 4);
+
+  const analysis = await client.reanalyzeMessage("msg-1");
+  assert.equal(analysis.category, "工作");
+
+  await client.deleteAIRule("rule-1");
+  assert.equal(requests[requests.length - 1].method, "DELETE");
+});
