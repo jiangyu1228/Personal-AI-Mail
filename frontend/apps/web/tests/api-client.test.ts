@@ -160,3 +160,95 @@ test("apiClient supports AI filter queries, rules CRUD and message reanalysis", 
   await client.deleteAIRule("rule-1");
   assert.equal(requests[requests.length - 1].method, "DELETE");
 });
+
+test("apiClient supports M3 reply draft and send-mail approval lifecycle", async () => {
+  const store = new MemorySessionStore({
+    accessToken: "token-ok",
+    workspaceId: "ws-001",
+  });
+  const requests: Array<{ url: string; method: string; body?: string }> = [];
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? init.body : undefined;
+    requests.push({ url, method, body });
+
+    if (url.endsWith("/ai/messages/msg-1/draft-reply")) {
+      return new Response(
+        JSON.stringify({
+          subject: "Re: 测试主题",
+          body_text: "您好，收到您的邮件。",
+          model_name: "gpt-4o-mini",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/approvals/send-mail")) {
+      return new Response(
+        JSON.stringify({
+          id: "app-1",
+          workspace_id: "ws-001",
+          action_type: "send_mail",
+          status: "pending",
+          payload: {
+            account_id: "acc-1",
+            account_email: "owner@qq.com",
+            to_recipients: ["bob@example.com"],
+            cc_recipients: [],
+            subject: "Re: 测试主题",
+            body_text: "您好，收到您的邮件。",
+          },
+          executed_at: null,
+          created_at: "2026-11-26T00:00:00Z",
+          updated_at: "2026-11-26T00:00:00Z",
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/approvals/app-1/approve")) {
+      return new Response(
+        JSON.stringify({
+          id: "app-1",
+          workspace_id: "ws-001",
+          action_type: "send_mail",
+          status: "executed",
+          payload: { sent_message_id: "<123@qq.com>" },
+          executed_at: "2026-11-26T00:01:00Z",
+          created_at: "2026-11-26T00:00:00Z",
+          updated_at: "2026-11-26T00:01:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  const client = createApiClient({
+    baseUrl: "http://localhost:8000",
+    sessionStore: store,
+    fetchImpl: fakeFetch,
+  });
+
+  const draft = await client.draftReply("msg-1", "确认收到");
+  assert.equal(draft.subject, "Re: 测试主题");
+
+  const pending = await client.createSendMailApproval({
+    idempotency_key: "idem-1",
+    account_id: "acc-1",
+    to_recipients: ["bob@example.com"],
+    cc_recipients: [],
+    subject: draft.subject,
+    body_text: draft.body_text,
+  });
+  assert.equal(pending.status, "pending");
+
+  const executed = await client.approveApproval("app-1");
+  assert.equal(executed.status, "executed");
+
+  await client.listApprovals("executed");
+  assert.ok(requests[requests.length - 1].url.includes("status=executed"));
+});
