@@ -1,1 +1,3 @@
-# M1: QQ IMAP account binding and encrypted credential management
+from app.accounts.router import router
+
+__all__ = ["router"]
