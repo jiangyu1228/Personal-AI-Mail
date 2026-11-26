@@ -5,6 +5,9 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.accounts.dependencies import get_provider_builder
+from app.ai.dependencies import get_llm_client
+from app.ai.llm.client import LLMClient
+from app.ai.service import analyze_messages_batch
 from app.auth.dependencies import get_current_workspace
 from app.core.database import get_db
 from app.models.identity import Workspace
@@ -35,6 +38,7 @@ def trigger_account_sync_endpoint(
     provider_builder: Annotated[MailProviderBuilder, Depends(get_provider_builder)],
     storage: Annotated[StorageBackend, Depends(get_storage)],
     batch_size: Annotated[int, Depends(get_sync_batch_size)],
+    llm_client: Annotated[LLMClient | None, Depends(get_llm_client)],
     mode: SyncModeParam = Query(default="auto"),
     background: bool = Query(default=True),
 ) -> SyncRunOut:
@@ -52,6 +56,14 @@ def trigger_account_sync_endpoint(
         db.commit()
     db.expunge_all()
 
+    def _post_sync_ai(ws_id: uuid.UUID, saved_ids: list[uuid.UUID]) -> None:
+        analyze_messages_batch(
+            session_factory,
+            workspace_id=ws_id,
+            message_ids=saved_ids,
+            llm_client=llm_client,
+        )
+
     if background:
         background_tasks.add_task(
             execute_sync_run,
@@ -61,6 +73,7 @@ def trigger_account_sync_endpoint(
             provider_builder=provider_builder,
             storage=storage,
             batch_size=batch_size,
+            on_messages_saved=_post_sync_ai,
         )
         return initial_out
 
@@ -71,6 +84,7 @@ def trigger_account_sync_endpoint(
         provider_builder=provider_builder,
         storage=storage,
         batch_size=batch_size,
+        on_messages_saved=_post_sync_ai,
     )
     updated_run = get_sync_run(db, workspace_id=workspace.id, run_id=run_id)
     return SyncRunOut.model_validate(updated_run)

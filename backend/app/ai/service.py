@@ -1,0 +1,381 @@
+"""AI 拦截规则管理与云端邮件分析流水线服务。
+
+核心约束：
+1. 所有规则与分析读写均严格限制 workspace_id；
+2. 组装 Prompt 前必经本地 evaluate_filter_rules 前置拦截，命中即标记 blocked_by_rule 且不调用 LLM；
+3. 等待外部 LLM 响应期间绝不持有数据库事务，采用「读短事务 -> 外部 I/O -> 写短事务」模式。
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import logging
+import uuid
+
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.ai.llm.client import LLMClient
+from app.ai.rules.matcher import RuleCandidate, evaluate_filter_rules
+from app.ai.schemas import AIFilterRuleCreate, AIFilterRuleUpdate
+from app.core.exceptions import NotFoundError
+from app.models.ai_approval import AIAnalysis, AIFilterRule
+from app.models.identity import utc_now
+from app.models.mail import MailMessage
+from app.shared.constants import DEFAULT_AI_FILTER_RULES
+
+logger = logging.getLogger("app.ai")
+
+BLOCKED_SUMMARY_TEXT = "已由本地安全规则拦截，未发送至云端模型"
+MISSING_LLM_KEY_SUMMARY = "未配置云端 LLM API Key，暂无法自动分析"
+FAILED_LLM_SUMMARY = "云端模型分析失败，请稍后重试"
+
+
+@dataclass(frozen=True)
+class _MailSnapshot:
+    message_id: uuid.UUID
+    sender: str
+    subject: str
+    body_text: str
+    received_at_iso: str
+
+
+def list_filter_rules(
+    db: Session, *, workspace_id: uuid.UUID
+) -> list[AIFilterRule]:
+    """列出工作区内的全部 AI 敏感拦截规则。"""
+    stmt = (
+        select(AIFilterRule)
+        .where(AIFilterRule.workspace_id == workspace_id)
+        .order_by(AIFilterRule.created_at.asc())
+    )
+    return list(db.scalars(stmt))
+
+
+def create_filter_rule(
+    db: Session, *, workspace_id: uuid.UUID, payload: AIFilterRuleCreate
+) -> AIFilterRule:
+    """在指定工作区内创建一条本地敏感拦截规则。"""
+    rule = AIFilterRule(
+        workspace_id=workspace_id,
+        rule_type=payload.rule_type,
+        pattern=payload.pattern,
+        description=payload.description.strip() if payload.description else None,
+        is_enabled=payload.is_enabled,
+    )
+    db.add(rule)
+    db.commit()
+    db.refresh(rule)
+    return rule
+
+
+def update_filter_rule(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    rule_id: uuid.UUID,
+    payload: AIFilterRuleUpdate,
+) -> AIFilterRule:
+    """更新指定工作区内的敏感拦截规则。"""
+    rule = db.scalar(
+        select(AIFilterRule).where(
+            AIFilterRule.id == rule_id,
+            AIFilterRule.workspace_id == workspace_id,
+        )
+    )
+    if rule is None:
+        raise NotFoundError("拦截规则不存在")
+
+    if payload.rule_type is not None:
+        rule.rule_type = payload.rule_type
+    if payload.pattern is not None:
+        rule.pattern = payload.pattern
+    if payload.description is not None:
+        rule.description = payload.description.strip() or None
+    if payload.is_enabled is not None:
+        rule.is_enabled = payload.is_enabled
+
+    db.commit()
+    db.refresh(rule)
+    return rule
+
+
+def delete_filter_rule(
+    db: Session, *, workspace_id: uuid.UUID, rule_id: uuid.UUID
+) -> None:
+    """删除指定工作区内的敏感拦截规则。"""
+    rule = db.scalar(
+        select(AIFilterRule).where(
+            AIFilterRule.id == rule_id,
+            AIFilterRule.workspace_id == workspace_id,
+        )
+    )
+    if rule is None:
+        raise NotFoundError("拦截规则不存在")
+    db.delete(rule)
+    db.commit()
+
+
+def import_default_filter_rules(
+    db: Session, *, workspace_id: uuid.UUID
+) -> tuple[int, int]:
+    """幂等导入推荐的默认敏感拦截规则（按 rule_type + 小写 pattern 去重）。"""
+    existing_rules = list_filter_rules(db, workspace_id=workspace_id)
+    existing_keys = {
+        (r.rule_type, r.pattern.strip().lower()) for r in existing_rules
+    }
+
+    created_count = 0
+    for item in DEFAULT_AI_FILTER_RULES:
+        key = (item["rule_type"], item["pattern"].strip().lower())
+        if key in existing_keys:
+            continue
+        db.add(
+            AIFilterRule(
+                workspace_id=workspace_id,
+                rule_type=item["rule_type"],
+                pattern=item["pattern"],
+                description=item.get("description"),
+                is_enabled=True,
+            )
+        )
+        existing_keys.add(key)
+        created_count += 1
+
+    if created_count > 0:
+        db.commit()
+
+    return created_count, len(existing_keys)
+
+
+def list_pending_message_ids(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    include_failed: bool = False,
+    limit: int = 50,
+) -> list[uuid.UUID]:
+    """查询工作区内尚未完成分析（或失败待补跑）的邮件 ID 列表。"""
+    safe_limit = max(1, min(limit, 200))
+    status_cond = (
+        or_(AIAnalysis.id.is_(None), AIAnalysis.status.in_(("pending", "failed")))
+        if include_failed
+        else or_(AIAnalysis.id.is_(None), AIAnalysis.status == "pending")
+    )
+    stmt = (
+        select(MailMessage.id)
+        .outerjoin(
+            AIAnalysis,
+            (AIAnalysis.message_id == MailMessage.id)
+            & (AIAnalysis.workspace_id == workspace_id),
+        )
+        .where(
+            MailMessage.workspace_id == workspace_id,
+            status_cond,
+        )
+        .order_by(MailMessage.received_at.desc())
+        .limit(safe_limit)
+    )
+    return list(db.scalars(stmt))
+
+
+def _upsert_analysis(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    message_id: uuid.UUID,
+    status: str,
+    category: str | None,
+    summary: str | None,
+    action_items: list[dict[str, str | None]],
+    model_name: str | None,
+) -> AIAnalysis:
+    record = db.scalar(
+        select(AIAnalysis).where(
+            AIAnalysis.message_id == message_id,
+            AIAnalysis.workspace_id == workspace_id,
+        )
+    )
+    now = utc_now()
+    if record is None:
+        record = AIAnalysis(
+            workspace_id=workspace_id,
+            message_id=message_id,
+            category=category,
+            summary=summary,
+            action_items=action_items,
+            model_name=model_name,
+            status=status,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(record)
+    else:
+        record.category = category
+        record.summary = summary
+        record.action_items = action_items
+        record.model_name = model_name
+        record.status = status
+        record.updated_at = now
+
+    db.commit()
+    db.refresh(record)
+    return record
+
+
+def analyze_single_message(
+    session_factory: sessionmaker[Session],
+    *,
+    workspace_id: uuid.UUID,
+    message_id: uuid.UUID,
+    llm_client: LLMClient | None,
+) -> AIAnalysis:
+    """分析单封邮件：短事务读数据 -> 本地前置拦截 -> 云端 LLM -> 短事务写回。"""
+    # 短事务 1：读取邮件内容快照与启用的拦截规则，随后立即释放数据库连接
+    with session_factory() as db:
+        msg = db.scalar(
+            select(MailMessage).where(
+                MailMessage.id == message_id,
+                MailMessage.workspace_id == workspace_id,
+            )
+        )
+        if msg is None:
+            raise NotFoundError("邮件不存在")
+
+        snapshot = _MailSnapshot(
+            message_id=msg.id,
+            sender=msg.sender,
+            subject=msg.subject,
+            body_text=msg.body_text,
+            received_at_iso=msg.received_at.isoformat(),
+        )
+
+        db_rules = list(
+            db.scalars(
+                select(AIFilterRule)
+                .where(
+                    AIFilterRule.workspace_id == workspace_id,
+                    AIFilterRule.is_enabled.is_(True),
+                )
+                .order_by(AIFilterRule.created_at.asc())
+            )
+        )
+        rule_candidates = [
+            RuleCandidate(
+                id=r.id,
+                rule_type=r.rule_type,
+                pattern=r.pattern,
+                is_enabled=r.is_enabled,
+                description=r.description,
+            )
+            for r in db_rules
+        ]
+
+    # 本地前置拦截网关（不持有 DB 事务，命中则严禁调用云端 LLM）
+    match_res = evaluate_filter_rules(
+        sender=snapshot.sender,
+        subject=snapshot.subject,
+        body_text=snapshot.body_text,
+        rules=rule_candidates,
+    )
+    if match_res.blocked:
+        logger.info(
+            "AI analysis blocked by local rule message_id=%s rule_id=%s rule_type=%s",
+            message_id,
+            match_res.rule_id,
+            match_res.rule_type,
+        )
+        with session_factory() as db:
+            return _upsert_analysis(
+                db,
+                workspace_id=workspace_id,
+                message_id=message_id,
+                status="blocked_by_rule",
+                category=None,
+                summary=BLOCKED_SUMMARY_TEXT,
+                action_items=[],
+                model_name="local_rule_engine",
+            )
+
+    # 未命中拦截规则：检查是否配置云端 LLM 客户端
+    if llm_client is None:
+        logger.info(
+            "AI analysis skipped (no LLM API key) message_id=%s", message_id
+        )
+        with session_factory() as db:
+            return _upsert_analysis(
+                db,
+                workspace_id=workspace_id,
+                message_id=message_id,
+                status="failed",
+                category=None,
+                summary=MISSING_LLM_KEY_SUMMARY,
+                action_items=[],
+                model_name=None,
+            )
+
+    # 外部网络 I/O（不持有 DB 事务）
+    try:
+        llm_res = llm_client.analyze_email(
+            sender=snapshot.sender,
+            subject=snapshot.subject,
+            received_at_iso=snapshot.received_at_iso,
+            body_text=snapshot.body_text,
+        )
+    except Exception as exc:
+        err_code = getattr(exc, "code", "llm_unexpected_error")
+        logger.warning(
+            "AI analysis failed message_id=%s error_code=%s",
+            message_id,
+            err_code,
+        )
+        with session_factory() as db:
+            return _upsert_analysis(
+                db,
+                workspace_id=workspace_id,
+                message_id=message_id,
+                status="failed",
+                category=None,
+                summary=FAILED_LLM_SUMMARY,
+                action_items=[],
+                model_name=None,
+            )
+
+    # 短事务 2：写回结构化分析结果
+    with session_factory() as db:
+        return _upsert_analysis(
+            db,
+            workspace_id=workspace_id,
+            message_id=message_id,
+            status="completed",
+            category=llm_res.category,
+            summary=llm_res.summary,
+            action_items=llm_res.action_items,
+            model_name=llm_res.model_name,
+        )
+
+
+def analyze_messages_batch(
+    session_factory: sessionmaker[Session],
+    *,
+    workspace_id: uuid.UUID,
+    message_ids: Sequence[uuid.UUID],
+    llm_client: LLMClient | None,
+) -> int:
+    """批量顺序分析多封邮件，单封异常隔离不中断整批任务。"""
+    processed = 0
+    for msg_id in message_ids:
+        try:
+            analyze_single_message(
+                session_factory,
+                workspace_id=workspace_id,
+                message_id=msg_id,
+                llm_client=llm_client,
+            )
+            processed += 1
+        except NotFoundError:
+            continue
+        except Exception:
+            logger.warning(
+                "Unexpected error in batch AI analysis message_id=%s", msg_id
+            )
+    return processed

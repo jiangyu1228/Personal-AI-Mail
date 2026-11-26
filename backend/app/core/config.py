@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     sync_scheduler_enabled: bool = False
     sync_interval_minutes: int = 5
 
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_api_key: str = ""
+    llm_model: str = "gpt-4o-mini"
+    llm_timeout_seconds: float = 30.0
+    llm_max_input_chars: int = 8000
+    ai_auto_analyze_after_sync: bool = True
+
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> "Settings":
         """生产环境下强制禁止使用仓库默认占位密钥。"""
