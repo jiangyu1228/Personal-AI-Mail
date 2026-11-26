@@ -79,3 +79,51 @@ class MailProvider(ABC):
         self, remote_folder: str, uids: list[int]
     ) -> list[FetchedRawMessage]:
         """以只读不改状态方式（BODY.PEEK[]）批量拉取指定 UID 的原始邮件。"""
+
+
+@dataclass(frozen=True)
+class OutboundEmailMessage:
+    """待通过 SMTP 发送的标准纯文本外发邮件载荷。"""
+
+    from_email: str
+    to_recipients: tuple[str, ...]
+    cc_recipients: tuple[str, ...] = ()
+    subject: str = ""
+    body_text: str = ""
+    in_reply_to: str | None = None
+    references: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SentMailReceipt:
+    """SMTP 发送成功后的协议回执信息。"""
+
+    internet_message_id: str
+
+
+class MailSender(ABC):
+    """邮箱外发协议抽象基类，隔离具体服务商 SMTP 细节。"""
+
+    def __enter__(self) -> "MailSender":
+        self.connect()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @abstractmethod
+    def connect(self) -> None:
+        """建立 SMTP 安全连接并完成认证。"""
+
+    @abstractmethod
+    def close(self) -> None:
+        """关闭 SMTP 连接并释放客户端资源。"""
+
+    @abstractmethod
+    def send_message(self, message: OutboundEmailMessage) -> SentMailReceipt:
+        """发送单封外发邮件并返回生成的 Message-ID 回执。"""

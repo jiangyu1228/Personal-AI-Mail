@@ -11,7 +11,7 @@
 | **M0** | 工程底座与存储就绪（Compose、数据库迁移、JWT 鉴权、LocalDiskStorage、CLI） | **已完成** | 2026-11-25 |
 | **M1** | QQ 邮箱同步引擎与纯文本收件箱（账号绑定、IMAP 倒序分批、MIME 解析、Next.js 收件箱） | **已完成** | 2026-11-26 |
 | **M2** | 云端 AI 自动整理与敏感拦截（拦截规则、OpenAI 兼容接口结构化输出、自动流水线、Web AI 视图） | **已完成** | 2026-11-26 |
-| **M3** | SMTP 发信与人工审批闭环（AI 拟稿、审批状态机幂等、QQ SMTP 执行、发送前二次确认弹窗） | **未开始** | - |
+| **M3** | SMTP 发信与人工审批闭环（AI 拟稿、审批状态机幂等、QQ SMTP 执行、发送前二次确认弹窗） | **已完成** | 2026-11-26 |
 
 ---
 
@@ -42,14 +42,15 @@
 - [x] 前端增加固定 6 分类与安全拦截筛选、摘要/待办展示、拦截标识、重新分析与 AI 拦截规则配置页（`/settings/ai-rules`）
 
 ### M3：SMTP 发信与人工审批闭环
-- [ ] 实现 AI 辅助拟稿接口（结合上下文生成草稿，不直接发送）
-- [ ] 实现 `approvals` 状态机（`pending -> approved -> executed` / `rejected`）与 `idempotency_key` 防重
-- [ ] 实现 `QQSmtpProvider`（`smtp.qq.com:465` SSL、MIME 组装与 `In-Reply-To` 线程保持）
-- [ ] 前端实现回复编辑器与发送前人工二次确认弹窗
+- [x] 实现 AI 辅助拟稿接口（结合上下文生成草稿，不直接发送，严格遵循本地敏感规则与账号 `ai_enabled` 前置拦截）
+- [x] 实现 `approvals` 状态机（原子 CAS `pending -> approved -> executed` / `rejected` / `failed`）与工作区作用域 `idempotency_key` 防重
+- [x] 抽象 `MailSender` 并实现 `QQSmtpProvider`（`smtp.qq.com:465` SSL、UTF-8 MIME 组装、CRLF/Unicode 头注入拦截与 `In-Reply-To`/`References` 线程保持）
+- [x] 前端实现写信/回复编辑器、发送前人工二次确认弹窗与发信审批审计页（`/approvals`）
 
 ---
 
 ## 更新记录
+- **2026-11-26**：完成 M3 SMTP 发信与人工审批闭环全部前后端模块开发、独立代码审查与全部 Important 项加固（含逗号展示名 MIME 兼容、Unicode 行分隔符与畸形域名拦截、末尾真实回复地址提取防欺骗、二次确认失败状态同步防 409 死锁、账号 `ai_enabled` 拟稿校验与 `connect` 异常连接释放；后端 `pytest` 39/39 通过，前端 `npm test` 6/6、`typecheck`、`next build` 通过，`alembic upgrade head --sql` 与 `docker compose config --quiet` 通过，M0~M3 全里程碑达成）。
 - **2026-11-26**：完成 M2 云端 AI 自动整理与敏感拦截全部前后端模块开发、独立代码审查及 7 项审查加固（含逗号显示名黑名单绕过修复、同步锁在 AI 回调前释放、`analyze-pending` 遵循账号 `ai_enabled`、并发 upsert 冲突回滚转更新、前端列表竞态保护与按邮件隔离重分析状态；后端 `pytest` 29/29 通过，前端 `npm test` 4/4、`typecheck`、`next build` 通过，`alembic upgrade head --sql` 与 `docker compose config --quiet` 通过）。
 - **2026-11-26**：完成 M0 + M1 代码审查 8 项加固（日志占位符脱敏修复、生产环境默认密钥防护、`auth` 错误响应统一、外部 IMAP 调用前释放挂起事务、搜索通配符转义、增量断点模式保留、`Dockerfile` 构建顺序、前端中断刷新与详情防竞态；后端 `pytest` 16/16 通过，前端 `npm test` 3/3、`typecheck`、`next build` 通过）。
 - **2026-11-26**：完成 M1 QQ 邮箱同步引擎与纯文本收件箱全部前后端模块开发与验证（后端 `pytest` 15/15 通过，前端 `npm test`、`typecheck`、`next build` 通过）。

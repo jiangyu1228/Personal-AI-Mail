@@ -95,3 +95,17 @@ class AnalyzePendingOut(BaseModel):
 
     queued_count: int
     background: bool
+
+
+class DraftReplyRequest(BaseModel):
+    """AI 辅助回复拟稿请求体。"""
+
+    instruction: str | None = Field(default=None, max_length=500)
+
+
+class DraftReplyOut(BaseModel):
+    """AI 辅助回复拟稿响应模型（仅作编辑器草稿，不直接发送）。"""
+
+    subject: str
+    body_text: str
+    model_name: str

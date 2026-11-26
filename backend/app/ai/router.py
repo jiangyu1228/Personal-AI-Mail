@@ -12,6 +12,8 @@ from app.ai.schemas import (
     AIFilterRuleOut,
     AIFilterRuleUpdate,
     AnalyzePendingOut,
+    DraftReplyOut,
+    DraftReplyRequest,
     ImportDefaultRulesOut,
 )
 from app.ai.service import (
@@ -19,6 +21,7 @@ from app.ai.service import (
     analyze_single_message,
     create_filter_rule,
     delete_filter_rule,
+    generate_message_reply_draft,
     import_default_filter_rules,
     list_filter_rules,
     list_pending_message_ids,
@@ -164,4 +167,35 @@ def analyze_pending_endpoint(
 
     return AnalyzePendingOut(
         queued_count=len(message_ids), background=background
+    )
+
+
+@router.post("/messages/{message_id}/draft-reply", response_model=DraftReplyOut)
+def draft_reply_endpoint(
+    message_id: uuid.UUID,
+    body: DraftReplyRequest,
+    workspace: Annotated[Workspace, Depends(get_current_workspace)],
+    db: Annotated[Session, Depends(get_db)],
+    session_factory: Annotated[
+        sessionmaker[Session], Depends(get_ai_session_factory)
+    ],
+    llm_client: Annotated[LLMClient | None, Depends(get_llm_client)],
+) -> DraftReplyOut:
+    """结合指定邮件上下文生成 AI 回复草稿（不直接发送，敏感邮件由本地规则拦截）。"""
+    workspace_id = workspace.id
+    if db.in_transaction():
+        db.commit()
+    db.expunge_all()
+
+    draft = generate_message_reply_draft(
+        session_factory,
+        workspace_id=workspace_id,
+        message_id=message_id,
+        llm_client=llm_client,
+        instruction=body.instruction,
+    )
+    return DraftReplyOut(
+        subject=draft.subject,
+        body_text=draft.body_text,
+        model_name=draft.model_name,
     )

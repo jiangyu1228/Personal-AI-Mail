@@ -67,3 +67,70 @@ export class LatestRequestGate {
     return ticket === this.seq;
   }
 }
+
+/**
+ * 将收件人输入串按顶层逗号/中文逗号/分号/换行拆分，保留双引号与尖括号内部的逗号。
+ */
+export function splitRecipientInput(raw: string): string[] {
+  const results: string[] = [];
+  let buf = "";
+  let inQuotes = false;
+  let angleDepth = 0;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '"' && raw[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+      buf += ch;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === "<") {
+        angleDepth += 1;
+        buf += ch;
+        continue;
+      }
+      if (ch === ">" && angleDepth > 0) {
+        angleDepth -= 1;
+        buf += ch;
+        continue;
+      }
+      if (
+        angleDepth === 0 &&
+        (ch === "," || ch === "，" || ch === ";" || ch === "；" || ch === "\n")
+      ) {
+        const trimmed = buf.trim();
+        if (trimmed) results.push(trimmed);
+        buf = "";
+        continue;
+      }
+    }
+    buf += ch;
+  }
+
+  const tail = buf.trim();
+  if (tail) results.push(tail);
+  return results;
+}
+
+/**
+ * 从发件人头稳健提取真实的末尾邮箱地址（防御展示名内嵌伪造 <email> 欺骗）。
+ */
+export function extractReplyAddress(sender: string): string {
+  const trimmed = (sender || "").trim();
+  const trailing = trimmed.match(/<([^<>\s@]+@[^<>\s@]+)>\s*$/);
+  if (trailing?.[1]) {
+    return trailing[1].trim();
+  }
+  const allAngles = [...trimmed.matchAll(/<([^<>\s@]+@[^<>\s@]+)>/g)];
+  if (allAngles.length > 0) {
+    return allAngles[allAngles.length - 1][1].trim();
+  }
+  return trimmed;
+}
+
+export function buildReplySubject(subject: string): string {
+  const trimmed = (subject || "").trim();
+  if (!trimmed) return "Re: (无主题)";
+  return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
+}

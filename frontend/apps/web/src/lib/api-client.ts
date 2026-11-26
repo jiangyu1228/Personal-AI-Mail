@@ -122,6 +122,42 @@ export interface AIAnalysisItem {
   updated_at: string;
 }
 
+export interface ReplyDraftResult {
+  subject: string;
+  body_text: string;
+  model_name: string;
+}
+
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "executed"
+  | "failed";
+
+export interface SendMailApprovalPayload {
+  account_id?: string;
+  account_email?: string;
+  reply_to_message_id?: string | null;
+  to_recipients?: string[];
+  cc_recipients?: string[];
+  subject?: string;
+  body_text?: string;
+  sent_message_id?: string | null;
+  error_code?: string | null;
+}
+
+export interface ApprovalItem {
+  id: string;
+  workspace_id: string;
+  action_type: "send_mail" | "delete_mail" | string;
+  status: ApprovalStatus | string;
+  payload: SendMailApprovalPayload;
+  executed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface MailMessageDetail {
   id: string;
   account_id: string;
@@ -555,6 +591,63 @@ export function createApiClient(options?: {
         `/ai/analyze-pending${query ? `?${query}` : ""}`,
         { method: "POST" }
       );
+    },
+
+    draftReply(
+      messageId: string,
+      instruction?: string
+    ): Promise<ReplyDraftResult> {
+      return requestJson<ReplyDraftResult>(
+        `/ai/messages/${messageId}/draft-reply`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            instruction: instruction?.trim() || undefined,
+          }),
+        }
+      );
+    },
+
+    createSendMailApproval(payload: {
+      idempotency_key: string;
+      account_id: string;
+      reply_to_message_id?: string | null;
+      to_recipients: string[];
+      cc_recipients: string[];
+      subject: string;
+      body_text: string;
+    }): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>("/approvals/send-mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    listApprovals(statusFilter?: string, limit = 50): Promise<ApprovalItem[]> {
+      const qs = new URLSearchParams();
+      if (statusFilter && statusFilter.trim()) {
+        qs.set("status", statusFilter.trim());
+      }
+      qs.set("limit", String(limit));
+      return requestJson<ApprovalItem[]>(`/approvals?${qs.toString()}`);
+    },
+
+    getApproval(approvalId: string): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>(`/approvals/${approvalId}`);
+    },
+
+    approveApproval(approvalId: string): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>(`/approvals/${approvalId}/approve`, {
+        method: "POST",
+      });
+    },
+
+    rejectApproval(approvalId: string): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>(`/approvals/${approvalId}/reject`, {
+        method: "POST",
+      });
     },
   };
 }
