@@ -47,6 +47,11 @@ DEFAULT_AI_FILTER_RULES: tuple[dict[str, str], ...] = (
 
 SYNC_MODES: tuple[str, ...] = ("initial", "incremental", "reconcile")
 
+APPROVAL_ACTION_TYPES: tuple[str, ...] = (
+    "send_mail",
+    "delete_mail",
+)
+
 APPROVAL_STATUSES: tuple[str, ...] = (
     "pending",
     "approved",

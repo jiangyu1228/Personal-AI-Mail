@@ -15,10 +15,10 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.ai.llm.client import LLMClient
+from app.ai.llm.client import LLMClient, LLMDraftResult
 from app.ai.rules.matcher import RuleCandidate, evaluate_filter_rules
 from app.ai.schemas import AIFilterRuleCreate, AIFilterRuleUpdate
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import AppError, NotFoundError
 from app.models.ai_approval import AIAnalysis, AIFilterRule
 from app.models.identity import EmailAccount, utc_now
 from app.models.mail import MailMessage
@@ -408,3 +408,85 @@ def analyze_messages_batch(
                 "Unexpected error in batch AI analysis message_id=%s", msg_id
             )
     return processed
+
+
+def generate_message_reply_draft(
+    session_factory: sessionmaker[Session],
+    *,
+    workspace_id: uuid.UUID,
+    message_id: uuid.UUID,
+    llm_client: LLMClient | None,
+    instruction: str | None = None,
+) -> LLMDraftResult:
+    """基于原邮件上下文生成回复草稿（必过本地前置敏感拦截，且在释放 DB 会话后请求 LLM）。"""
+    with session_factory() as db:
+        msg = db.scalar(
+            select(MailMessage).where(
+                MailMessage.id == message_id,
+                MailMessage.workspace_id == workspace_id,
+            )
+        )
+        if msg is None:
+            raise NotFoundError("邮件不存在")
+
+        snapshot = _MailSnapshot(
+            message_id=msg.id,
+            sender=msg.sender,
+            subject=msg.subject,
+            body_text=msg.body_text,
+            received_at_iso=msg.received_at.isoformat(),
+        )
+        db_rules = list(
+            db.scalars(
+                select(AIFilterRule)
+                .where(
+                    AIFilterRule.workspace_id == workspace_id,
+                    AIFilterRule.is_enabled.is_(True),
+                )
+                .order_by(AIFilterRule.created_at.asc())
+            )
+        )
+        rule_candidates = [
+            RuleCandidate(
+                id=r.id,
+                rule_type=r.rule_type,
+                pattern=r.pattern,
+                is_enabled=r.is_enabled,
+                description=r.description,
+            )
+            for r in db_rules
+        ]
+
+    # 本地前置安全拦截：命中规则禁止将敏感邮件正文外发给云端模型拟稿
+    match_res = evaluate_filter_rules(
+        sender=snapshot.sender,
+        subject=snapshot.subject,
+        body_text=snapshot.body_text,
+        rules=rule_candidates,
+    )
+    if match_res.blocked:
+        logger.info(
+            "AI reply draft blocked by local rule message_id=%s rule_id=%s",
+            message_id,
+            match_res.rule_id,
+        )
+        raise AppError(
+            "该邮件命中本地安全拦截规则，禁止发送正文至云端生成草稿，请手动编写回复",
+            code="draft_blocked_by_rule",
+            status_code=403,
+        )
+
+    if llm_client is None:
+        raise AppError(
+            "服务端尚未配置云端 LLM API Key，暂无法使用 AI 拟稿，请手动编写回复",
+            code="llm_not_configured",
+            status_code=400,
+        )
+
+    return llm_client.generate_reply_draft(
+        sender=snapshot.sender,
+        subject=snapshot.subject,
+        received_at_iso=snapshot.received_at_iso,
+        body_text=snapshot.body_text,
+        instruction=instruction,
+    )
