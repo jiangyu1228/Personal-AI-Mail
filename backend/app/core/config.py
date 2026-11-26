@@ -1,7 +1,11 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEFAULT_JWT_SECRET = "change-me-in-production-use-at-least-32-chars-secret"
+_DEFAULT_MASTER_KEY = "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
 
 
 class Settings(BaseSettings):
@@ -30,6 +34,41 @@ class Settings(BaseSettings):
 
     storage_base_dir: Path = Path("./data/storage")
     log_file: Path | None = None
+
+    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+    qq_imap_host: str = "imap.qq.com"
+    qq_imap_port: int = 993
+    imap_timeout_seconds: float = 20.0
+    qq_smtp_host: str = "smtp.qq.com"
+    qq_smtp_port: int = 465
+    smtp_timeout_seconds: float = 20.0
+
+    sync_batch_size: int = 25
+    sync_default_months: int = 3
+    sync_scheduler_enabled: bool = False
+    sync_interval_minutes: int = 5
+
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_api_key: str = ""
+    llm_model: str = "gpt-4o-mini"
+    llm_timeout_seconds: float = 30.0
+    llm_max_input_chars: int = 8000
+    ai_auto_analyze_after_sync: bool = True
+
+    @model_validator(mode="after")
+    def _validate_production_secrets(self) -> "Settings":
+        """生产环境下强制禁止使用仓库默认占位密钥。"""
+        if self.app_env.strip().lower() == "production":
+            if self.jwt_secret_key == _DEFAULT_JWT_SECRET or len(self.jwt_secret_key) < 32:
+                raise ValueError(
+                    "JWT_SECRET_KEY must be overridden with a strong secret (>=32 chars) in production"
+                )
+            if self.credentials_master_key == _DEFAULT_MASTER_KEY:
+                raise ValueError(
+                    "CREDENTIALS_MASTER_KEY must be overridden with a fresh Fernet key in production"
+                )
+        return self
 
 
 @lru_cache

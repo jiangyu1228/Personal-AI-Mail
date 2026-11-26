@@ -12,7 +12,7 @@
 ## 技术栈
 
 - **后端**：Python 3.11+、FastAPI、SQLAlchemy 2.0、Alembic、PostgreSQL 17、Redis 7、APScheduler、`zstandard`、`cryptography`（Fernet）
-- **前端**：Next.js（App Router）+ TypeScript + Tailwind CSS + shadcn/ui（计划于 M1 初始化）
+- **前端**：Next.js（App Router）+ TypeScript + Tailwind CSS + shadcn/ui
 - **外部协议与模型**：QQ 邮箱 IMAP/SMTP（16 位授权码）、统一 OpenAI 兼容接口
 
 ## 目录结构
@@ -31,6 +31,10 @@
 │   ├── app/
 │   │   ├── core/                   # 配置、安全加密、数据库、统一异常、中间件、日志脱敏
 │   │   ├── auth/                   # JWT 登录、刷新与工作区鉴权依赖
+│   │   ├── accounts/               # QQ 邮箱绑定、16 位授权码加密与断开连接
+│   │   ├── providers/              # MailProvider 抽象与 QQImapProvider 实现
+│   │   ├── sync/                   # 倒序分批同步引擎、断点续传与 APScheduler 调度
+│   │   ├── mail/                   # MIME 解析器、收件箱查询与附件安全下载
 │   │   ├── models/                 # SQLAlchemy 2.0 核心业务模型（集中导出）
 │   │   ├── storage/                # StorageBackend 抽象与 LocalDiskStorage
 │   │   ├── shared/                 # 跨模块共享常量与枚举
@@ -40,7 +44,7 @@
 │   │   └── main.py                 # FastAPI 应用入口
 │   └── tests/                      # 单元测试（Mock 外部网络）
 └── frontend/
-    └── apps/web/                   # Next.js Web 应用目录（M1 初始化）
+    └── apps/web/                   # Next.js 统一收件箱与 QQ 账号管理 Web 应用
 ```
 
 ## 快速开始（M0 后端底座）
@@ -70,10 +74,27 @@ docker compose exec backend python -m app.cli init-owner --email your@qq.com --p
 - 健康检查：`http://localhost:8000/health`
 - Swagger 接口文档：`http://localhost:8000/docs`
 
-### 4. 本地运行后端测试
+### 4. 启动前端收件箱 Web 应用
 
 ```powershell
+cd frontend/apps/web
+npm.cmd install
+npm.cmd run dev
+```
+
+浏览器打开 `http://localhost:3000` 即可登录、绑定 QQ 邮箱授权码、触发同步并浏览纯文本邮件与下载附件。
+
+### 5. 本地运行测试与构建检查
+
+```powershell
+# 后端单元测试
 backend\.venv\Scripts\pytest.exe -v
+
+# 前端单元测试、类型检查与构建
+cd frontend/apps/web
+npm.cmd test
+npm.cmd run typecheck
+npm.cmd run build
 ```
 
 ## 相关文档

@@ -2,8 +2,19 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.middleware import get_request_id
+
+_HTTP_STATUS_CODE_MAP: dict[int, str] = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    422: "validation_error",
+    502: "external_service_error",
+}
 
 
 class AppError(Exception):
@@ -16,19 +27,29 @@ class AppError(Exception):
         code: str = "internal_error",
         status_code: int = 500,
         details: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.status_code = status_code
         self.details = details
+        self.headers = headers
 
 
 class AuthenticationError(AppError):
-    """身份认证失败异常（401）。"""
+    """身份认证失败异常（401），默认携带 Bearer WWW-Authenticate 响应头。"""
 
-    def __init__(self, message: str = "认证失败", code: str = "unauthorized") -> None:
-        super().__init__(message, code=code, status_code=401)
+    def __init__(
+        self,
+        message: str = "认证失败",
+        code: str = "unauthorized",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        effective_headers = headers if headers is not None else {"WWW-Authenticate": "Bearer"}
+        super().__init__(
+            message, code=code, status_code=401, headers=effective_headers
+        )
 
 
 class PermissionDeniedError(AppError):
@@ -53,16 +74,19 @@ class ConflictError(AppError):
 
 
 class ExternalServiceError(AppError):
-    """外部依赖（QQ IMAP/SMTP、云端 LLM）调用失败异常（502）。"""
+    """外部依赖（QQ IMAP/SMTP、云端 LLM）调用失败异常（默认 502）。"""
 
     def __init__(
-        self, message: str = "外部服务调用失败", code: str = "external_service_error"
+        self,
+        message: str = "外部服务调用失败",
+        code: str = "external_service_error",
+        status_code: int = 502,
     ) -> None:
-        super().__init__(message, code=code, status_code=502)
+        super().__init__(message, code=code, status_code=status_code)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
-    """向 FastAPI 应用注册全局异常处理器，统一错误响应格式。"""
+    """向 FastAPI 应用注册全局异常处理器，统一错误响应格式并兼容 detail 字段。"""
 
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
@@ -73,4 +97,27 @@ def register_exception_handlers(app: FastAPI) -> None:
         }
         if exc.details is not None:
             error_body["details"] = exc.details
-        return JSONResponse(status_code=exc.status_code, content={"error": error_body})
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.message, "error": error_body},
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(
+        _request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        msg = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+        code = _HTTP_STATUS_CODE_MAP.get(exc.status_code, "http_error")
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": msg,
+                "error": {
+                    "code": code,
+                    "message": msg,
+                    "request_id": get_request_id(),
+                },
+            },
+            headers=exc.headers,
+        )

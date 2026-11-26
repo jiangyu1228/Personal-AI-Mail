@@ -19,6 +19,13 @@ storage_data/
 *.eml
 *.zst
 
+# Node.js / Next.js
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
 # IDE / OS
 .vscode/
 .idea/

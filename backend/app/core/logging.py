@@ -20,21 +20,19 @@ def redact_text(value: str) -> str:
 
 
 class RedactingFilter(logging.Filter):
-    """过滤并脱敏日志消息及其格式化参数中的敏感字段。"""
+    """过滤并脱敏日志消息及其格式化参数中的敏感字段。
+
+    先执行 getMessage() 完成占位符插值再整体脱敏并清空 args，
+    既保证 key=%s 传入的参数值被遮蔽，又避免抹除 %s 后触发格式化 TypeError。
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
-            record.msg = redact_text(record.msg)
-        if record.args:
-            if isinstance(record.args, dict):
-                record.args = {
-                    k: redact_text(v) if isinstance(v, str) else v
-                    for k, v in record.args.items()
-                }
-            elif isinstance(record.args, tuple):
-                record.args = tuple(
-                    redact_text(a) if isinstance(a, str) else a for a in record.args
-                )
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        record.msg = redact_text(rendered)
+        record.args = None
         return True
 
 

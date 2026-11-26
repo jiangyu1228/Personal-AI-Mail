@@ -1,0 +1,118 @@
+import logging
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from sqlalchemy import select, update
+
+from app.ai.dependencies import build_default_llm_client
+from app.ai.service import analyze_messages_batch
+from app.core.config import get_settings
+from app.core.database import get_session_factory
+from app.models.identity import EmailAccount, utc_now
+from app.models.sync import SyncRun
+from app.providers.factory import build_mail_provider
+from app.storage.dependencies import get_storage
+from app.sync.service import create_sync_run, execute_sync_run
+
+logger = logging.getLogger("app.sync.scheduler")
+
+
+class SyncSchedulerManager:
+    """进程内 APScheduler 定时同步管理器（生命周期绑定至 FastAPI lifespan）。"""
+
+    def __init__(self) -> None:
+        self._scheduler: BackgroundScheduler | None = None
+
+    def recover_interrupted_runs(self) -> None:
+        """应用启动时清理上次异常退出遗留的 pending/running 同步记录。"""
+        session_factory = get_session_factory()
+        with session_factory() as db:
+            db.execute(
+                update(SyncRun)
+                .where(SyncRun.status.in_(("pending", "running")))
+                .values(
+                    status="failed",
+                    error_code="interrupted_on_restart",
+                    finished_at=utc_now(),
+                )
+            )
+            db.commit()
+
+    def poll_connected_accounts(self) -> None:
+        """轮询所有处于 connected 状态的邮箱账号执行增量/断点续传同步。"""
+        settings = get_settings()
+        session_factory = get_session_factory()
+        storage = get_storage()
+
+        with session_factory() as db:
+            accounts = list(
+                db.scalars(
+                    select(EmailAccount).where(
+                        EmailAccount.connection_status == "connected"
+                    )
+                )
+            )
+            account_pairs = [(a.id, a.workspace_id) for a in accounts]
+
+        for account_id, workspace_id in account_pairs:
+            try:
+                with session_factory() as db:
+                    run = create_sync_run(
+                        db,
+                        workspace_id=workspace_id,
+                        account_id=account_id,
+                        requested_mode="auto",
+                    )
+                    run_id = run.id
+                llm_client = build_default_llm_client()
+                execute_sync_run(
+                    run_id=run_id,
+                    requested_mode="auto",
+                    session_factory=session_factory,
+                    provider_builder=build_mail_provider,
+                    storage=storage,
+                    batch_size=settings.sync_batch_size,
+                    on_messages_saved=lambda ws_id, ids: analyze_messages_batch(
+                        session_factory,
+                        workspace_id=ws_id,
+                        message_ids=ids,
+                        llm_client=llm_client,
+                    ),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Scheduled sync skipped/failed account_id=%s code=%s",
+                    account_id,
+                    getattr(exc, "code", type(exc).__name__),
+                )
+
+    def start(self) -> None:
+        """根据配置启动后台定时同步调度器。"""
+        settings = get_settings()
+        if not settings.sync_scheduler_enabled or self._scheduler is not None:
+            return
+        self.recover_interrupted_runs()
+        scheduler = BackgroundScheduler(timezone="UTC")
+        scheduler.add_job(
+            self.poll_connected_accounts,
+            trigger="interval",
+            minutes=max(1, settings.sync_interval_minutes),
+            id="qq_imap_incremental_poll",
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
+        scheduler.start()
+        self._scheduler = scheduler
+        logger.info(
+            "Sync scheduler started (interval=%dm)", settings.sync_interval_minutes
+        )
+
+    def shutdown(self) -> None:
+        """优雅关闭后台调度器。"""
+        if self._scheduler is not None:
+            self._scheduler.shutdown(wait=False)
+            self._scheduler = None
+            logger.info("Sync scheduler stopped")
+
+
+sync_scheduler = SyncSchedulerManager()

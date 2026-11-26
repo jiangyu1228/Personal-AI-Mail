@@ -1,0 +1,655 @@
+import { parseFilenameFromDisposition } from "./format.ts";
+
+export interface WorkspaceInfo {
+  id: string;
+  name: string;
+  slug: string;
+}
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  full_name: string | null;
+  is_active: boolean;
+  is_superuser: boolean;
+  workspaces: WorkspaceInfo[];
+}
+
+export interface EmailAccountItem {
+  id: string;
+  workspace_id: string;
+  provider: string;
+  email_address: string;
+  auth_type: string;
+  connection_status: "connected" | "disconnected" | string;
+  ai_enabled: boolean;
+  initial_cutoff_at: string | null;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MailFolderItem {
+  id: string;
+  account_id: string;
+  remote_id: string;
+  name: string;
+  is_sync_enabled: boolean;
+  created_at: string;
+}
+
+export interface SyncRunItem {
+  id: string;
+  workspace_id: string;
+  account_id: string;
+  mode: string;
+  status: "pending" | "running" | "completed" | "failed" | string;
+  progress: {
+    total?: number;
+    processed?: number;
+    saved?: number;
+  };
+  error_code: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface AttachmentItem {
+  id: string;
+  message_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  checksum_sha256: string;
+  is_inline: boolean;
+  created_at: string;
+}
+
+export interface MailMessageListItem {
+  id: string;
+  account_id: string;
+  folder_id: string | null;
+  thread_id: string | null;
+  subject: string;
+  sender: string;
+  snippet: string;
+  received_at: string;
+  is_read: boolean;
+  is_starred: boolean;
+  attachment_count: number;
+  ai_category: string | null;
+  ai_summary: string | null;
+  ai_status: string | null;
+}
+
+export interface MailMessagePage {
+  items: MailMessageListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface AIActionItem {
+  title: string;
+  due_hint: string | null;
+}
+
+export type AIRuleType =
+  | "sender_blacklist"
+  | "domain_blacklist"
+  | "keyword_block";
+
+export interface AIFilterRuleItem {
+  id: string;
+  workspace_id: string;
+  rule_type: AIRuleType | string;
+  pattern: string;
+  is_enabled: boolean;
+  description: string | null;
+  created_at: string;
+}
+
+export interface AIAnalysisItem {
+  id: string;
+  workspace_id: string;
+  message_id: string;
+  category: string | null;
+  summary: string | null;
+  action_items: AIActionItem[];
+  model_name: string | null;
+  status: "pending" | "completed" | "blocked_by_rule" | "failed" | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReplyDraftResult {
+  subject: string;
+  body_text: string;
+  model_name: string;
+}
+
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "executed"
+  | "failed";
+
+export interface SendMailApprovalPayload {
+  account_id?: string;
+  account_email?: string;
+  reply_to_message_id?: string | null;
+  to_recipients?: string[];
+  cc_recipients?: string[];
+  subject?: string;
+  body_text?: string;
+  sent_message_id?: string | null;
+  error_code?: string | null;
+}
+
+export interface ApprovalItem {
+  id: string;
+  workspace_id: string;
+  action_type: "send_mail" | "delete_mail" | string;
+  status: ApprovalStatus | string;
+  payload: SendMailApprovalPayload;
+  executed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MailMessageDetail {
+  id: string;
+  account_id: string;
+  account_email: string | null;
+  folder_id: string | null;
+  folder_name: string | null;
+  thread_id: string | null;
+  internet_message_id: string | null;
+  subject: string;
+  sender: string;
+  to_recipients: string[];
+  cc_recipients: string[];
+  body_text: string;
+  received_at: string;
+  is_read: boolean;
+  is_starred: boolean;
+  attachments: AttachmentItem[];
+  ai_category: string | null;
+  ai_summary: string | null;
+  ai_status: string | null;
+  ai_action_items?: AIActionItem[];
+  ai_model_name?: string | null;
+}
+
+export interface SessionStore {
+  getAccessToken(): string | null;
+  getRefreshToken(): string | null;
+  getWorkspaceId(): string | null;
+  setTokens(accessToken: string, refreshToken: string): void;
+  setWorkspaceId(workspaceId: string): void;
+  clear(): void;
+}
+
+export class MemorySessionStore implements SessionStore {
+  private accessToken: string | null;
+  private refreshToken: string | null;
+  private workspaceId: string | null;
+
+  constructor(init?: {
+    accessToken?: string | null;
+    refreshToken?: string | null;
+    workspaceId?: string | null;
+  }) {
+    this.accessToken = init?.accessToken ?? null;
+    this.refreshToken = init?.refreshToken ?? null;
+    this.workspaceId = init?.workspaceId ?? null;
+  }
+
+  getAccessToken(): string | null {
+    return this.accessToken;
+  }
+  getRefreshToken(): string | null {
+    return this.refreshToken;
+  }
+  getWorkspaceId(): string | null {
+    return this.workspaceId;
+  }
+  setTokens(accessToken: string, refreshToken: string): void {
+    this.accessToken = accessToken;
+    this.refreshToken = refreshToken;
+  }
+  setWorkspaceId(workspaceId: string): void {
+    this.workspaceId = workspaceId;
+  }
+  clear(): void {
+    this.accessToken = null;
+    this.refreshToken = null;
+    this.workspaceId = null;
+  }
+}
+
+export class BrowserSessionStore implements SessionStore {
+  private readonly accessKey = "mailos_access_token";
+  private readonly refreshKey = "mailos_refresh_token";
+  private readonly workspaceKey = "mailos_workspace_id";
+
+  getAccessToken(): string | null {
+    if (typeof window === "undefined") return null;
+    return window.localStorage.getItem(this.accessKey);
+  }
+  getRefreshToken(): string | null {
+    if (typeof window === "undefined") return null;
+    return window.localStorage.getItem(this.refreshKey);
+  }
+  getWorkspaceId(): string | null {
+    if (typeof window === "undefined") return null;
+    return window.localStorage.getItem(this.workspaceKey);
+  }
+  setTokens(accessToken: string, refreshToken: string): void {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(this.accessKey, accessToken);
+    window.localStorage.setItem(this.refreshKey, refreshToken);
+  }
+  setWorkspaceId(workspaceId: string): void {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(this.workspaceKey, workspaceId);
+  }
+  clear(): void {
+    if (typeof window === "undefined") return;
+    window.localStorage.removeItem(this.accessKey);
+    window.localStorage.removeItem(this.refreshKey);
+    window.localStorage.removeItem(this.workspaceKey);
+  }
+}
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(message: string, status: number, code = "api_error") {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * 创建统一后端 API 客户端：自动注入 JWT 与 X-Workspace-Id，支持 401 自动刷新令牌。
+ */
+export function createApiClient(options?: {
+  baseUrl?: string;
+  sessionStore?: SessionStore;
+  fetchImpl?: typeof fetch;
+  onAuthExpired?: () => void;
+}) {
+  const baseUrl = (
+    options?.baseUrl ||
+    process.env.NEXT_PUBLIC_API_BASE_URL ||
+    "http://localhost:8000"
+  ).replace(/\/+$/, "");
+  const store = options?.sessionStore ?? new BrowserSessionStore();
+  const fetchFn = options?.fetchImpl ?? fetch;
+  let refreshPromise: Promise<boolean> | null = null;
+
+  async function tryRefresh(): Promise<boolean> {
+    if (refreshPromise) return refreshPromise;
+    const refreshToken = store.getRefreshToken();
+    if (!refreshToken) return false;
+
+    refreshPromise = (async () => {
+      try {
+        const resp = await fetchFn(`${baseUrl}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        if (!resp.ok) return false;
+        const data = (await resp.json()) as {
+          access_token: string;
+          refresh_token: string;
+        };
+        store.setTokens(data.access_token, data.refresh_token);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+
+    return refreshPromise;
+  }
+
+  async function requestRaw(
+    path: string,
+    init: RequestInit = {},
+    allowRetry = true
+  ): Promise<Response> {
+    const headers = new Headers(init.headers);
+    const token = store.getAccessToken();
+    if (token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+    const workspaceId = store.getWorkspaceId();
+    if (workspaceId && !headers.has("X-Workspace-Id")) {
+      headers.set("X-Workspace-Id", workspaceId);
+    }
+
+    const resp = await fetchFn(`${baseUrl}${path}`, {
+      ...init,
+      headers,
+    });
+
+    if (resp.status === 401 && allowRetry && path !== "/auth/token") {
+      const refreshed = await tryRefresh();
+      if (refreshed) {
+        const retryHeaders = new Headers(init.headers);
+        retryHeaders.delete("Authorization");
+        return requestRaw(path, { ...init, headers: retryHeaders }, false);
+      }
+      store.clear();
+      if (options?.onAuthExpired) {
+        options.onAuthExpired();
+      } else if (
+        typeof window !== "undefined" &&
+        !window.location.pathname.startsWith("/login")
+      ) {
+        window.location.href = "/login";
+      }
+    }
+
+    if (!resp.ok) {
+      let message = `请求失败 (${resp.status})`;
+      let code = "http_error";
+      try {
+        const errBody = await resp.json();
+        if (errBody?.error?.message) {
+          message = errBody.error.message;
+          code = errBody.error.code || code;
+        } else if (typeof errBody?.detail === "string") {
+          message = errBody.detail;
+        }
+      } catch {
+        // 忽略非 JSON 错误体解析异常
+      }
+      throw new ApiClientError(message, resp.status, code);
+    }
+
+    return resp;
+  }
+
+  async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const resp = await requestRaw(path, init);
+    return (await resp.json()) as T;
+  }
+
+  return {
+    session: store,
+
+    async login(email: string, password: string): Promise<UserProfile> {
+      const form = new URLSearchParams();
+      form.set("username", email.trim());
+      form.set("password", password);
+      const tokens = await requestJson<{
+        access_token: string;
+        refresh_token: string;
+      }>("/auth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      });
+      store.setTokens(tokens.access_token, tokens.refresh_token);
+      const me = await requestJson<UserProfile>("/auth/me");
+      if (me.workspaces.length > 0 && !store.getWorkspaceId()) {
+        store.setWorkspaceId(me.workspaces[0].id);
+      }
+      return me;
+    },
+
+    logout(): void {
+      store.clear();
+    },
+
+    getMe(): Promise<UserProfile> {
+      return requestJson<UserProfile>("/auth/me");
+    },
+
+    listAccounts(): Promise<EmailAccountItem[]> {
+      return requestJson<EmailAccountItem[]>("/accounts");
+    },
+
+    bindImapAccount(payload: {
+      email_address: string;
+      auth_code: string;
+      ai_enabled: boolean;
+      sync_months: number;
+    }): Promise<EmailAccountItem> {
+      return requestJson<EmailAccountItem>("/accounts/imap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    disconnectAccount(accountId: string): Promise<EmailAccountItem> {
+      return requestJson<EmailAccountItem>(`/accounts/${accountId}/disconnect`, {
+        method: "POST",
+      });
+    },
+
+    listAccountFolders(accountId: string): Promise<MailFolderItem[]> {
+      return requestJson<MailFolderItem[]>(`/accounts/${accountId}/folders`);
+    },
+
+    triggerSync(
+      accountId: string,
+      mode: "auto" | "initial" | "incremental" | "reconcile" = "auto"
+    ): Promise<SyncRunItem> {
+      return requestJson<SyncRunItem>(
+        `/sync/accounts/${accountId}/trigger?mode=${mode}&background=true`,
+        { method: "POST" }
+      );
+    },
+
+    getSyncRun(runId: string): Promise<SyncRunItem> {
+      return requestJson<SyncRunItem>(`/sync/runs/${runId}`);
+    },
+
+    listMessages(params: {
+      accountId?: string;
+      isRead?: boolean;
+      isStarred?: boolean;
+      aiCategory?: string;
+      aiStatus?: string;
+      q?: string;
+      page?: number;
+      pageSize?: number;
+    }): Promise<MailMessagePage> {
+      const qs = new URLSearchParams();
+      if (params.accountId) qs.set("account_id", params.accountId);
+      if (params.isRead !== undefined) qs.set("is_read", String(params.isRead));
+      if (params.isStarred !== undefined)
+        qs.set("is_starred", String(params.isStarred));
+      if (params.aiCategory) qs.set("ai_category", params.aiCategory);
+      if (params.aiStatus) qs.set("ai_status", params.aiStatus);
+      if (params.q && params.q.trim()) qs.set("q", params.q.trim());
+      qs.set("page", String(params.page ?? 1));
+      qs.set("page_size", String(params.pageSize ?? 20));
+      return requestJson<MailMessagePage>(`/mail/messages?${qs.toString()}`);
+    },
+
+    getMessageDetail(messageId: string): Promise<MailMessageDetail> {
+      return requestJson<MailMessageDetail>(`/mail/messages/${messageId}`);
+    },
+
+    updateMessageFlags(
+      messageId: string,
+      flags: { is_read?: boolean; is_starred?: boolean }
+    ): Promise<MailMessageDetail> {
+      return requestJson<MailMessageDetail>(`/mail/messages/${messageId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(flags),
+      });
+    },
+
+    async downloadAttachment(
+      messageId: string,
+      attachmentId: string,
+      fallbackFilename: string
+    ): Promise<void> {
+      const resp = await requestRaw(
+        `/mail/messages/${messageId}/attachments/${attachmentId}/download`
+      );
+      const blob = await resp.blob();
+      const filename = parseFilenameFromDisposition(
+        resp.headers.get("Content-Disposition"),
+        fallbackFilename
+      );
+      const url = window.URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.URL.revokeObjectURL(url);
+    },
+
+    listAIRules(): Promise<AIFilterRuleItem[]> {
+      return requestJson<AIFilterRuleItem[]>("/ai/rules");
+    },
+
+    createAIRule(payload: {
+      rule_type: AIRuleType;
+      pattern: string;
+      description?: string;
+      is_enabled?: boolean;
+    }): Promise<AIFilterRuleItem> {
+      return requestJson<AIFilterRuleItem>("/ai/rules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    updateAIRule(
+      ruleId: string,
+      payload: {
+        rule_type?: AIRuleType;
+        pattern?: string;
+        description?: string;
+        is_enabled?: boolean;
+      }
+    ): Promise<AIFilterRuleItem> {
+      return requestJson<AIFilterRuleItem>(`/ai/rules/${ruleId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    async deleteAIRule(ruleId: string): Promise<void> {
+      await requestRaw(`/ai/rules/${ruleId}`, { method: "DELETE" });
+    },
+
+    importDefaultAIRules(): Promise<{
+      created_count: number;
+      total_rules: number;
+    }> {
+      return requestJson<{ created_count: number; total_rules: number }>(
+        "/ai/rules/import-defaults",
+        { method: "POST" }
+      );
+    },
+
+    reanalyzeMessage(messageId: string): Promise<AIAnalysisItem> {
+      return requestJson<AIAnalysisItem>(`/ai/messages/${messageId}/analyze`, {
+        method: "POST",
+      });
+    },
+
+    analyzePendingMessages(options?: {
+      includeFailed?: boolean;
+      limit?: number;
+      background?: boolean;
+    }): Promise<{ queued_count: number; background: boolean }> {
+      const qs = new URLSearchParams();
+      if (options?.includeFailed !== undefined) {
+        qs.set("include_failed", String(options.includeFailed));
+      }
+      if (options?.limit !== undefined) {
+        qs.set("limit", String(options.limit));
+      }
+      if (options?.background !== undefined) {
+        qs.set("background", String(options.background));
+      }
+      const query = qs.toString();
+      return requestJson<{ queued_count: number; background: boolean }>(
+        `/ai/analyze-pending${query ? `?${query}` : ""}`,
+        { method: "POST" }
+      );
+    },
+
+    draftReply(
+      messageId: string,
+      instruction?: string
+    ): Promise<ReplyDraftResult> {
+      return requestJson<ReplyDraftResult>(
+        `/ai/messages/${messageId}/draft-reply`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            instruction: instruction?.trim() || undefined,
+          }),
+        }
+      );
+    },
+
+    createSendMailApproval(payload: {
+      idempotency_key: string;
+      account_id: string;
+      reply_to_message_id?: string | null;
+      to_recipients: string[];
+      cc_recipients: string[];
+      subject: string;
+      body_text: string;
+    }): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>("/approvals/send-mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    listApprovals(statusFilter?: string, limit = 50): Promise<ApprovalItem[]> {
+      const qs = new URLSearchParams();
+      if (statusFilter && statusFilter.trim()) {
+        qs.set("status", statusFilter.trim());
+      }
+      qs.set("limit", String(limit));
+      return requestJson<ApprovalItem[]>(`/approvals?${qs.toString()}`);
+    },
+
+    getApproval(approvalId: string): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>(`/approvals/${approvalId}`);
+    },
+
+    approveApproval(approvalId: string): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>(`/approvals/${approvalId}/approve`, {
+        method: "POST",
+      });
+    },
+
+    rejectApproval(approvalId: string): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>(`/approvals/${approvalId}/reject`, {
+        method: "POST",
+      });
+    },
+  };
+}
+
+export const apiClient = createApiClient();

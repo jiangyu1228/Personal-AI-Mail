@@ -43,8 +43,12 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
 def test_auth_flow_and_workspace_isolation(
     client: TestClient, db_session: Session
 ) -> None:
-    # Unauthorized access returns 401
-    assert client.get("/auth/me").status_code == 401
+    # Unauthorized access returns 401 with unified error body + WWW-Authenticate
+    unauth_me = client.get("/auth/me", headers={"X-Request-Id": "req-unauth-1"})
+    assert unauth_me.status_code == 401
+    assert unauth_me.headers.get("WWW-Authenticate") == "Bearer"
+    assert unauth_me.json()["error"]["code"] == "unauthorized"
+    assert unauth_me.json()["error"]["request_id"] == "req-unauth-1"
     assert client.get("/auth/workspace").status_code == 401
 
     # Initialize owner via CLI helper
@@ -65,12 +69,13 @@ def test_auth_flow_and_workspace_isolation(
     )
     assert created_again is False
 
-    # Wrong password returns 401
+    # Wrong password returns 401 with unified error structure
     bad_login = client.post(
         "/auth/token",
         data={"username": "owner@example.com", "password": "wrong"},
     )
     assert bad_login.status_code == 401
+    assert bad_login.json()["error"]["code"] == "invalid_credentials"
 
     # Valid login returns access and refresh tokens
     login_resp = client.post(
@@ -108,6 +113,7 @@ def test_auth_flow_and_workspace_isolation(
         },
     )
     assert forbidden_ws_resp.status_code == 403
+    assert forbidden_ws_resp.json()["error"]["code"] == "workspace_access_denied"
 
     # /auth/refresh issues new tokens
     refresh_resp = client.post(

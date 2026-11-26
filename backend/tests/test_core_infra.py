@@ -1,14 +1,18 @@
 import logging
 
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
+import pytest
 
+from app.core.config import Settings
 from app.core.exceptions import ExternalServiceError, register_exception_handlers
 from app.core.logging import RedactingFilter, RequestIdFilter, redact_text
 from app.core.middleware import RequestContextMiddleware
 
 
-def test_redact_text_and_filter() -> None:
+def test_redact_text_and_filter_with_percent_formatting() -> None:
     sample = "auth_code=abcd1234efgh5678, Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc"
     masked = redact_text(sample)
     assert "abcd1234efgh5678" not in masked
@@ -20,14 +24,18 @@ def test_redact_text_and_filter() -> None:
         level=logging.INFO,
         pathname=__file__,
         lineno=1,
-        msg="login failed token=%s",
-        args=("secret_tok_999",),
+        msg="login failed token=%s user=%s",
+        args=("secret_tok_999", "alice@qq.com"),
         exc_info=None,
     )
     assert RedactingFilter().filter(record) is True
     assert RequestIdFilter().filter(record) is True
-    assert record.args == ("secret_tok_999",)
-    # When args contain key=value or Bearer, RedactingFilter masks them
+    rendered = record.getMessage()
+    assert "secret_tok_999" not in rendered
+    assert "token=***REDACTED***" in rendered
+    assert "alice@qq.com" in rendered
+    assert hasattr(record, "request_id")
+
     record2 = logging.LogRecord(
         name="test",
         level=logging.INFO,
@@ -38,8 +46,22 @@ def test_redact_text_and_filter() -> None:
         exc_info=None,
     )
     RedactingFilter().filter(record2)
-    assert record2.args == ("Bearer ***REDACTED***",)
-    assert hasattr(record, "request_id")
+    rendered2 = record2.getMessage()
+    assert "my.jwt.token" not in rendered2
+    assert rendered2 == "header: Bearer ***REDACTED***"
+
+
+def test_production_env_rejects_default_secrets() -> None:
+    with pytest.raises(ValidationError):
+        Settings(app_env="production")
+
+    custom_fernet = Fernet.generate_key().decode("ascii")
+    prod_settings = Settings(
+        app_env="production",
+        jwt_secret_key="prod-custom-jwt-secret-key-at-least-32-bytes!",
+        credentials_master_key=custom_fernet,
+    )
+    assert prod_settings.app_env == "production"
 
 
 def test_request_id_middleware_and_app_error_handler() -> None:
