@@ -1,6 +1,6 @@
 # Personal AI Mail OS 开发进度跟踪
 
-> 参考基线：[`docs/engineering-design-v0.2.md`](./engineering-design-v0.2.md) ｜ 工程约束：[`docs/architecture-constraints.md`](./architecture-constraints.md)
+> 参考基线：[`docs/engineering-design-v0.2.md`](./engineering-design-v0.2.md) ｜ 二阶段设计：[`docs/engineering-design-phase2-v0.3.md`](./engineering-design-phase2-v0.3.md) ｜ 工程约束：[`docs/architecture-constraints.md`](./architecture-constraints.md)
 
 ---
 
@@ -12,6 +12,9 @@
 | **M1** | QQ 邮箱同步引擎与纯文本收件箱（账号绑定、IMAP 倒序分批、MIME 解析、Next.js 收件箱） | **已完成** | 2026-11-26 |
 | **M2** | 云端 AI 自动整理与敏感拦截（拦截规则、OpenAI 兼容接口结构化输出、自动流水线、Web AI 视图） | **已完成** | 2026-11-26 |
 | **M3** | SMTP 发信与人工审批闭环（AI 拟稿、审批状态机幂等、QQ SMTP 执行、发送前二次确认弹窗） | **已完成** | 2026-11-26 |
+| **M4** | 二阶段：高效查询、批量管理与永久删除审批闭环（`pg_trgm` 检索、回收站、墓碑防复活、`delete_mail` 审批） | **待开发（设计已就绪）** | - |
+| **M5** | 二阶段：多账户统一体验与多用户登录扩展（多邮箱聚合、别名色标、全部同步、可选多用户注册与工作区切换） | **待开发（设计已就绪）** | - |
+| **M6** | 二阶段：Gmail 接入与多服务商协议层演进（协议基类抽象、Gmail IMAP/SMTP 优先落地、OAuth2 + Gmail API 预留） | **待开发（设计已就绪）** | - |
 
 ---
 
@@ -47,9 +50,28 @@
 - [x] 抽象 `MailSender` 并实现 `QQSmtpProvider`（`smtp.qq.com:465` SSL、UTF-8 MIME 组装、CRLF/Unicode 头注入拦截与 `In-Reply-To`/`References` 线程保持）
 - [x] 前端实现写信/回复编辑器、发送前人工二次确认弹窗与发信审批审计页（`/approvals`）
 
+### M4：二阶段——高效查询、批量管理与永久删除审批闭环
+- [ ] 新增 Alembic 迁移 `0002`（`mail_messages.deleted_at`、`mail_deletion_tombstones` 墓碑表、复合索引与 PostgreSQL `pg_trgm` GIN 索引）
+- [ ] 扩展 `GET /mail/messages`（多关键词 AND、发件人/附件/日期范围/AI 摘要检索、回收站隔离）并新增 `GET /mail/stats`
+- [ ] 实现 `POST /mail/messages/batch`（批量已读/星标/移入回收站/恢复）与同步引擎墓碑防复活逻辑
+- [ ] 实现 `POST /approvals/delete-mail` 永久删除人工审批闭环、可选远端垃圾箱联动与磁盘零引用安全清理（`StorageBackend.delete`）
+- [ ] 前端新增列表多选工具栏、回收站视图、高级筛选条、`Ctrl+K` 快捷检索、搜索词高亮与永久删除二次确认弹窗
+
+### M5：二阶段——多账户统一体验与多用户登录扩展
+- [ ] 新增 Alembic 迁移 `0003`（`email_accounts` 别名 `display_name`、色标 `color_tag` 与 `is_default_sender`）
+- [ ] 实现 `PATCH /accounts/{account_id}`、`POST /sync/trigger-all` 与列表项账号展示信息兼容扩展
+- [ ] 前端升级多账号聚合收件箱（侧边栏账号分组与未读计数、列表色标徽章、写信/回复智能选号、一键全部同步）
+- [ ] （可选扩展）实现 `GET /auth/capabilities`、`POST /auth/register`（受 `AUTH_ALLOW_SELF_REGISTER` 控制）、`POST /auth/change-password`、CLI `create-user` 与前端工作区切换
+
+### M6：二阶段——Gmail 接入与多服务商协议层演进
+- [ ] 抽象 `GenericImapProvider` / `GenericSmtpProvider` 与 `CredentialEnvelope`，新增 Alembic 迁移 `0004`（`credential_format`、`token_expires_at`、`sync_states.remote_cursor`）
+- [ ] M6.1：实现 `GmailImapProvider` / `GmailSmtpProvider`，兼容扩展 `POST /accounts/imap` 支持 `imap_gmail` 与 `[Gmail]/All Mail` 防重规则，前端支持分服务商引导绑定
+- [ ] M6.2（按需演进）：实现 Google OAuth 2.0 PKCE/state 回调、加密令牌自动刷新、`OUTBOUND_HTTP_PROXY` 代理支持、`GmailApiProvider` / `GmailApiSender` 与 `reauth_required` 状态提示
+
 ---
 
 ## 更新记录
+- **2026-11-26**：完成二阶段（M4~M6）工程设计与架构演进文档 [`docs/engineering-design-phase2-v0.3.md`](./engineering-design-phase2-v0.3.md)（保留 `engineering-design-v0.2.md` 只读基线），明确高效 `pg_trgm` 检索、回收站与墓碑防复活、`delete_mail` 永久删除审批闭环、多邮箱聚合与多用户扩展、以及 Gmail IMAP/SMTP + OAuth2 双轨架构，并同步规划节点至本进度文档。
 - **2026-11-26**：完成 Web 前端 **悬浮玻璃拟态 v2（Floating Glass）光暗双模式** 全局视觉升级（全局动态弥散极光背景、1px 边缘折射内高光、悬浮岛式三栏收件箱、首字渐变头像、AI 微光整理卡、全站一键切换晨雾浅色/极光暗夜及防闪烁初始化；前端 `npm test` 6/6、`typecheck`、`next build` 通过）。
 - **2026-11-26**：完成 M3 SMTP 发信与人工审批闭环全部前后端模块开发、独立代码审查与全部 Important 项加固（含逗号展示名 MIME 兼容、Unicode 行分隔符与畸形域名拦截、末尾真实回复地址提取防欺骗、二次确认失败状态同步防 409 死锁、账号 `ai_enabled` 拟稿校验与 `connect` 异常连接释放；后端 `pytest` 39/39 通过，前端 `npm test` 6/6、`typecheck`、`next build` 通过，`alembic upgrade head --sql` 与 `docker compose config --quiet` 通过，M0~M3 全里程碑达成）。
 - **2026-11-26**：完成 M2 云端 AI 自动整理与敏感拦截全部前后端模块开发、独立代码审查及 7 项审查加固（含逗号显示名黑名单绕过修复、同步锁在 AI 回调前释放、`analyze-pending` 遵循账号 `ai_enabled`、并发 upsert 冲突回滚转更新、前端列表竞态保护与按邮件隔离重分析状态；后端 `pytest` 29/29 通过，前端 `npm test` 4/4、`typecheck`、`next build` 通过，`alembic upgrade head --sql` 与 `docker compose config --quiet` 通过）。
