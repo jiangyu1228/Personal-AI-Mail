@@ -12,6 +12,7 @@ import {
   Unplug,
 } from "lucide-react";
 
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -149,8 +150,8 @@ export default function AccountsPage() {
   }
 
   return (
-    <main className="mx-auto max-w-4xl space-y-6 p-4 sm:p-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <main className="mx-auto max-w-4xl space-y-5 p-4 sm:p-6">
+      <div className="glass-island flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 sm:px-5">
         <div className="flex items-center gap-3">
           <Link href="/">
             <Button variant="outline" size="sm">
@@ -159,41 +160,40 @@ export default function AccountsPage() {
             </Button>
           </Link>
           <div>
-            <h1 className="text-lg font-semibold">QQ 邮箱账号管理</h1>
-            <p className="text-xs text-muted-foreground">
+            <h1 className="text-base font-semibold leading-none">
+              QQ 邮箱账号管理
+            </h1>
+            <p className="mt-1 text-xs text-muted-foreground">
               授权码采用 Fernet 加密存储，全链路零明文回显
             </p>
           </div>
         </div>
+        <ThemeToggle showLabel />
       </div>
 
-      <Card className="border-amber-200 bg-amber-50/60">
-        <CardContent className="flex items-start gap-3 p-4 text-xs text-amber-900">
-          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-          <div className="space-y-1">
-            <p className="font-medium">QQ 邮箱接入前必读：</p>
-            <ol className="list-decimal space-y-0.5 pl-4">
-              <li>
-                前往 QQ 邮箱网页版「设置 → 账户」，开启{" "}
-                <strong>IMAP/SMTP 服务</strong> 并生成{" "}
-                <strong>16 位授权码</strong>（非 QQ 登录密码）。
-              </li>
-              <li>
-                在同一页面检查「收取选项」，将客户端收取邮件范围改为{" "}
-                <strong>全部</strong>（否则服务器默认只返回最近 30 天邮件）。
-              </li>
-            </ol>
-          </div>
-        </CardContent>
-      </Card>
+      <div className="glass-alert-warn flex items-start gap-3 rounded-2xl p-4 text-xs backdrop-blur-md">
+        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+        <div className="space-y-1">
+          <p className="font-semibold">QQ 邮箱接入前必读：</p>
+          <ol className="list-decimal space-y-0.5 pl-4">
+            <li>
+              前往 QQ 邮箱网页版「设置 → 账户」，开启{" "}
+              <strong>IMAP/SMTP 服务</strong> 并生成{" "}
+              <strong>16 位授权码</strong>（非 QQ 登录密码）。
+            </li>
+            <li>
+              在同一页面检查「收取选项」，将客户端收取邮件范围改为{" "}
+              <strong>全部</strong>（否则服务器默认只返回最近 30 天邮件）。
+            </li>
+          </ol>
+        </div>
+      </div>
 
       {feedback && (
         <div
           role="alert"
-          className={`rounded-lg border px-4 py-3 text-sm ${
-            feedback.type === "ok"
-              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-              : "border-red-200 bg-red-50 text-red-700"
+          className={`rounded-2xl px-4 py-3 text-sm backdrop-blur-md ${
+            feedback.type === "ok" ? "glass-alert-ok" : "glass-alert-err"
           }`}
         >
           {feedback.text}
@@ -270,7 +270,7 @@ export default function AccountsPage() {
                 <Label htmlFor="sync-months">首次历史邮件回填范围</Label>
                 <select
                   id="sync-months"
-                  className="flex h-9 w-full rounded-md border border-input bg-card px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex h-9 w-full rounded-xl border border-border/80 bg-white/65 px-3 py-1 text-sm shadow-sm backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-white/15 dark:bg-slate-900/55"
                   value={syncMonths}
                   onChange={(e) => setSyncMonths(Number(e.target.value))}
                 >
@@ -318,7 +318,7 @@ export default function AccountsPage() {
                 return (
                   <div
                     key={acc.id}
-                    className="space-y-3 rounded-lg border p-3.5 text-sm"
+                    className="glass-subcard space-y-3 rounded-xl p-3.5 text-sm"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-medium break-all">

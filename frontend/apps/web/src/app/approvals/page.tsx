@@ -18,6 +18,7 @@ import {
   SendApprovalConfirmModal,
   type ComposeInitialValues,
 } from "@/components/mail/compose-and-confirm";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -145,12 +146,12 @@ export default function ApprovalsAuditPage() {
   }
 
   return (
-    <div className="min-h-screen bg-background">
-      <header className="border-b bg-card">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+    <div className="min-h-screen p-4 sm:p-6">
+      <div className="mx-auto max-w-5xl space-y-5">
+        <header className="glass-island flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 sm:px-5">
           <div className="flex items-center gap-3">
             <Link href="/">
-              <Button variant="ghost" size="sm">
+              <Button variant="outline" size="sm">
                 <ArrowLeft className="h-4 w-4" />
                 返回收件箱
               </Button>
@@ -166,6 +167,7 @@ export default function ApprovalsAuditPage() {
           </div>
 
           <div className="flex items-center gap-2">
+            <ThemeToggle />
             <Button
               variant="outline"
               size="sm"
@@ -188,23 +190,22 @@ export default function ApprovalsAuditPage() {
               写新邮件
             </Button>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="mx-auto max-w-5xl space-y-5 px-4 py-6 sm:px-6">
-        {notice && (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
-            {notice}
-          </div>
-        )}
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700"
-          >
-            {error}
-          </div>
-        )}
+        <main className="space-y-5">
+          {notice && (
+            <div className="glass-alert-ok rounded-2xl px-4 py-2.5 text-xs backdrop-blur-md">
+              {notice}
+            </div>
+          )}
+          {error && (
+            <div
+              role="alert"
+              className="glass-alert-err rounded-2xl px-4 py-2.5 text-xs backdrop-blur-md"
+            >
+              {error}
+            </div>
+          )}
 
         <div className="flex flex-wrap gap-1.5">
           {STATUS_TABS.map((tab) => (
@@ -258,7 +259,7 @@ export default function ApprovalsAuditPage() {
                             创建于 {formatMailDate(item.created_at)}
                           </span>
                           {item.executed_at && (
-                            <span className="text-xs text-emerald-700">
+                            <span className="text-xs text-emerald-700 dark:text-emerald-300">
                               · 发送于 {formatMailDate(item.executed_at)}
                             </span>
                           )}
@@ -276,7 +277,7 @@ export default function ApprovalsAuditPage() {
                         </p>
 
                         {p.error_code && item.status === "failed" && (
-                          <p className="text-xs text-red-600">
+                          <p className="text-xs text-rose-600 dark:text-rose-400">
                             错误标识：{p.error_code}
                           </p>
                         )}
@@ -322,7 +323,8 @@ export default function ApprovalsAuditPage() {
             )}
           </CardContent>
         </Card>
-      </main>
+        </main>
+      </div>
 
       <SendApprovalConfirmModal
         approval={activeConfirm}
