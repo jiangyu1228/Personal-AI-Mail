@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -33,7 +33,12 @@ import {
   type SyncRunItem,
   type UserProfile,
 } from "@/lib/api-client";
-import { formatBytes, formatMailDate } from "@/lib/format";
+import {
+  formatBytes,
+  formatMailDate,
+  isTerminalSyncStatus,
+  LatestRequestGate,
+} from "@/lib/format";
 
 type QuickFilter = "all" | "unread" | "starred";
 
@@ -62,6 +67,7 @@ export default function InboxHomePage() {
   const [activeRun, setActiveRun] = useState<SyncRunItem | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const detailGateRef = useRef(new LatestRequestGate());
 
   const loadMessages = useCallback(async () => {
     setLoadingList(true);
@@ -121,7 +127,8 @@ export default function InboxHomePage() {
       try {
         const updated = await apiClient.getSyncRun(activeRun.id);
         setActiveRun(updated);
-        if (updated.status === "completed") {
+        if (isTerminalSyncStatus(updated.status)) {
+          window.clearInterval(timer);
           void loadMessages();
           const accs = await apiClient.listAccounts();
           setAccounts(accs);
@@ -134,6 +141,7 @@ export default function InboxHomePage() {
   }, [activeRun, loadMessages]);
 
   async function handleSelectMessage(item: MailMessageListItem) {
+    const ticket = detailGateRef.current.next();
     setSelectedMessageId(item.id);
     setLoadingDetail(true);
     try {
@@ -144,13 +152,19 @@ export default function InboxHomePage() {
           prev.map((m) => (m.id === item.id ? { ...m, is_read: true } : m))
         );
       }
-      setDetail(full);
+      if (detailGateRef.current.isLatest(ticket)) {
+        setDetail(full);
+      }
     } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : "加载邮件详情失败"
-      );
+      if (detailGateRef.current.isLatest(ticket)) {
+        setBannerError(
+          err instanceof Error ? err.message : "加载邮件详情失败"
+        );
+      }
     } finally {
-      setLoadingDetail(false);
+      if (detailGateRef.current.isLatest(ticket)) {
+        setLoadingDetail(false);
+      }
     }
   }
 

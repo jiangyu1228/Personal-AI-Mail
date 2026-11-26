@@ -257,7 +257,7 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path) -> Non
                 == 404
             )
 
-            # 6. 对账模式（reconcile）：模拟本地缺失某封历史 UID（如服务器插入漏拉的 UID 0 -> 设为 UID 2 之外的补漏 UID 7 但 uid_next 已超前）
+            # 6. 对账模式（reconcile）
             imap_server.fetched_batches.clear()
             run_reconcile = client.post(
                 f"/sync/accounts/{account_id}/trigger?mode=reconcile&background=false",
@@ -266,6 +266,33 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path) -> Non
             assert run_reconcile.status_code == 200
             assert run_reconcile.json()["status"] == "completed"
             assert imap_server.fetched_batches == []  # 全部已存在时不重复拉取
+
+            # 7. 搜索通配符转义：查询字面量 "%" 不应误匹配全部不含百分号的邮件
+            pct_resp = client.get("/mail/messages?q=%25", headers=h1)
+            assert pct_resp.status_code == 200
+            assert pct_resp.json()["total"] == 0
+
+            # 8. 增量跨批次中断续传应保留 incremental 模式而非被覆盖为 initial
+            for u in (7, 8, 9):
+                imap_server.messages[u] = _make_raw_eml(u)
+            imap_server._fetch_calls = 0
+            imap_server.fail_on_fetch_call = 2
+            inc_fail = client.post(
+                f"/sync/accounts/{account_id}/trigger?background=false",
+                headers=h1,
+            ).json()
+            assert inc_fail["status"] == "failed"
+            assert inc_fail["mode"] == "incremental"
+
+            imap_server.fail_on_fetch_call = None
+            imap_server._fetch_calls = 0
+            inc_resume = client.post(
+                f"/sync/accounts/{account_id}/trigger?background=false",
+                headers=h1,
+            ).json()
+            assert inc_resume["status"] == "completed"
+            assert inc_resume["mode"] == "incremental"
+            assert client.get("/mail/messages", headers=h1).json()["total"] == 9
     finally:
         app.dependency_overrides.clear()
         Base.metadata.drop_all(bind=engine)

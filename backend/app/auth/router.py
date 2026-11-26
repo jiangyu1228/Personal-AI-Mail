@@ -1,8 +1,8 @@
-import uuid
 from typing import Annotated
+import uuid
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.auth.dependencies import get_current_user, get_current_workspace
 from app.auth.schemas import RefreshRequest, TokenResponse, UserOut, WorkspaceOut
 from app.core.database import get_db
+from app.core.exceptions import AuthenticationError, PermissionDeniedError
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -26,19 +27,12 @@ def login_for_access_token(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
     db: Annotated[Session, Depends(get_db)],
 ) -> TokenResponse:
-    """Authenticate user by email (username) and password and issue JWT tokens."""
+    """校验用户邮箱与密码并签发 Access / Refresh JWT 令牌。"""
     user = db.scalar(select(User).where(User.email == form_data.username))
     if user is None or not verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect email or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise AuthenticationError("邮箱或密码错误", code="invalid_credentials")
     if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Inactive user",
-        )
+        raise PermissionDeniedError("账号已被停用", code="inactive_user")
 
     subject = str(user.id)
     return TokenResponse(
@@ -52,24 +46,21 @@ def refresh_access_token(
     body: RefreshRequest,
     db: Annotated[Session, Depends(get_db)],
 ) -> TokenResponse:
-    """Issue a new access/refresh token pair from a valid refresh token."""
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid refresh token",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+    """校验 Refresh Token 并轮换签发新的令牌对。"""
     try:
         payload = decode_token(body.refresh_token, expected_type="refresh")
         sub = payload.get("sub")
         if not sub:
-            raise credentials_exception
+            raise AuthenticationError("无效的刷新令牌", code="invalid_refresh_token")
         user_id = uuid.UUID(sub)
-    except (jwt.InvalidTokenError, ValueError):
-        raise credentials_exception
+    except (jwt.InvalidTokenError, ValueError) as exc:
+        raise AuthenticationError(
+            "无效或已过期的刷新令牌", code="invalid_refresh_token"
+        ) from exc
 
     user = db.get(User, user_id)
     if user is None or not user.is_active:
-        raise credentials_exception
+        raise AuthenticationError("用户不存在或已停用", code="invalid_refresh_token")
 
     subject = str(user.id)
     return TokenResponse(
@@ -83,7 +74,7 @@ def read_current_user(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> UserOut:
-    """Return the authenticated user profile and accessible workspaces."""
+    """返回当前登录用户信息及其可访问的工作区列表。"""
     workspaces = list(
         db.scalars(
             select(Workspace)
@@ -106,5 +97,5 @@ def read_current_user(
 def read_active_workspace(
     workspace: Annotated[Workspace, Depends(get_current_workspace)],
 ) -> WorkspaceOut:
-    """Verify workspace dependency and return the active workspace."""
+    """校验工作区依赖并返回当前激活的工作区信息。"""
     return WorkspaceOut.model_validate(workspace)

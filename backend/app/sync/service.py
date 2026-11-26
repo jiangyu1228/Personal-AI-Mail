@@ -91,7 +91,6 @@ def create_sync_run(
     )
     db.add(sync_run)
     db.commit()
-    db.refresh(sync_run)
     return sync_run
 
 
@@ -259,33 +258,35 @@ def execute_sync_run(
                 ]
 
                 if (
+                    not validity_changed
+                    and existing_validity == folder_status.uid_validity
+                    and resume_uids
+                    and requested_mode != "initial"
+                ):
+                    saved_mode = str(existing_resume.get("mode") or "initial")
+                    folder_mode = (
+                        saved_mode
+                        if saved_mode in {"initial", "incremental", "reconcile"}
+                        else "initial"
+                    )
+                    pending_uids = resume_uids
+                    target_uid_next = int(
+                        existing_resume.get("target_uid_next", folder_status.uid_next)
+                    )
+                elif (
                     requested_mode == "initial"
                     or existing_validity is None
                     or validity_changed
-                    or bool(resume_uids)
                 ):
                     folder_mode = "initial"
-                    if (
-                        not validity_changed
-                        and existing_validity == folder_status.uid_validity
-                        and resume_uids
-                        and requested_mode != "initial"
-                    ):
-                        pending_uids = resume_uids
-                        target_uid_next = int(
-                            existing_resume.get(
-                                "target_uid_next", folder_status.uid_next
-                            )
-                        )
-                    else:
-                        found_uids = provider.search_uids_since(
-                            target.remote_id, cutoff_date
-                        )
-                        pending_uids = sorted(found_uids, reverse=True)
-                        target_uid_next = max(
-                            folder_status.uid_next,
-                            (max(pending_uids) + 1) if pending_uids else 1,
-                        )
+                    found_uids = provider.search_uids_since(
+                        target.remote_id, cutoff_date
+                    )
+                    pending_uids = sorted(found_uids, reverse=True)
+                    target_uid_next = max(
+                        folder_status.uid_next,
+                        (max(pending_uids) + 1) if pending_uids else 1,
+                    )
                 elif requested_mode == "reconcile":
                     folder_mode = "reconcile"
                     recent_uids = provider.search_uids_since(
@@ -348,6 +349,7 @@ def execute_sync_run(
                     sync_state.uid_validity = folder_status.uid_validity
                     if pending_uids:
                         sync_state.resume_state = {
+                            "mode": folder_mode,
                             "remaining_uids": pending_uids,
                             "target_uid_next": target_uid_next,
                         }
@@ -508,6 +510,7 @@ def execute_sync_run(
                         if sync_state is not None:
                             if remaining_after_batch:
                                 sync_state.resume_state = {
+                                    "mode": folder_mode,
                                     "remaining_uids": remaining_after_batch,
                                     "target_uid_next": target_uid_next,
                                 }

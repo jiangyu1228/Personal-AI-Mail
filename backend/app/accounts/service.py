@@ -39,6 +39,10 @@ def bind_qq_imap_account(
     clean_code = _normalize_auth_code(payload.auth_code)
     normalized_email = payload.email_address.strip().lower()
 
+    # 释放前置鉴权依赖在当前 Session 上隐式开启的只读事务，避免外部 IMAP 期间持有连接事务
+    if db.in_transaction():
+        db.commit()
+
     provider = provider_builder("imap_qq", normalized_email, clean_code)
     with provider:
         provider.verify_login()

@@ -25,11 +25,17 @@ from app.providers.base import (
 class StubAccountProvider(MailProvider):
     """用于账号绑定接口测试的内存 MailProvider。"""
 
-    def __init__(self, email_address: str, auth_code: str) -> None:
+    def __init__(
+        self, email_address: str, auth_code: str, db_session: Session | None = None
+    ) -> None:
         self.email_address = email_address
         self.auth_code = auth_code
+        self.db_session = db_session
 
     def connect(self) -> None:
+        # 红线断言：执行外部 IMAP 网络连接期间，请求级 Session 严禁持有未结束的事务
+        if self.db_session is not None:
+            assert self.db_session.in_transaction() is False
         if self.auth_code != "abcdefghijkl1234".replace(" ", ""):
             raise ExternalServiceError(
                 "QQ 邮箱认证失败", code="imap_auth_failed", status_code=400
@@ -86,7 +92,7 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
 
     def override_builder():
         def _build(provider: str, email_address: str, auth_code: str) -> MailProvider:
-            return StubAccountProvider(email_address, auth_code)
+            return StubAccountProvider(email_address, auth_code, db_session=db_session)
 
         return _build
 

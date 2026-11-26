@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createApiClient, MemorySessionStore } from "../src/lib/api-client.ts";
-import { formatBytes, parseFilenameFromDisposition } from "../src/lib/format.ts";
+import {
+  formatBytes,
+  isTerminalSyncStatus,
+  LatestRequestGate,
+  parseFilenameFromDisposition,
+} from "../src/lib/format.ts";
 
 test("apiClient attaches bearer + workspace headers and refreshes on 401", async () => {
   const store = new MemorySessionStore({
@@ -71,4 +76,17 @@ test("formatBytes and Content-Disposition UTF-8 filename parser", () => {
     ),
     "项目说明_5.txt"
   );
+});
+
+test("terminal sync status and LatestRequestGate prevent stale detail race", () => {
+  assert.equal(isTerminalSyncStatus("pending"), false);
+  assert.equal(isTerminalSyncStatus("running"), false);
+  assert.equal(isTerminalSyncStatus("completed"), true);
+  assert.equal(isTerminalSyncStatus("failed"), true);
+
+  const gate = new LatestRequestGate();
+  const ticket1 = gate.next();
+  const ticket2 = gate.next();
+  assert.equal(gate.isLatest(ticket1), false);
+  assert.equal(gate.isLatest(ticket2), true);
 });
