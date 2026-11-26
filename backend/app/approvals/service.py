@@ -85,8 +85,16 @@ def create_send_mail_approval(
         if orig_msg is None:
             raise NotFoundError("原回复邮件不存在")
         if orig_msg.internet_message_id:
-            in_reply_to = orig_msg.internet_message_id.strip()
-            references = [in_reply_to]
+            candidate_id = orig_msg.internet_message_id.strip()
+            # 仅在原邮件 Message-ID 为合法单行 ASCII <...> 时才写入线程头，防止畸形外来头阻塞回复
+            if (
+                candidate_id.isascii()
+                and candidate_id.startswith("<")
+                and candidate_id.endswith(">")
+                and not any(ch.isspace() for ch in candidate_id)
+            ):
+                in_reply_to = candidate_id
+                references = [candidate_id]
         if not subject:
             orig_subj = (orig_msg.subject or "").strip()
             subject = (
@@ -328,7 +336,21 @@ def approve_and_execute(
 
         provider_type = account.provider
         sender_email = account.email_address
-        auth_code = decrypt_secret(cred.ciphertext)
+        try:
+            auth_code = decrypt_secret(cred.ciphertext)
+        except ValueError as exc:
+            approval.status = "failed"
+            approval.payload = {
+                **payload_snapshot,
+                "error_code": "credential_decrypt_failed",
+            }
+            approval.updated_at = utc_now()
+            db.commit()
+            raise AppError(
+                "邮箱授权凭据解密失败，请重新绑定 QQ 邮箱授权码",
+                code="credential_decrypt_failed",
+                status_code=400,
+            ) from exc
         db.commit()
 
     outbound = OutboundEmailMessage(

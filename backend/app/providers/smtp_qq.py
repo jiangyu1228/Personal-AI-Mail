@@ -1,12 +1,12 @@
 """QQ 邮箱 SMTP 安全发信实现（smtp.qq.com:465 SSL + 16 位授权码）。
 
 负责将业务层确认后的 OutboundEmailMessage 组装为符合 RFC 5322 的 UTF-8 MIME 邮件，
-拦截 CRLF 邮件头注入与非法地址，并在异常或取消时安全释放连接且零回显授权码。
+拦截 CRLF/Unicode 行分隔符头注入与非法地址，并在异常或取消时安全释放连接且零回显授权码。
 """
 
 from collections.abc import Callable, Sequence
 from email.message import EmailMessage
-from email.utils import formatdate, make_msgid, parseaddr
+from email.utils import formataddr, formatdate, make_msgid, parseaddr
 import re
 import smtplib
 from typing import Any
@@ -15,24 +15,86 @@ from app.core.config import get_settings
 from app.core.exceptions import AppError, ExternalServiceError
 from app.providers.base import MailSender, OutboundEmailMessage, SentMailReceipt
 
-_SIMPLE_EMAIL_RE = re.compile(r"^[^@\s<>\",;:]+@[^@\s<>\",;:]+\.[^@\s<>\",;:]+$")
+_STRICT_EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,}$"
+)
+_LINE_BREAK_RE = re.compile(r"[\r\n\x00\x0b\x0c\x85\u2028\u2029]")
+_TRAILING_ANGLE_RE = re.compile(r"^(.*?)<([^<>\s@]+@[^<>\s@]+)>\s*$")
+_MSGID_ASCII_RE = re.compile(r"^<[\x21-\x3d\x3f-\x7e]+>$")
 
 
 def _ensure_no_crlf(field_name: str, value: str) -> str:
-    """严格禁止邮件头字段出现 CR/LF 字符，防止邮件头注入攻击。"""
-    if "\r" in value or "\n" in value:
+    """严格禁止邮件头字段出现 CR/LF/NUL 及 Unicode 行分隔符，防止邮件头注入与 500 编码崩溃。"""
+    if _LINE_BREAK_RE.search(value):
         raise AppError(
-            f"邮件头字段 {field_name} 包含非法换行符",
+            f"邮件头字段 {field_name} 包含非法换行或控制字符",
             code="invalid_mail_header",
             status_code=400,
         )
     return value.strip()
 
 
+def _parse_single_recipient(cleaned: str) -> tuple[str, str]:
+    """解析单个收件人项，兼容含英文逗号的展示名并严格拒绝组语法、多地址与畸形域名。"""
+    if ";" in cleaned:
+        raise AppError(
+            f"收件人地址不支持组语法或分号: {cleaned}",
+            code="invalid_recipients",
+            status_code=400,
+        )
+
+    m = _TRAILING_ANGLE_RE.match(cleaned)
+    if m:
+        raw_display = m.group(1).strip()
+        email_addr = m.group(2).strip().lower()
+        if raw_display.startswith('"') and raw_display.endswith('"') and len(raw_display) >= 2:
+            raw_display = raw_display[1:-1].replace('\\"', '"').strip()
+        # 拒绝尖括号前混入第二个邮箱（如 "a@b.com, <c@d.com>"）
+        if "@" in raw_display or "<" in raw_display or ">" in raw_display:
+            raise AppError(
+                f"单个收件人项包含多个地址或非法符号: {cleaned}",
+                code="invalid_recipients",
+                status_code=400,
+            )
+        if not _STRICT_EMAIL_RE.match(email_addr) or ".." in email_addr:
+            raise AppError(
+                f"收件人地址格式不正确: {cleaned}",
+                code="invalid_recipients",
+                status_code=400,
+            )
+        header_val = (
+            formataddr((raw_display, email_addr)) if raw_display else email_addr
+        )
+        return header_val, email_addr
+
+    # 无尖括号场景：拒绝逗号并按纯邮箱校验
+    if "," in cleaned or "<" in cleaned or ">" in cleaned:
+        raise AppError(
+            f"收件人地址格式不正确: {cleaned}",
+            code="invalid_recipients",
+            status_code=400,
+        )
+    _, parsed_addr = parseaddr(cleaned)
+    email_addr = parsed_addr.strip().lower()
+    if (
+        email_addr != cleaned.lower()
+        or not _STRICT_EMAIL_RE.match(email_addr)
+        or ".." in email_addr
+    ):
+        raise AppError(
+            f"收件人地址格式不正确: {cleaned}",
+            code="invalid_recipients",
+            status_code=400,
+        )
+    return email_addr, email_addr
+
+
 def _parse_and_validate_recipients(
     raw_items: Sequence[str], *, field_name: str
 ) -> tuple[list[str], list[str]]:
-    """校验收件人列表并返回（展示头列表, 纯邮箱地址列表）。"""
+    """校验收件人列表并返回（规范化展示头列表, 纯邮箱地址列表）。"""
     formatted_headers: list[str] = []
     envelope_addrs: list[str] = []
 
@@ -40,18 +102,22 @@ def _parse_and_validate_recipients(
         cleaned = _ensure_no_crlf(field_name, raw or "")
         if not cleaned:
             continue
-        _, addr = parseaddr(cleaned)
-        email_addr = addr.strip().lower()
-        if not _SIMPLE_EMAIL_RE.match(email_addr):
-            raise AppError(
-                f"收件人地址格式不正确: {cleaned}",
-                code="invalid_recipients",
-                status_code=400,
-            )
-        formatted_headers.append(cleaned)
+        header_val, email_addr = _parse_single_recipient(cleaned)
+        formatted_headers.append(header_val)
         envelope_addrs.append(email_addr)
 
     return formatted_headers, envelope_addrs
+
+
+def _validate_ascii_msgid(field_name: str, value: str) -> str:
+    cleaned = _ensure_no_crlf(field_name, value)
+    if not cleaned.isascii() or not _MSGID_ASCII_RE.match(cleaned):
+        raise AppError(
+            f"{field_name} 必须为合法 ASCII Message-ID 格式",
+            code="invalid_mail_header",
+            status_code=400,
+        )
+    return cleaned
 
 
 def build_mime_email(
@@ -59,14 +125,7 @@ def build_mime_email(
 ) -> tuple[EmailMessage, str, list[str]]:
     """组装标准 UTF-8 纯文本 MIME 邮件，返回 (EmailMessage, message_id, 去重后信封收件人列表)。"""
     from_clean = _ensure_no_crlf("From", outbound.from_email)
-    _, from_addr = parseaddr(from_clean)
-    sender_addr = from_addr.strip().lower()
-    if not _SIMPLE_EMAIL_RE.match(sender_addr):
-        raise AppError(
-            "发件人邮箱地址格式不正确",
-            code="invalid_sender",
-            status_code=400,
-        )
+    from_header, sender_addr = _parse_single_recipient(from_clean)
 
     to_headers, to_addrs = _parse_and_validate_recipients(
         outbound.to_recipients, field_name="To"
@@ -93,7 +152,7 @@ def build_mime_email(
     msg_id = make_msgid(domain=domain_part)
 
     msg = EmailMessage()
-    msg["From"] = from_clean
+    msg["From"] = from_header
     msg["To"] = ", ".join(to_headers)
     if cc_headers:
         msg["Cc"] = ", ".join(cc_headers)
@@ -101,14 +160,14 @@ def build_mime_email(
     msg["Date"] = formatdate(localtime=False)
     msg["Message-ID"] = msg_id
 
-    if outbound.in_reply_to:
-        in_reply_clean = _ensure_no_crlf("In-Reply-To", outbound.in_reply_to)
-        if in_reply_clean:
-            msg["In-Reply-To"] = in_reply_clean
+    if outbound.in_reply_to and outbound.in_reply_to.strip():
+        msg["In-Reply-To"] = _validate_ascii_msgid(
+            "In-Reply-To", outbound.in_reply_to
+        )
 
     if outbound.references:
         refs_clean = [
-            _ensure_no_crlf("References", ref)
+            _validate_ascii_msgid("References", ref)
             for ref in outbound.references
             if (ref or "").strip()
         ]
@@ -116,6 +175,17 @@ def build_mime_email(
             msg["References"] = " ".join(refs_clean)
 
     msg.set_content(outbound.body_text or "", subtype="plain", charset="utf-8")
+
+    # 预执行字节流编码检查，确保任何潜在头编码异常在创建审批阶段即以 400 拦截
+    try:
+        msg.as_bytes()
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise AppError(
+            "邮件头包含无法编码的非法字符",
+            code="invalid_mail_header",
+            status_code=400,
+        ) from None
+
     return msg, msg_id, dedup_envelope
 
 
@@ -172,20 +242,23 @@ class QQSmtpProvider(MailSender):
             )
             client.login(self.email_address, self._auth_code)
             self._client = client
-        except smtplib.SMTPAuthenticationError as exc:
+        except smtplib.SMTPAuthenticationError:
             self._safe_close(client)
             raise ExternalServiceError(
                 "QQ 邮箱 SMTP 认证失败，请检查账户 SMTP 服务开关与 16 位授权码是否有效",
                 code="smtp_auth_failed",
                 status_code=400,
-            ) from exc
-        except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+            ) from None
+        except (smtplib.SMTPException, OSError, TimeoutError):
             self._safe_close(client)
             raise ExternalServiceError(
                 "连接 QQ 邮箱 SMTP 服务器失败或超时，请稍后重试",
                 code="smtp_connection_failed",
                 status_code=502,
-            ) from exc
+            ) from None
+        except BaseException:
+            self._safe_close(client)
+            raise
 
     def close(self) -> None:
         """关闭 SMTP 会话。"""
@@ -205,16 +278,16 @@ class QQSmtpProvider(MailSender):
                 envelope_rcpts,
                 mime_msg.as_bytes(),
             )
-        except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+        except (smtplib.SMTPException, OSError, TimeoutError):
             raise ExternalServiceError(
                 "QQ 邮箱 SMTP 发送邮件失败，请稍后重试",
                 code="smtp_send_failed",
                 status_code=502,
-            ) from exc
+            ) from None
 
         if refused:
             raise ExternalServiceError(
-                "部分或全部收件人被 SMTP 服务器拒收",
+                "部分收件人被 SMTP 服务器拒收，其余有效地址可能已投递，请核实收件人列表",
                 code="smtp_recipients_refused",
                 status_code=502,
             )

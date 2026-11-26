@@ -270,6 +270,19 @@ def analyze_single_message(
         if msg is None:
             raise NotFoundError("邮件不存在")
 
+        account = db.scalar(
+            select(EmailAccount).where(
+                EmailAccount.id == msg.account_id,
+                EmailAccount.workspace_id == workspace_id,
+            )
+        )
+        if account is not None and not account.ai_enabled:
+            raise AppError(
+                "该邮箱账号已关闭云端 AI 功能，禁止外发邮件正文至云端模型",
+                code="account_ai_disabled",
+                status_code=403,
+            )
+
         snapshot = _MailSnapshot(
             message_id=msg.id,
             sender=msg.sender,
@@ -428,6 +441,19 @@ def generate_message_reply_draft(
         )
         if msg is None:
             raise NotFoundError("邮件不存在")
+
+        account = db.scalar(
+            select(EmailAccount).where(
+                EmailAccount.id == msg.account_id,
+                EmailAccount.workspace_id == workspace_id,
+            )
+        )
+        if account is not None and not account.ai_enabled:
+            raise AppError(
+                "该邮箱账号已关闭云端 AI 功能，禁止外发邮件正文至云端模型",
+                code="account_ai_disabled",
+                status_code=403,
+            )
 
         snapshot = _MailSnapshot(
             message_id=msg.id,

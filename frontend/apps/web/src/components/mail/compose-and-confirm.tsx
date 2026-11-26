@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   PenSquare,
@@ -20,7 +20,14 @@ import {
   type ApprovalItem,
   type EmailAccountItem,
 } from "@/lib/api-client";
-import { LatestRequestGate } from "@/lib/format";
+import {
+  buildReplySubject,
+  extractReplyAddress,
+  LatestRequestGate,
+  splitRecipientInput,
+} from "@/lib/format";
+
+export { buildReplySubject, extractReplyAddress, splitRecipientInput };
 
 export interface ComposeInitialValues {
   accountId?: string;
@@ -39,101 +46,99 @@ function makeIdempotencyKey(): string {
 }
 
 /**
- * 从收件人输入串（支持英文逗号、中文逗号、分号或换行分隔）拆分为非空数组。
- */
-export function splitRecipientInput(raw: string): string[] {
-  return raw
-    .split(/[,，;\n]+/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
-/**
- * 从形如 '张三 <zhang@example.com>' 的发件人字符串提取纯邮箱或原串供回复收件人使用。
- */
-export function extractReplyAddress(sender: string): string {
-  const angle = sender.match(/<([^<>\s@]+@[^<>\s@]+)>/);
-  if (angle?.[1]) {
-    return angle[1].trim();
-  }
-  return sender.trim();
-}
-
-export function buildReplySubject(subject: string): string {
-  const trimmed = (subject || "").trim();
-  if (!trimmed) return "Re: (无主题)";
-  return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
-}
-
-/**
  * 发送前人工二次确认弹窗：完整展示发件人、To、Cc、主题与纯文本正文，确认后才执行 SMTP。
  */
 export function SendApprovalConfirmModal(props: {
   approval: ApprovalItem | null;
-  onClose: () => void;
+  onClose: (statusMutated?: boolean) => void;
   onSent: (executed: ApprovalItem) => void;
   onRejected: (rejected: ApprovalItem) => void;
   onBackToEdit?: (approval: ApprovalItem) => void;
 }) {
   const { approval, onClose, onSent, onRejected, onBackToEdit } = props;
+  const [effectiveStatus, setEffectiveStatus] = useState<string>("pending");
+  const [statusMutated, setStatusMutated] = useState(false);
   const [submittingAction, setSubmittingAction] = useState<
     "approve" | "reject" | "back" | null
   >(null);
   const [error, setError] = useState<string | null>(null);
+  const actionLockRef = useRef(false);
 
   useEffect(() => {
+    actionLockRef.current = false;
     setSubmittingAction(null);
     setError(null);
-  }, [approval?.id]);
+    setStatusMutated(false);
+    setEffectiveStatus(approval?.status || "pending");
+  }, [approval?.id, approval?.status]);
 
   if (!approval) return null;
 
   const p = approval.payload || {};
   const toList = p.to_recipients ?? [];
   const ccList = p.cc_recipients ?? [];
+  const isPending = effectiveStatus === "pending";
 
   async function handleConfirmSend() {
-    if (!approval || submittingAction) return;
+    if (!approval || !isPending || actionLockRef.current) return;
+    actionLockRef.current = true;
     setSubmittingAction("approve");
     setError(null);
     try {
       const res = await apiClient.approveApproval(approval.id);
+      setEffectiveStatus(res.status);
       onSent(res);
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : "SMTP 发信失败，该审批单已标记为失败，可重新编辑再发"
+          : "SMTP 发信失败，该审批单已标记为失败，可点击「返回修改」重新发起"
       );
+      try {
+        const latest = await apiClient.getApproval(approval.id);
+        setEffectiveStatus(latest.status);
+        if (latest.status !== approval.status) {
+          setStatusMutated(true);
+        }
+      } catch {
+        setEffectiveStatus("failed");
+        setStatusMutated(true);
+      }
       setSubmittingAction(null);
+      actionLockRef.current = false;
     }
   }
 
   async function handleReject() {
-    if (!approval || submittingAction) return;
+    if (!approval || !isPending || actionLockRef.current) return;
+    actionLockRef.current = true;
     setSubmittingAction("reject");
     setError(null);
     try {
       const res = await apiClient.rejectApproval(approval.id);
+      setEffectiveStatus(res.status);
       onRejected(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "取消审批单失败");
       setSubmittingAction(null);
+      actionLockRef.current = false;
     }
   }
 
   async function handleBackToEdit() {
-    if (!approval || !onBackToEdit || submittingAction) return;
+    if (!approval || !onBackToEdit || actionLockRef.current) return;
+    actionLockRef.current = true;
     setSubmittingAction("back");
     setError(null);
     try {
-      if (approval.status === "pending") {
+      if (effectiveStatus === "pending") {
         await apiClient.rejectApproval(approval.id);
       }
       onBackToEdit(approval);
     } catch (err) {
       setError(err instanceof Error ? err.message : "返回编辑失败");
       setSubmittingAction(null);
+      actionLockRef.current = false;
     }
   }
 
@@ -162,7 +167,7 @@ export function SendApprovalConfirmModal(props: {
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => onClose(statusMutated)}
             disabled={submittingAction !== null}
             className="rounded-md p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
             aria-label="关闭确认窗口"
@@ -205,7 +210,13 @@ export function SendApprovalConfirmModal(props: {
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs text-muted-foreground">
               <span>完整纯文本正文预览</span>
-              <Badge variant="warning">待人工确认</Badge>
+              {effectiveStatus === "failed" ? (
+                <Badge variant="destructive">发送失败</Badge>
+              ) : effectiveStatus === "executed" ? (
+                <Badge variant="success">已发送</Badge>
+              ) : (
+                <Badge variant="warning">待人工确认</Badge>
+              )}
             </div>
             <div className="max-h-64 overflow-y-auto rounded-lg border bg-background p-3.5">
               <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-foreground">
@@ -220,7 +231,7 @@ export function SendApprovalConfirmModal(props: {
             type="button"
             variant="ghost"
             size="sm"
-            disabled={submittingAction !== null}
+            disabled={!isPending || submittingAction !== null}
             onClick={() => void handleReject()}
             className="text-red-600 hover:bg-red-50 hover:text-red-700"
           >
@@ -243,7 +254,7 @@ export function SendApprovalConfirmModal(props: {
             <Button
               type="button"
               size="sm"
-              disabled={submittingAction !== null}
+              disabled={!isPending || submittingAction !== null}
               onClick={() => void handleConfirmSend()}
             >
               <CheckCircle2 className="h-4 w-4" />
@@ -265,12 +276,13 @@ export function ComposeMailModal(props: {
   open: boolean;
   accounts: EmailAccountItem[];
   initialValues?: ComposeInitialValues | null;
-  onClose: () => void;
+  onClose: (createdPending?: boolean) => void;
   onSentSuccess: (executed: ApprovalItem) => void;
 }) {
   const { open, accounts, initialValues, onClose, onSentSuccess } = props;
-  const connectedAccounts = accounts.filter(
-    (a) => a.connection_status === "connected"
+  const connectedAccounts = useMemo(
+    () => accounts.filter((a) => a.connection_status === "connected"),
+    [accounts]
   );
 
   const [accountId, setAccountId] = useState("");
@@ -289,6 +301,7 @@ export function ComposeMailModal(props: {
   const [draftHint, setDraftHint] = useState<string | null>(null);
 
   const draftGateRef = useRef(new LatestRequestGate());
+  const createLockRef = useRef(false);
   const idempotencyRef = useRef<{ fingerprint: string; key: string } | null>(
     null
   );
@@ -296,6 +309,7 @@ export function ComposeMailModal(props: {
   useEffect(() => {
     if (!open) {
       draftGateRef.current.next();
+      createLockRef.current = false;
       setDrafting(false);
       setCreatingApproval(false);
       setPendingApproval(null);
@@ -303,21 +317,37 @@ export function ComposeMailModal(props: {
       setDraftHint(null);
       return;
     }
+    const matchedConnected = connectedAccounts.find(
+      (a) => a.id === initialValues?.accountId
+    );
     const defaultAcc =
-      initialValues?.accountId ||
-      connectedAccounts[0]?.id ||
-      accounts[0]?.id ||
-      "";
+      matchedConnected?.id || connectedAccounts[0]?.id || "";
     setAccountId(defaultAcc);
     setToInput(initialValues?.to ?? "");
     setCcInput(initialValues?.cc ?? "");
     setSubject(initialValues?.subject ?? "");
     setBodyText(initialValues?.bodyText ?? "");
     setDraftInstruction("");
+    setPendingApproval(null);
     setError(null);
     setDraftHint(null);
+    createLockRef.current = false;
     idempotencyRef.current = null;
   }, [open, initialValues]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 若 accounts 异步加载晚于弹窗打开，自动补齐首个已连接邮箱
+  useEffect(() => {
+    if (!open) return;
+    if (
+      connectedAccounts.length > 0 &&
+      !connectedAccounts.some((a) => a.id === accountId)
+    ) {
+      const matched = connectedAccounts.find(
+        (a) => a.id === initialValues?.accountId
+      );
+      setAccountId(matched?.id || connectedAccounts[0].id);
+    }
+  }, [open, connectedAccounts, accountId, initialValues?.accountId]);
 
   if (!open) return null;
 
@@ -355,12 +385,12 @@ export function ComposeMailModal(props: {
 
   async function handleSubmitForApproval(e: FormEvent) {
     e.preventDefault();
-    if (creatingApproval) return;
+    if (creatingApproval || drafting || createLockRef.current) return;
     setError(null);
 
     const toRecipients = splitRecipientInput(toInput);
     const ccRecipients = splitRecipientInput(ccInput);
-    if (!accountId) {
+    if (!accountId || !connectedAccounts.some((a) => a.id === accountId)) {
       setError("请先绑定并选择处于已连接状态的 QQ 发件邮箱");
       return;
     }
@@ -384,6 +414,7 @@ export function ComposeMailModal(props: {
       };
     }
 
+    createLockRef.current = true;
     setCreatingApproval(true);
     try {
       const approval = await apiClient.createSendMailApproval({
@@ -399,6 +430,7 @@ export function ComposeMailModal(props: {
     } catch (err) {
       setError(err instanceof Error ? err.message : "创建发信审批单失败");
     } finally {
+      createLockRef.current = false;
       setCreatingApproval(false);
     }
   }
@@ -409,7 +441,7 @@ export function ComposeMailModal(props: {
         approval={pendingApproval}
         onClose={() => {
           setPendingApproval(null);
-          onClose();
+          onClose(true);
         }}
         onSent={(executed) => {
           setPendingApproval(null);
@@ -417,7 +449,7 @@ export function ComposeMailModal(props: {
         }}
         onRejected={() => {
           setPendingApproval(null);
-          onClose();
+          onClose(true);
         }}
         onBackToEdit={() => {
           idempotencyRef.current = null;
@@ -444,7 +476,7 @@ export function ComposeMailModal(props: {
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => onClose(false)}
             className="rounded-md p-1 text-muted-foreground hover:text-foreground"
             aria-label="关闭写信窗口"
           >
@@ -485,6 +517,7 @@ export function ComposeMailModal(props: {
                     value={draftInstruction}
                     onChange={(e) => setDraftInstruction(e.target.value)}
                     placeholder="可选输入回复要点，例如：确认周五下午三点参会，并请对方提前发议程"
+                    maxLength={500}
                     className="bg-background text-xs"
                   />
                   <Button
@@ -563,9 +596,10 @@ export function ComposeMailModal(props: {
                 id="compose-body"
                 rows={9}
                 value={bodyText}
+                disabled={drafting}
                 onChange={(e) => setBodyText(e.target.value)}
                 placeholder="在此输入邮件正文内容…"
-                className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
               />
             </div>
           </div>
@@ -579,14 +613,16 @@ export function ComposeMailModal(props: {
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={onClose}
+                onClick={() => onClose(false)}
               >
                 取消
               </Button>
               <Button
                 type="submit"
                 size="sm"
-                disabled={creatingApproval || connectedAccounts.length === 0}
+                disabled={
+                  creatingApproval || drafting || connectedAccounts.length === 0
+                }
               >
                 <Send className="h-3.5 w-3.5" />
                 {creatingApproval ? "正在生成确认单…" : "下一步：人工确认发送"}

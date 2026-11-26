@@ -142,8 +142,11 @@ def parse_llm_analysis_json(
     )
 
 
+_LINE_SEP_RE = re.compile(r"[\r\n\x00\x0b\x0c\x85\u2028\u2029]+")
+
+
 def _make_reply_subject(subject: str) -> str:
-    clean = re.sub(r"[\r\n]+", " ", (subject or "").strip()).strip()
+    clean = _LINE_SEP_RE.sub(" ", (subject or "").strip()).strip()
     if not clean:
         return "Re: (无主题)"
     if clean.lower().startswith("re:"):
@@ -154,9 +157,9 @@ def _make_reply_subject(subject: str) -> str:
 def parse_llm_draft_json(
     raw_text: str, *, fallback_subject: str, model_name: str
 ) -> LLMDraftResult:
-    """校验并清洗云端 LLM 返回的回复主题与草稿正文（剔除主题换行，校验非空正文）。"""
+    """校验并清洗云端 LLM 返回的回复主题与草稿正文（剔除主题全部换行分隔符，校验非空正文）。"""
     data = _extract_json_payload(raw_text)
-    raw_subject = re.sub(r"[\r\n]+", " ", str(data.get("subject") or "")).strip()
+    raw_subject = _LINE_SEP_RE.sub(" ", str(data.get("subject") or "")).strip()
     subject = raw_subject[:500] if raw_subject else _make_reply_subject(fallback_subject)
 
     body_val = data.get("body_text")

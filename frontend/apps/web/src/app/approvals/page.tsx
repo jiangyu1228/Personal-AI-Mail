@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -32,7 +32,7 @@ import {
   type ApprovalItem,
   type EmailAccountItem,
 } from "@/lib/api-client";
-import { formatMailDate } from "@/lib/format";
+import { formatMailDate, LatestRequestGate } from "@/lib/format";
 
 const STATUS_TABS = [
   { key: "", label: "全部记录" },
@@ -65,14 +65,17 @@ export default function ApprovalsAuditPage() {
   const [items, setItems] = useState<ApprovalItem[]>([]);
   const [accounts, setAccounts] = useState<EmailAccountItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [activeConfirm, setActiveConfirm] = useState<ApprovalItem | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeInitial, setComposeInitial] =
     useState<ComposeInitialValues | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const loadGateRef = useRef(new LatestRequestGate());
 
   const loadData = useCallback(async () => {
+    const ticket = loadGateRef.current.next();
     setLoading(true);
     setError(null);
     try {
@@ -80,12 +83,18 @@ export default function ApprovalsAuditPage() {
         apiClient.listApprovals(statusFilter || undefined, 50),
         apiClient.listAccounts(),
       ]);
-      setItems(approvals);
-      setAccounts(accs);
+      if (loadGateRef.current.isLatest(ticket)) {
+        setItems(approvals);
+        setAccounts(accs);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载审批记录失败");
+      if (loadGateRef.current.isLatest(ticket)) {
+        setError(err instanceof Error ? err.message : "加载审批记录失败");
+      }
     } finally {
-      setLoading(false);
+      if (loadGateRef.current.isLatest(ticket)) {
+        setLoading(false);
+      }
     }
   }, [statusFilter]);
 
@@ -98,6 +107,8 @@ export default function ApprovalsAuditPage() {
   }, [router, loadData]);
 
   async function handleQuickReject(approvalId: string) {
+    if (rejectingId) return;
+    setRejectingId(approvalId);
     setError(null);
     setNotice(null);
     try {
@@ -106,7 +117,18 @@ export default function ApprovalsAuditPage() {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "驳回审批单失败");
+    } finally {
+      setRejectingId(null);
     }
+  }
+
+  function formatRecipientForInput(raw: string): string {
+    const trimmed = raw.trim();
+    const m = trimmed.match(/^(.*?)<([^<>\s@]+@[^<>\s@]+)>\s*$/);
+    if (m && m[1].includes(",") && !m[1].trim().startsWith('"')) {
+      return `"${m[1].trim()}" <${m[2].trim()}>`;
+    }
+    return trimmed;
   }
 
   function handleRetryCompose(item: ApprovalItem) {
@@ -114,8 +136,8 @@ export default function ApprovalsAuditPage() {
     setComposeInitial({
       accountId: p.account_id,
       replyToMessageId: p.reply_to_message_id ?? null,
-      to: (p.to_recipients || []).join(", "),
-      cc: (p.cc_recipients || []).join(", "),
+      to: (p.to_recipients || []).map(formatRecipientForInput).join(", "),
+      cc: (p.cc_recipients || []).map(formatRecipientForInput).join(", "),
       subject: p.subject || "",
       bodyText: p.body_text || "",
     });
@@ -273,10 +295,11 @@ export default function ApprovalsAuditPage() {
                             <Button
                               size="sm"
                               variant="outline"
+                              disabled={rejectingId === item.id}
                               onClick={() => void handleQuickReject(item.id)}
                             >
                               <XCircle className="h-3.5 w-3.5" />
-                              驳回
+                              {rejectingId === item.id ? "驳回中…" : "驳回"}
                             </Button>
                           </>
                         )}
@@ -303,7 +326,12 @@ export default function ApprovalsAuditPage() {
 
       <SendApprovalConfirmModal
         approval={activeConfirm}
-        onClose={() => setActiveConfirm(null)}
+        onClose={(statusMutated) => {
+          setActiveConfirm(null);
+          if (statusMutated) {
+            void loadData();
+          }
+        }}
         onSent={(executed) => {
           setActiveConfirm(null);
           setNotice(
@@ -327,7 +355,12 @@ export default function ApprovalsAuditPage() {
         open={composeOpen}
         accounts={accounts}
         initialValues={composeInitial}
-        onClose={() => setComposeOpen(false)}
+        onClose={(createdPending) => {
+          setComposeOpen(false);
+          if (createdPending) {
+            void loadData();
+          }
+        }}
         onSentSuccess={(executed) => {
           setComposeOpen(false);
           setNotice(

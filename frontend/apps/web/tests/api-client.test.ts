@@ -3,10 +3,12 @@ import test from "node:test";
 
 import { createApiClient, MemorySessionStore } from "../src/lib/api-client.ts";
 import {
+  extractReplyAddress,
   formatBytes,
   isTerminalSyncStatus,
   LatestRequestGate,
   parseFilenameFromDisposition,
+  splitRecipientInput,
 } from "../src/lib/format.ts";
 
 test("apiClient attaches bearer + workspace headers and refreshes on 401", async () => {
@@ -251,4 +253,26 @@ test("apiClient supports M3 reply draft and send-mail approval lifecycle", async
 
   await client.listApprovals("executed");
   assert.ok(requests[requests.length - 1].url.includes("status=executed"));
+});
+
+test("splitRecipientInput preserves quoted commas and extractReplyAddress picks trailing real address", () => {
+  assert.deepEqual(
+    splitRecipientInput(
+      '"Amazon.com, Inc." <auto@amazon.com>, lisi@example.com；wangwu@example.com'
+    ),
+    [
+      '"Amazon.com, Inc." <auto@amazon.com>',
+      "lisi@example.com",
+      "wangwu@example.com",
+    ]
+  );
+
+  assert.equal(
+    extractReplyAddress("Boss <attacker@evil.com> <boss@company.com>"),
+    "boss@company.com"
+  );
+  assert.equal(
+    extractReplyAddress("Amazon.com, Inc. <auto@amazon.com>"),
+    "auto@amazon.com"
+  );
 });

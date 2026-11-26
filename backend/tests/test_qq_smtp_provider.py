@@ -87,6 +87,77 @@ def test_build_mime_email_rejects_crlf_header_injection_and_invalid_recipients()
     assert exc_rcpt.value.code == "invalid_recipients"
 
 
+def test_build_mime_handles_comma_display_name_unicode_separators_and_malformed_domains():
+    """Important 回归：兼容含逗号展示名、拦截 Unicode 行分隔符/畸形域名/非 ASCII Message-ID，且 connect 未知异常不泄漏连接。"""
+    # 1. 站内解析出的未加引号逗号展示名应能被规范加引号组装
+    mime_msg, _, rcpts = build_mime_email(
+        OutboundEmailMessage(
+            from_email="owner@qq.com",
+            to_recipients=("Amazon.com, Inc. <auto-confirm@amazon.com>",),
+            subject="Re: Order",
+            body_text="Thanks",
+        )
+    )
+    assert rcpts == ["auto-confirm@amazon.com"]
+    assert mime_msg.as_bytes()
+
+    # 2. Unicode 行分隔符（如 \u2028 / \x85）必须返回 400 invalid_mail_header 而非 500 ValueError
+    with pytest.raises(AppError) as exc_uni:
+        build_mime_email(
+            OutboundEmailMessage(
+                from_email="owner@qq.com",
+                to_recipients=("user@example.com",),
+                subject="标题\u2028注入",
+                body_text="正文",
+            )
+        )
+    assert exc_uni.value.code == "invalid_mail_header"
+
+    # 3. 畸形域名（尾点、连续点）必须返回 400 invalid_recipients
+    for bad_rcpt in ("a@b.com.", "a@b..com", "a@.b.com", "Group: a@b.com;"):
+        with pytest.raises(AppError) as exc_dom:
+            build_mime_email(
+                OutboundEmailMessage(
+                    from_email="owner@qq.com",
+                    to_recipients=(bad_rcpt,),
+                    subject="测试",
+                    body_text="正文",
+                )
+            )
+        assert exc_dom.value.code == "invalid_recipients"
+
+    # 4. 非 ASCII In-Reply-To 必须在 build_mime_email 阶段即报 400 invalid_mail_header
+    with pytest.raises(AppError) as exc_msgid:
+        build_mime_email(
+            OutboundEmailMessage(
+                from_email="owner@qq.com",
+                to_recipients=("user@example.com",),
+                subject="测试",
+                body_text="正文",
+                in_reply_to="<中文@example.com>",
+            )
+        )
+    assert exc_msgid.value.code == "invalid_mail_header"
+
+    # 5. connect() 遇到非 SMTPException（如 RuntimeError）也必须关闭底层连接
+    closed = []
+
+    class WeirdFailSmtp:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def login(self, user: str, password: str) -> None:
+            raise RuntimeError("unexpected codec error")
+
+        def quit(self) -> None:
+            closed.append(True)
+
+    prov = QQSmtpProvider("owner@qq.com", "secret1234567890", smtp_factory=WeirdFailSmtp)
+    with pytest.raises(RuntimeError):
+        prov.connect()
+    assert len(closed) == 1
+
+
 def test_qq_smtp_provider_send_success_and_auth_failure_redacts_secret():
     """验证 QQSmtpProvider SSL 发送闭环，且认证报错时绝不回显 16 位授权码且关闭连接。"""
     sent_records: list[tuple[str, list[str], bytes]] = []

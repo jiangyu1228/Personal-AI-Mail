@@ -241,3 +241,42 @@ def test_draft_reply_endpoint_respects_local_filter_gate_and_missing_key(draft_e
     )
     assert r_nokey.status_code == 400
     assert r_nokey.json()["error"]["code"] == "llm_not_configured"
+
+    # 4. Important 回归：账号关闭 ai_enabled=False 时禁止调用云端拟稿（返回 403）
+    app.dependency_overrides[get_llm_client] = lambda: spy_llm
+    with SF() as db:
+        noai_acc = EmailAccount(
+            workspace_id=ws_id,
+            provider="imap_qq",
+            email_address="noai@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=False,
+        )
+        db.add(noai_acc)
+        db.flush()
+        noai_msg = MailMessage(
+            workspace_id=ws_id,
+            account_id=noai_acc.id,
+            remote_key="INBOX:1:503",
+            subject="内部通知",
+            sender="colleague@company.com",
+            to_recipients=["noai@qq.com"],
+            cc_recipients=[],
+            body_text="请勿外发云端。",
+            raw_mime_storage_key="raw/503.eml.zst",
+            received_at=datetime(2026, 11, 26, 9, 10, tzinfo=UTC),
+            content_hash=uuid.uuid4().hex,
+        )
+        db.add(noai_msg)
+        db.commit()
+        noai_msg_id = noai_msg.id
+
+    r_disabled = client.post(
+        f"/ai/messages/{noai_msg_id}/draft-reply",
+        headers=headers,
+        json={"instruction": "回复"},
+    )
+    assert r_disabled.status_code == 403
+    assert r_disabled.json()["error"]["code"] == "account_ai_disabled"
+    assert len(spy_llm.draft_calls) == 1
