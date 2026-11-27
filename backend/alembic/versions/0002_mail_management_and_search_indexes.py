@@ -1,6 +1,6 @@
 """Add soft delete columns, deletion tombstones, and pg_trgm search indexes
 
-Revision ID: 0002_mail_management_and_search_indexes
+Revision ID: 0002_m4_mail_mgmt_search
 Revises: 0001_initial_core_tables
 Create Date: 2026-11-27 10:30:00.000000
 
@@ -10,7 +10,7 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0002_mail_management_and_search_indexes"
+revision: str = "0002_m4_mail_mgmt_search"
 down_revision: Union[str, None] = "0001_initial_core_tables"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

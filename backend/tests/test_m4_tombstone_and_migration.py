@@ -4,6 +4,8 @@ from email.mime.text import MIMEText
 from pathlib import Path
 import uuid
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
@@ -298,3 +300,33 @@ def test_storage_delete_is_idempotent_and_blocks_traversal(tmp_path: Path) -> No
 
     with pytest.raises(ValueError):
         storage.delete("../outside.txt")
+
+
+def test_all_alembic_revisions_fit_default_varchar32() -> None:
+    """校验全部 Alembic 迁移脚本的 revision 与 down_revision 长度均不超过默认的 VARCHAR(32) 上限。"""
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    cfg.set_main_option("path_separator", "os")
+    script_dir = ScriptDirectory.from_config(cfg)
+
+    scripts = list(script_dir.walk_revisions())
+    assert scripts, "未扫描到任何 Alembic 迁移脚本"
+
+    for script in scripts:
+        assert len(script.revision) <= 32, (
+            f"迁移脚本 {script.path} 的 revision {script.revision!r} "
+            f"长度为 {len(script.revision)}，超过 alembic_version.version_num 默认 VARCHAR(32) 限制"
+        )
+        down_rev = script.down_revision
+        if isinstance(down_rev, str):
+            assert len(down_rev) <= 32, (
+                f"迁移脚本 {script.path} 的 down_revision {down_rev!r} "
+                f"长度为 {len(down_rev)}，超过 VARCHAR(32) 限制"
+            )
+        elif isinstance(down_rev, tuple):
+            for item in down_rev:
+                assert len(item) <= 32, (
+                    f"迁移脚本 {script.path} 的 down_revision 项 {item!r} "
+                    f"长度为 {len(item)}，超过 VARCHAR(32) 限制"
+                )
