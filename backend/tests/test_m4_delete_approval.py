@@ -1,0 +1,529 @@
+from collections.abc import Generator
+from datetime import UTC, date, datetime
+import hashlib
+from pathlib import Path
+from typing import Any
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.approvals.dependencies import (
+    get_approvals_provider_builder,
+    get_approvals_session_factory,
+    get_mail_sender_builder,
+)
+from app.cli import init_owner
+from app.core.database import Base, get_db
+from app.core.exceptions import ExternalServiceError
+from app.core.security import encrypt_secret, hash_password
+from app.main import app
+from app.models.ai_approval import AIAnalysis, Approval
+from app.models.identity import (
+    AccountCredential,
+    EmailAccount,
+    User,
+    Workspace,
+    WorkspaceMember,
+    utc_now,
+)
+from app.models.mail import (
+    Attachment,
+    MailDeletionTombstone,
+    MailFolder,
+    MailMessage,
+)
+from app.providers.base import (
+    FetchedRawMessage,
+    FolderInfo,
+    FolderStatus,
+    MailProvider,
+    MailSender,
+    OutboundEmailMessage,
+    SentMailReceipt,
+)
+from app.providers.imap_qq import QQImapProvider
+from app.storage.dependencies import get_storage
+from app.storage.local_disk import LocalDiskStorage
+
+
+class _DummySender(MailSender):
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def send_message(self, message: OutboundEmailMessage) -> SentMailReceipt:
+        return SentMailReceipt(internet_message_id="<dummy@qq.com>")
+
+
+class SpyTrashMailProvider(MailProvider):
+    """记录远端 move_to_trash 调用并支持模拟外部异常的测试 Provider。"""
+
+    def __init__(self) -> None:
+        self.moved_calls: list[tuple[str, list[int]]] = []
+        self.fail_next = False
+
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def verify_login(self) -> None:
+        pass
+
+    def list_folders(self) -> list[FolderInfo]:
+        return [
+            FolderInfo(remote_id="INBOX", name="INBOX"),
+            FolderInfo(remote_id="Deleted Messages", name="已删除", flags=("\\Trash",)),
+        ]
+
+    def get_folder_status(self, remote_folder: str) -> FolderStatus:
+        return FolderStatus(uid_validity=100, uid_next=10)
+
+    def search_uids_since(self, remote_folder: str, since_date: date) -> list[int]:
+        return []
+
+    def search_uids_after(self, remote_folder: str, min_uid: int) -> list[int]:
+        return []
+
+    def fetch_messages_peek(
+        self, remote_folder: str, uids: list[int]
+    ) -> list[FetchedRawMessage]:
+        return []
+
+    def move_to_trash(self, remote_folder: str, uids: list[int]) -> int:
+        if self.fail_next:
+            raise ExternalServiceError("模拟 IMAP 移动至垃圾箱超时", code="imap_move_trash_failed")
+        self.moved_calls.append((remote_folder, list(uids)))
+        return len(uids)
+
+
+@pytest.fixture
+def delete_approval_env(tmp_path: Path) -> Generator[
+    tuple[
+        TestClient,
+        sessionmaker[Session],
+        LocalDiskStorage,
+        SpyTrashMailProvider,
+        uuid.UUID,
+        list[uuid.UUID],
+        dict[str, str],
+    ],
+    None,
+    None,
+]:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    SF = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    storage = LocalDiskStorage(tmp_path / "storage")
+    spy_provider = SpyTrashMailProvider()
+
+    def override_get_db() -> Generator[Session, None, None]:
+        db = SF()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_approvals_session_factory] = lambda: SF
+    app.dependency_overrides[get_mail_sender_builder] = lambda: (
+        lambda _p, _e, _s: _DummySender()
+    )
+    app.dependency_overrides[get_approvals_provider_builder] = lambda: (
+        lambda _p, _e, _s: spy_provider
+    )
+    app.dependency_overrides[get_storage] = lambda: storage
+
+    with SF() as db:
+        init_owner(db, "owner@example.com", "StrongPass123!")
+        ws = db.scalar(select(Workspace))
+        assert ws is not None
+        acc = EmailAccount(
+            workspace_id=ws.id,
+            provider="imap_qq",
+            email_address="owner@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+        )
+        db.add(acc)
+        db.flush()
+        ciphertext, key_ver = encrypt_secret("abcdefghijklmnop")
+        db.add(
+            AccountCredential(
+                account_id=acc.id, ciphertext=ciphertext, key_version=key_ver
+            )
+        )
+        folder = MailFolder(
+            workspace_id=ws.id,
+            account_id=acc.id,
+            remote_id="INBOX",
+            name="INBOX",
+            is_sync_enabled=True,
+        )
+        db.add(folder)
+        db.flush()
+
+        # 写入真实磁盘文件：2 个独立 .eml、1 个共享附件、1 个独享附件
+        raw1_key = f"{ws.id}/raw/{acc.id}/m1.eml.zst"
+        raw2_key = f"{ws.id}/raw/{acc.id}/m2.eml.zst"
+        shared_att_bytes = b"shared-pdf-content"
+        shared_hash = hashlib.sha256(shared_att_bytes).hexdigest()
+        shared_att_key = f"{ws.id}/attachments/{shared_hash}.zst"
+        unique_att_bytes = b"unique-doc-content"
+        unique_hash = hashlib.sha256(unique_att_bytes).hexdigest()
+        unique_att_key = f"{ws.id}/attachments/{unique_hash}.zst"
+
+        storage.put_bytes(raw1_key, b"raw-email-1", compress=True)
+        storage.put_bytes(raw2_key, b"raw-email-2", compress=True)
+        storage.put_bytes(shared_att_key, shared_att_bytes, compress=True)
+        storage.put_bytes(unique_att_key, unique_att_bytes, compress=True)
+
+        now = datetime(2026, 11, 26, 9, 0, tzinfo=UTC)
+        m1 = MailMessage(
+            workspace_id=ws.id,
+            account_id=acc.id,
+            folder_id=folder.id,
+            remote_key="INBOX:100:11",
+            internet_message_id="<m1@qq.com>",
+            subject="待永久删除邮件 1",
+            sender="sender1@example.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="正文 1",
+            raw_mime_storage_key=raw1_key,
+            received_at=now,
+            deleted_at=utc_now(),
+            deleted_reason="user_trash",
+            content_hash="1" * 64,
+        )
+        m2 = MailMessage(
+            workspace_id=ws.id,
+            account_id=acc.id,
+            folder_id=folder.id,
+            remote_key="INBOX:100:12",
+            internet_message_id="<m2@qq.com>",
+            subject="待永久删除邮件 2",
+            sender="sender2@example.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="正文 2",
+            raw_mime_storage_key=raw2_key,
+            received_at=now,
+            deleted_at=utc_now(),
+            deleted_reason="user_trash",
+            content_hash="2" * 64,
+        )
+        db.add_all([m1, m2])
+        db.flush()
+
+        db.add_all(
+            [
+                Attachment(
+                    workspace_id=ws.id,
+                    message_id=m1.id,
+                    filename="shared.pdf",
+                    content_type="application/pdf",
+                    size_bytes=len(shared_att_bytes),
+                    checksum_sha256=shared_hash,
+                    storage_key=shared_att_key,
+                ),
+                Attachment(
+                    workspace_id=ws.id,
+                    message_id=m1.id,
+                    filename="unique.txt",
+                    content_type="text/plain",
+                    size_bytes=len(unique_att_bytes),
+                    checksum_sha256=unique_hash,
+                    storage_key=unique_att_key,
+                ),
+                Attachment(
+                    workspace_id=ws.id,
+                    message_id=m2.id,
+                    filename="shared.pdf",
+                    content_type="application/pdf",
+                    size_bytes=len(shared_att_bytes),
+                    checksum_sha256=shared_hash,
+                    storage_key=shared_att_key,
+                ),
+                AIAnalysis(
+                    workspace_id=ws.id,
+                    message_id=m1.id,
+                    category="通知",
+                    summary="测试摘要",
+                    action_items=[],
+                    model_name="mock",
+                    status="completed",
+                ),
+            ]
+        )
+        db.commit()
+        ws_id = ws.id
+        msg_ids = [m1.id, m2.id]
+        keys = {
+            "raw1": raw1_key,
+            "raw2": raw2_key,
+            "shared_att": shared_att_key,
+            "unique_att": unique_att_key,
+        }
+
+    with TestClient(app) as client:
+        yield client, SF, storage, spy_provider, ws_id, msg_ids, keys
+
+    app.dependency_overrides.clear()
+
+
+def _login_headers(client: TestClient, email: str, password: str) -> dict[str, str]:
+    resp = client.post(
+        "/auth/token", data={"username": email, "password": password}
+    )
+    assert resp.status_code == 200
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+
+
+def test_create_delete_approval_requires_confirm_and_idempotency(
+    delete_approval_env,
+) -> None:
+    client, sf, storage, _spy, _ws_id, msg_ids, keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    r1 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-key-001",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    )
+    assert r1.status_code == 201
+    a1 = r1.json()
+    assert a1["action_type"] == "delete_mail"
+    assert a1["status"] == "pending"
+    assert len(a1["payload"]["messages"]) == 1
+    assert a1["payload"]["messages"][0]["subject"] == "待永久删除邮件 1"
+
+    # 未审批确认前，数据库与磁盘均不得被删除
+    with sf() as db:
+        assert db.get(MailMessage, msg_ids[0]) is not None
+    assert storage.exists(keys["raw1"])
+
+    # 同幂等键同载荷返回 200 且指向同一审批单
+    r2 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-key-001",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    )
+    assert r2.status_code == 200
+    assert r2.json()["id"] == a1["id"]
+
+    # 同幂等键异载荷必须返回 409
+    r_conflict = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-key-001",
+            "message_ids": [str(msg_ids[1])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    )
+    assert r_conflict.status_code == 409
+
+    # 驳回后邮件保持完好
+    r_rej = client.post(f"/approvals/{a1['id']}/reject", headers=headers)
+    assert r_rej.status_code == 200
+    assert r_rej.json()["status"] == "rejected"
+    with sf() as db:
+        assert db.get(MailMessage, msg_ids[0]) is not None
+
+
+def test_approve_delete_mail_purges_db_writes_tombstone_and_preserves_shared_attachment(
+    delete_approval_env,
+) -> None:
+    client, sf, storage, spy_provider, _ws_id, msg_ids, keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 1. 创建并审批删除 m1（含独享附件与共享附件）
+    created1 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-m1",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+    res1 = client.post(f"/approvals/{created1['id']}/approve", headers=headers)
+    assert res1.status_code == 200
+    assert res1.json()["status"] == "executed"
+    assert res1.json()["payload"]["deleted_count"] == 1
+    assert spy_provider.moved_calls == []
+
+    # 校验：m1 行已删、墓碑已写、raw1 与独享附件已删盘、共享附件仍保留在磁盘
+    with sf() as db:
+        assert db.get(MailMessage, msg_ids[0]) is None
+        tomb = db.scalar(
+            select(MailDeletionTombstone).where(
+                MailDeletionTombstone.remote_key == "INBOX:100:11"
+            )
+        )
+        assert tomb is not None
+    assert not storage.exists(keys["raw1"])
+    assert not storage.exists(keys["unique_att"])
+    assert storage.exists(keys["shared_att"])
+
+    # 重复 approve 幂等返回 executed
+    res1_dup = client.post(f"/approvals/{created1['id']}/approve", headers=headers)
+    assert res1_dup.status_code == 200
+    assert res1_dup.json()["status"] == "executed"
+
+    # 2. 创建并审批删除 m2 后，共享附件归零引用，应被安全删盘
+    created2 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-m2",
+            "message_ids": [str(msg_ids[1])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+    res2 = client.post(f"/approvals/{created2['id']}/approve", headers=headers)
+    assert res2.status_code == 200
+    assert res2.json()["status"] == "executed"
+    assert not storage.exists(keys["raw2"])
+    assert not storage.exists(keys["shared_att"])
+
+
+def test_approve_delete_mail_sync_remote_trash_success_and_failure_preserves_local(
+    delete_approval_env,
+) -> None:
+    client, sf, storage, spy_provider, _ws_id, msg_ids, keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 1. 远端失败时审批单标 failed，本地数据库、磁盘与墓碑均不受损
+    spy_provider.fail_next = True
+    a_fail = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-remote-fail",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": True,
+        },
+        headers=headers,
+    ).json()
+    r_fail = client.post(f"/approvals/{a_fail['id']}/approve", headers=headers)
+    assert r_fail.status_code == 502
+
+    with sf() as db:
+        rec = db.get(Approval, uuid.UUID(a_fail["id"]))
+        assert rec is not None and rec.status == "failed"
+        assert db.get(MailMessage, msg_ids[0]) is not None
+        assert (
+            db.scalar(
+                select(MailDeletionTombstone).where(
+                    MailDeletionTombstone.remote_key == "INBOX:100:11"
+                )
+            )
+            is None
+        )
+    assert storage.exists(keys["raw1"])
+
+    # 2. 远端恢复正常后新建审批单执行，成功调用 move_to_trash 并清理本地
+    spy_provider.fail_next = False
+    a_ok = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-remote-ok",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": True,
+        },
+        headers=headers,
+    ).json()
+    r_ok = client.post(f"/approvals/{a_ok['id']}/approve", headers=headers)
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "executed"
+    assert spy_provider.moved_calls == [("INBOX", [11])]
+    with sf() as db:
+        assert db.get(MailMessage, msg_ids[0]) is None
+
+
+def test_delete_approval_blocks_cross_workspace_messages(
+    delete_approval_env,
+) -> None:
+    client, sf, _storage, _spy, _ws_id, msg_ids, _keys = delete_approval_env
+    with sf() as db:
+        u2 = User(
+            email="attacker@example.com",
+            hashed_password=hash_password("OtherPass123!"),
+            is_active=True,
+        )
+        ws2 = Workspace(name="WS2", slug="ws2-del")
+        db.add_all([u2, ws2])
+        db.flush()
+        db.add(WorkspaceMember(workspace_id=ws2.id, user_id=u2.id, role="owner"))
+        db.commit()
+
+    headers_b = _login_headers(client, "attacker@example.com", "OtherPass123!")
+    resp = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "cross-ws-del",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers_b,
+    )
+    assert resp.status_code == 404
+    assert "待永久删除邮件 1" not in resp.text
+
+
+def test_qq_imap_provider_move_to_trash() -> None:
+    calls: list[tuple[str, Any]] = []
+
+    class FakeImapClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def login(self, user: str, pwd: str) -> None:
+            calls.append(("login", user))
+
+        def list_folders(self) -> list[tuple[tuple[bytes, ...], bytes, str]]:
+            return [
+                ((b"\\HasNoChildren",), b"/", "INBOX"),
+                ((b"\\Trash",), b"/", "Deleted Messages"),
+            ]
+
+        def select_folder(self, folder: str, readonly: bool = False) -> None:
+            calls.append(("select", (folder, readonly)))
+
+        def move(self, uids: list[int], folder: str) -> None:
+            calls.append(("move", (list(uids), folder)))
+
+        def logout(self) -> None:
+            calls.append(("logout", None))
+
+    provider = QQImapProvider(
+        email_address="owner@qq.com",
+        auth_code="abcdefghijklmnop",
+        client_factory=FakeImapClient,
+    )
+    with provider:
+        moved = provider.move_to_trash("INBOX", [11, 12])
+
+    assert moved == 2
+    assert ("select", ("INBOX", False)) in calls
+    assert ("move", ([11, 12], "Deleted Messages")) in calls

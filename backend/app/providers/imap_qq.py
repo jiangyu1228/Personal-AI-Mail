@@ -242,3 +242,60 @@ class QQImapProvider(MailProvider):
                 )
             )
         return results
+
+    def _resolve_trash_folder(self) -> str:
+        """查找远端邮箱的垃圾箱文件夹 remote_id（优先 \\Trash 标志，次选常见名称）。"""
+        folders = self.list_folders()
+        for folder in folders:
+            if any(f.lower() == "\\trash" for f in folder.flags):
+                return folder.remote_id
+
+        fallback_names = {
+            "deleted messages",
+            "trash",
+            "deleted items",
+            "已删除",
+            "[gmail]/trash",
+        }
+        for folder in folders:
+            if (
+                folder.remote_id.strip().lower() in fallback_names
+                or folder.name.strip().lower() in fallback_names
+            ):
+                return folder.remote_id
+
+        raise ExternalServiceError(
+            "未在 QQ 邮箱中找到垃圾箱文件夹，无法同步移入远端垃圾箱",
+            code="imap_trash_folder_not_found",
+        )
+
+    def move_to_trash(self, remote_folder: str, uids: list[int]) -> int:
+        """将指定 UID 列表从 remote_folder 移入 QQ 邮箱远端垃圾箱。"""
+        clean_uids = [int(u) for u in uids if int(u) > 0]
+        if not clean_uids:
+            return 0
+
+        client = self._ensure_client()
+        trash_folder = self._resolve_trash_folder()
+        if remote_folder == trash_folder:
+            return len(clean_uids)
+
+        try:
+            client.select_folder(remote_folder, readonly=False)
+            move_fn = getattr(client, "move", None)
+            if callable(move_fn):
+                try:
+                    move_fn(clean_uids, trash_folder)
+                    return len(clean_uids)
+                except IMAPClientError:
+                    # 部分 IMAP 服务器不支持 RFC 6851 MOVE，安全降级为 COPY + DELETE + EXPUNGE
+                    pass
+            client.copy(clean_uids, trash_folder)
+            client.delete_messages(clean_uids)
+            client.expunge()
+        except (IMAPClientError, OSError, TimeoutError) as exc:
+            raise ExternalServiceError(
+                "移动远端邮件至 QQ 邮箱垃圾箱失败，请稍后重试",
+                code="imap_move_trash_failed",
+            ) from exc
+        return len(clean_uids)
