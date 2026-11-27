@@ -175,15 +175,19 @@ export default function InboxHomePage() {
     page,
   });
   const viewSignatureRef = useRef(currentViewSignature);
-  viewSignatureRef.current = currentViewSignature;
   const aiFilterRef = useRef<AIFilterKey>(aiFilter);
-  aiFilterRef.current = aiFilter;
   const selectedMessageIdRef = useRef<string | null>(selectedMessageId);
-  selectedMessageIdRef.current = selectedMessageId;
 
   const requestLatestListRefresh = useCallback(() => {
     setListRefreshNonce((n) => n + 1);
   }, []);
+
+  useEffect(() => {
+    // 在提交后的 effect 阶段同步最新视图与选中状态，保持 render 阶段纯净且先于后续列表刷新 effect 执行
+    viewSignatureRef.current = currentViewSignature;
+    aiFilterRef.current = aiFilter;
+    selectedMessageIdRef.current = selectedMessageId;
+  }, [currentViewSignature, aiFilter, selectedMessageId]);
 
   useEffect(() => {
     // 切换视图、筛选或页码时同步清空勾选，防止异步加载窗口期内批量按钮误操作上一视图邮件
