@@ -7,7 +7,13 @@ from app.models.identity import (
     Workspace,
     WorkspaceMember,
 )
-from app.models.mail import Attachment, MailFolder, MailMessage, MailThread
+from app.models.mail import (
+    Attachment,
+    MailDeletionTombstone,
+    MailFolder,
+    MailMessage,
+    MailThread,
+)
 from app.models.sync import SyncRun, SyncState
 
 __all__ = [
@@ -20,6 +26,7 @@ __all__ = [
     "MailFolder",
     "MailThread",
     "MailMessage",
+    "MailDeletionTombstone",
     "Attachment",
     "SyncState",
     "SyncRun",

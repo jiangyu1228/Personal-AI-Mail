@@ -1,0 +1,292 @@
+from datetime import UTC, date, datetime
+from email.header import Header
+from email.mime.text import MIMEText
+from pathlib import Path
+import uuid
+
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.cli import init_owner
+from app.core.database import Base
+from app.core.security import encrypt_secret
+from app.models.identity import AccountCredential, EmailAccount, Workspace, utc_now
+from app.models.mail import MailDeletionTombstone, MailFolder, MailMessage
+from app.providers.base import (
+    FetchedRawMessage,
+    FolderInfo,
+    FolderStatus,
+    MailProvider,
+)
+from app.storage.local_disk import LocalDiskStorage
+from app.sync.service import create_sync_run, execute_sync_run
+
+
+def _raw_eml(uid: int) -> bytes:
+    msg = MIMEText(f"正文内容 #{uid}", "plain", "utf-8")
+    msg["Message-ID"] = f"<m4-uid-{uid}@qq.com>"
+    msg["Subject"] = Header(f"测试防复活邮件 #{uid}", "utf-8").encode()
+    msg["From"] = f"sender{uid}@example.com"
+    msg["To"] = "owner@qq.com"
+    msg["Date"] = f"Thu, 26 Nov 2026 10:{uid % 60:02d}:00 +0800"
+    return msg.as_bytes()
+
+
+class _StaticImapProvider(MailProvider):
+    def __init__(self, messages: dict[int, bytes], uid_validity: int = 7777) -> None:
+        self.messages = messages
+        self.uid_validity = uid_validity
+        self.fetched_uids: list[int] = []
+
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def verify_login(self) -> None:
+        pass
+
+    def list_folders(self) -> list[FolderInfo]:
+        return [FolderInfo(remote_id="INBOX", name="INBOX")]
+
+    def get_folder_status(self, remote_folder: str) -> FolderStatus:
+        return FolderStatus(
+            uid_validity=self.uid_validity,
+            uid_next=(max(self.messages) + 1) if self.messages else 1,
+        )
+
+    def search_uids_since(self, remote_folder: str, since_date: date) -> list[int]:
+        return sorted(self.messages.keys())
+
+    def search_uids_after(self, remote_folder: str, min_uid: int) -> list[int]:
+        return sorted(u for u in self.messages if u >= min_uid)
+
+    def fetch_messages_peek(
+        self, remote_folder: str, uids: list[int]
+    ) -> list[FetchedRawMessage]:
+        self.fetched_uids.extend(uids)
+        return [
+            FetchedRawMessage(
+                uid=u,
+                raw_bytes=self.messages[u],
+                flags=(),
+                internal_date=datetime(2026, 11, 26, 2, u % 60, tzinfo=UTC),
+            )
+            for u in uids
+            if u in self.messages
+        ]
+
+
+def test_mail_message_has_soft_delete_columns_and_tombstone_model() -> None:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    SF = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    with SF() as db:
+        init_owner(db, "owner@example.com", "StrongPass123!")
+        ws = db.scalar(select(Workspace))
+        assert ws is not None
+        acc = EmailAccount(
+            workspace_id=ws.id,
+            provider="imap_qq",
+            email_address="owner@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+        )
+        db.add(acc)
+        db.flush()
+
+        now = utc_now()
+        msg = MailMessage(
+            workspace_id=ws.id,
+            account_id=acc.id,
+            remote_key="INBOX:7777:1",
+            subject="软删除测试",
+            sender="a@example.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="hello",
+            raw_mime_storage_key="k1",
+            received_at=now,
+            content_hash="a" * 64,
+            deleted_at=now,
+            deleted_reason="user_trash",
+        )
+        db.add(msg)
+        db.add(
+            MailDeletionTombstone(
+                workspace_id=ws.id,
+                account_id=acc.id,
+                remote_key="INBOX:7777:2",
+                internet_message_id="<m4-uid-2@qq.com>",
+                deleted_at=now,
+            )
+        )
+        db.commit()
+
+        # 同一账号同一 remote_key 重复写墓碑必须触发唯一约束
+        db.add(
+            MailDeletionTombstone(
+                workspace_id=ws.id,
+                account_id=acc.id,
+                remote_key="INBOX:7777:2",
+                deleted_at=now,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+
+def test_sync_skips_soft_deleted_and_tombstoned_messages_on_reconcile_and_initial(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    SF = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    storage = LocalDiskStorage(tmp_path / "storage")
+
+    raw_messages = {1: _raw_eml(1), 2: _raw_eml(2), 3: _raw_eml(3)}
+    provider = _StaticImapProvider(raw_messages, uid_validity=7777)
+
+    with SF() as db:
+        init_owner(db, "owner@example.com", "StrongPass123!")
+        ws = db.scalar(select(Workspace))
+        assert ws is not None
+        acc = EmailAccount(
+            workspace_id=ws.id,
+            provider="imap_qq",
+            email_address="owner@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=False,
+        )
+        db.add(acc)
+        db.flush()
+        ciphertext, key_ver = encrypt_secret("abcdefghijklmnop")
+        db.add(
+            AccountCredential(
+                account_id=acc.id,
+                ciphertext=ciphertext,
+                key_version=key_ver,
+            )
+        )
+        db.add(
+            MailFolder(
+                workspace_id=ws.id,
+                account_id=acc.id,
+                remote_id="INBOX",
+                name="INBOX",
+                is_sync_enabled=True,
+            )
+        )
+        db.commit()
+        ws_id = ws.id
+        acc_id = acc.id
+
+    # 首次同步导入 3 封邮件
+    with SF() as db:
+        run1 = create_sync_run(
+            db, workspace_id=ws_id, account_id=acc_id, requested_mode="initial"
+        )
+        run1_id = run1.id
+    execute_sync_run(
+        run_id=run1_id,
+        requested_mode="initial",
+        session_factory=SF,
+        provider_builder=lambda _p, _e, _s: provider,
+        storage=storage,
+    )
+
+    # 将 uid=1 软删除，将 uid=2 物理删除并写入墓碑
+    with SF() as db:
+        msg1 = db.scalar(
+            select(MailMessage).where(MailMessage.remote_key == "INBOX:7777:1")
+        )
+        msg2 = db.scalar(
+            select(MailMessage).where(MailMessage.remote_key == "INBOX:7777:2")
+        )
+        assert msg1 is not None and msg2 is not None
+        msg1.deleted_at = utc_now()
+        msg1.deleted_reason = "user_trash"
+        db.add(
+            MailDeletionTombstone(
+                workspace_id=ws_id,
+                account_id=acc_id,
+                remote_key=msg2.remote_key,
+                internet_message_id=msg2.internet_message_id,
+                deleted_at=utc_now(),
+            )
+        )
+        db.delete(msg2)
+        db.commit()
+
+    # 1) reconcile 同步不得重新拉取或复活 uid=1 / uid=2
+    provider.fetched_uids.clear()
+    with SF() as db:
+        run2 = create_sync_run(
+            db, workspace_id=ws_id, account_id=acc_id, requested_mode="reconcile"
+        )
+        run2_id = run2.id
+    execute_sync_run(
+        run_id=run2_id,
+        requested_mode="reconcile",
+        session_factory=SF,
+        provider_builder=lambda _p, _e, _s: provider,
+        storage=storage,
+    )
+    assert provider.fetched_uids == []
+
+    # 2) 强制 initial 全量重跑也不得复活 uid=2 或覆盖 uid=1 的软删除状态
+    with SF() as db:
+        run3 = create_sync_run(
+            db, workspace_id=ws_id, account_id=acc_id, requested_mode="initial"
+        )
+        run3_id = run3.id
+    execute_sync_run(
+        run_id=run3_id,
+        requested_mode="initial",
+        session_factory=SF,
+        provider_builder=lambda _p, _e, _s: provider,
+        storage=storage,
+    )
+
+    with SF() as db:
+        all_msgs = list(
+            db.scalars(
+                select(MailMessage)
+                .where(MailMessage.account_id == acc_id)
+                .order_by(MailMessage.remote_key.asc())
+            )
+        )
+        keys = [m.remote_key for m in all_msgs]
+        assert keys == ["INBOX:7777:1", "INBOX:7777:3"]
+        assert all_msgs[0].deleted_at is not None
+        assert all_msgs[1].deleted_at is None
+
+
+def test_storage_delete_is_idempotent_and_blocks_traversal(tmp_path: Path) -> None:
+    storage = LocalDiskStorage(tmp_path / "storage")
+    key = f"{uuid.uuid4()}/attachments/sample.zst"
+    storage.put_bytes(key, b"payload", compress=True)
+    assert storage.exists(key)
+
+    storage.delete(key)
+    assert not storage.exists(key)
+    # 再次删除不存在的对象应幂等无异常
+    storage.delete(key)
+
+    with pytest.raises(ValueError):
+        storage.delete("../outside.txt")

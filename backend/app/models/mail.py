@@ -97,12 +97,42 @@ class MailMessage(Base):
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_starred: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), index=True, nullable=True
+    )
+    deleted_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
 
     attachments: Mapped[list["Attachment"]] = relationship(
         back_populates="message", cascade="all, delete-orphan"
+    )
+
+
+class MailDeletionTombstone(Base):
+    """永久删除邮件墓碑记录，用于防止后续同步/对账把已永久删除的远端邮件重新拉回。"""
+
+    __tablename__ = "mail_deletion_tombstones"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "remote_key", name="uq_tombstone_account_remote_key"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("email_accounts.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    remote_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    internet_message_id: Mapped[str | None] = mapped_column(
+        String(512), nullable=True
+    )
+    deleted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
     )
 
 

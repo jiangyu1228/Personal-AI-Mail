@@ -13,7 +13,13 @@ from app.core.exceptions import AppError, ConflictError, NotFoundError
 from app.core.security import decrypt_secret
 from app.mail.parser import ParsedEmail, parse_raw_email
 from app.models.identity import AccountCredential, EmailAccount, utc_now
-from app.models.mail import Attachment, MailFolder, MailMessage, MailThread
+from app.models.mail import (
+    Attachment,
+    MailDeletionTombstone,
+    MailFolder,
+    MailMessage,
+    MailThread,
+)
 from app.models.sync import SyncRun, SyncState
 from app.providers.base import FetchedRawMessage, FolderStatus
 from app.providers.factory import MailProviderBuilder
@@ -302,14 +308,26 @@ def execute_sync_run(
                         for u in recent_uids
                     }
                     with session_factory() as db:
+                        candidate_values = list(candidate_keys.values())
                         known_keys = set(
                             db.scalars(
                                 select(MailMessage.remote_key).where(
                                     MailMessage.account_id == account_id,
-                                    MailMessage.remote_key.in_(candidate_keys.values()),
+                                    MailMessage.remote_key.in_(candidate_values),
                                 )
                             )
                         )
+                        if candidate_values:
+                            known_keys.update(
+                                db.scalars(
+                                    select(MailDeletionTombstone.remote_key).where(
+                                        MailDeletionTombstone.account_id == account_id,
+                                        MailDeletionTombstone.remote_key.in_(
+                                            candidate_values
+                                        ),
+                                    )
+                                )
+                            )
                     pending_uids = sorted(
                         (u for u, k in candidate_keys.items() if k not in known_keys),
                         reverse=True,
@@ -420,8 +438,9 @@ def execute_sync_run(
 
                     with session_factory() as db:
                         batch_keys = [p.remote_key for p in prepared_items]
-                        existing_keys = (
-                            set(
+                        existing_keys: set[str] = set()
+                        if batch_keys:
+                            existing_keys.update(
                                 db.scalars(
                                     select(MailMessage.remote_key).where(
                                         MailMessage.account_id == account_id,
@@ -429,9 +448,14 @@ def execute_sync_run(
                                     )
                                 )
                             )
-                            if batch_keys
-                            else set()
-                        )
+                            existing_keys.update(
+                                db.scalars(
+                                    select(MailDeletionTombstone.remote_key).where(
+                                        MailDeletionTombstone.account_id == account_id,
+                                        MailDeletionTombstone.remote_key.in_(batch_keys),
+                                    )
+                                )
+                            )
 
                         batch_saved = 0
                         for prep in prepared_items:
