@@ -341,3 +341,38 @@ def test_move_to_trash_direct_move_succeeds_without_fallback() -> None:
     assert 101 not in cli.folder_messages["INBOX"]
     assert 101 in cli.folder_messages["Deleted Messages"]
     assert 999 in cli.folder_messages["INBOX"]
+
+
+def test_fetch_messages_peek_detailed_separates_incomplete_and_missing_uids() -> None:
+    """验证 fetch_messages_peek_detailed 严格区分完整邮件、缺 BODY[] 的不完整响应与完全缺失的 UID。"""
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+
+    class PartialFetchIMAPClient(FakeIMAPClient):
+        def fetch(self, messages, data):
+            self.last_fetch_items = list(data)
+            return {
+                101: {
+                    b"BODY[]": b"Subject: Msg 101\r\n\r\nHello 101",
+                    b"FLAGS": (b"\\Seen",),
+                    b"INTERNALDATE": now,
+                },
+                102: {
+                    b"FLAGS": (b"\\Seen",),
+                    b"INTERNALDATE": now,
+                },
+                # UID 103 完全未出现在响应字典中
+            }
+
+    provider = QQImapProvider(
+        email_address="user@qq.com",
+        auth_code="valid16charscode",
+        client_factory=lambda **kwargs: PartialFetchIMAPClient(**kwargs),
+    )
+
+    with provider:
+        detailed = provider.fetch_messages_peek_detailed("INBOX", [101, 102, 103])
+
+    assert [m.uid for m in detailed.messages] == [101]
+    assert detailed.incomplete_uids == (102,)
+    assert detailed.missing_uids == (103,)
+

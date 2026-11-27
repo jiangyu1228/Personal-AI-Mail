@@ -11,6 +11,7 @@ from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginEr
 from app.core.config import get_settings
 from app.core.exceptions import ExternalServiceError
 from app.providers.base import (
+    FetchBatchResult,
     FetchedRawMessage,
     FolderInfo,
     FolderStatus,
@@ -235,12 +236,18 @@ class QQImapProvider(MailProvider):
             ) from exc
         return sorted(int(u) for u in uids if int(u) >= safe_min)
 
-    def fetch_messages_peek(
+    def fetch_messages_peek_detailed(
         self, remote_folder: str, uids: list[int]
-    ) -> list[FetchedRawMessage]:
-        """使用 BODY.PEEK[] 只读拉取原始邮件字节流，绝不修改服务器已读状态。"""
+    ) -> FetchBatchResult:
+        """使用 BODY.PEEK[] 只读拉取原始邮件字节流，并区分完整响应、缺正文的不完整响应与远端缺失 UID。
+
+        判定规则（审计 #7）：
+        1. 响应中完全不含该 UID 键 -> missing_uids（如远端已物理清除）；
+        2. 响应中存在该 UID 键但非字典或缺少合法 bytes/bytearray 正文（如仅返回 FLAGS） -> incomplete_uids；
+        3. 正文为合法 bytes/bytearray -> messages。
+        """
         if not uids:
-            return []
+            return FetchBatchResult(messages=[], incomplete_uids=(), missing_uids=())
         client = self._ensure_client()
         try:
             client.select_folder(remote_folder, readonly=True)
@@ -252,17 +259,32 @@ class QQImapProvider(MailProvider):
             ) from exc
 
         results: list[FetchedRawMessage] = []
+        incomplete_uids: list[int] = []
+        missing_uids: list[int] = []
         for uid in uids:
-            item = response.get(uid) or response.get(int(uid))
-            if not item:
+            uid_int = int(uid)
+            if uid not in response and uid_int not in response:
+                missing_uids.append(uid_int)
                 continue
-            raw_bytes = (
-                item.get(b"BODY[]")
-                or item.get("BODY[]")
-                or item.get(b"BODY.PEEK[]")
-                or item.get(b"RFC822")
-            )
+            item = response[uid] if uid in response else response[uid_int]
+            if not isinstance(item, dict):
+                incomplete_uids.append(uid_int)
+                continue
+            raw_bytes = None
+            for body_key in (
+                b"BODY[]",
+                "BODY[]",
+                b"BODY.PEEK[]",
+                "BODY.PEEK[]",
+                b"RFC822",
+                "RFC822",
+            ):
+                val = item.get(body_key)
+                if val is not None:
+                    raw_bytes = val
+                    break
             if not isinstance(raw_bytes, (bytes, bytearray)):
+                incomplete_uids.append(uid_int)
                 continue
             raw_flags = item.get(b"FLAGS") or item.get("FLAGS") or ()
             flags = tuple(_decode_flag(f) for f in raw_flags)
@@ -271,13 +293,23 @@ class QQImapProvider(MailProvider):
                 internal_dt = internal_dt.replace(tzinfo=UTC)
             results.append(
                 FetchedRawMessage(
-                    uid=int(uid),
+                    uid=uid_int,
                     raw_bytes=bytes(raw_bytes),
                     flags=flags,
                     internal_date=internal_dt,
                 )
             )
-        return results
+        return FetchBatchResult(
+            messages=results,
+            incomplete_uids=tuple(dict.fromkeys(incomplete_uids)),
+            missing_uids=tuple(dict.fromkeys(missing_uids)),
+        )
+
+    def fetch_messages_peek(
+        self, remote_folder: str, uids: list[int]
+    ) -> list[FetchedRawMessage]:
+        """使用 BODY.PEEK[] 只读拉取原始邮件字节流，绝不修改服务器已读状态。"""
+        return self.fetch_messages_peek_detailed(remote_folder, uids).messages
 
     def _resolve_trash_folder(self) -> str:
         """查找远端邮箱的垃圾箱文件夹 remote_id（优先 \\Trash 标志，次选常见名称）。"""

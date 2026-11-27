@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -17,16 +17,22 @@ from app.accounts.dependencies import get_provider_builder
 from app.cli import init_owner
 from app.core.database import Base, get_db
 from app.core.exceptions import ExternalServiceError
+from app.core.security import encrypt_secret
 from app.main import app
+from app.models.identity import AccountCredential, EmailAccount, Workspace
+from app.models.mail import MailFolder, MailMessage
+from app.models.sync import SyncState
 from app.providers.base import (
     FetchedRawMessage,
     FolderInfo,
     FolderStatus,
     MailProvider,
 )
+from app.providers.imap_qq import QQImapProvider
 from app.storage.dependencies import get_storage
 from app.storage.local_disk import LocalDiskStorage
 from app.sync.dependencies import get_sync_batch_size, get_sync_session_factory
+from app.sync.service import create_sync_run, execute_sync_run
 
 
 def _make_raw_eml(uid: int, *, with_attachment: bool = False) -> bytes:
@@ -296,3 +302,347 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path) -> Non
     finally:
         app.dependency_overrides.clear()
         Base.metadata.drop_all(bind=engine)
+
+
+class _TransientImapClient:
+    """支持按 UID 模拟缺 BODY[] 不完整响应与永久缺失响应的轻量 IMAP 客户端测试桩。"""
+
+    def __init__(
+        self,
+        *,
+        uid_validity: int,
+        uid_next: int,
+        advertised_uids: list[int],
+        full_messages: dict[int, bytes],
+        incomplete_uids: set[int] | None = None,
+    ) -> None:
+        self.uid_validity = uid_validity
+        self.uid_next = uid_next
+        self.advertised_uids = list(advertised_uids)
+        self.full_messages = dict(full_messages)
+        self.incomplete_uids = set(incomplete_uids or ())
+
+    def login(self, username: str, password: str) -> bytes:
+        return b"OK"
+
+    def logout(self) -> bytes:
+        return b"BYE"
+
+    def list_folders(self):
+        return [((b"\\HasNoChildren",), b"/", "INBOX")]
+
+    def folder_status(self, folder: str, what=None):
+        return {b"UIDVALIDITY": self.uid_validity, b"UIDNEXT": self.uid_next}
+
+    def select_folder(self, folder: str, readonly: bool = False):
+        return {b"UIDVALIDITY": self.uid_validity, b"UIDNEXT": self.uid_next}
+
+    def search(self, criteria="ALL", charset=None):
+        return sorted(self.advertised_uids)
+
+    def fetch(self, messages, data):
+        now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+        resp = {}
+        for uid in messages:
+            uid_int = int(uid)
+            if uid_int in self.incomplete_uids:
+                resp[uid_int] = {b"FLAGS": (b"\\Seen",), b"INTERNALDATE": now}
+            elif uid_int in self.full_messages:
+                resp[uid_int] = {
+                    b"BODY[]": self.full_messages[uid_int],
+                    b"FLAGS": (),
+                    b"INTERNALDATE": now,
+                }
+        return resp
+
+
+def test_sync_retains_incomplete_uid_and_recovers_on_next_run_without_duplication(
+    tmp_path: Path,
+) -> None:
+    """首轮拉取返回缺正文的不完整响应时保留 remaining_uids 且不越过该 UID 推进 uid_next，次轮恢复且无重复。"""
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+    Base.metadata.create_all(bind=engine)
+    SF = sessionmaker(
+        bind=engine, autocommit=False, autoflush=False, expire_on_commit=False
+    )
+    storage = LocalDiskStorage(tmp_path / "storage")
+
+    fake_client = _TransientImapClient(
+        uid_validity=9500,
+        uid_next=102,
+        advertised_uids=[101],
+        full_messages={
+            101: _make_raw_eml(101),
+            102: _make_raw_eml(102),
+            103: _make_raw_eml(103),
+        },
+    )
+
+    def build_provider(provider: str, email_address: str, auth_code: str) -> MailProvider:
+        return QQImapProvider(
+            email_address=email_address,
+            auth_code=auth_code,
+            client_factory=lambda **_kw: fake_client,
+        )
+
+    try:
+        with SF() as db:
+            init_owner(db, "owner@example.com", "Pass123456!")
+            ws = db.scalar(select(Workspace))
+            assert ws is not None
+            acc = EmailAccount(
+                workspace_id=ws.id,
+                provider="imap_qq",
+                email_address="myqq@qq.com",
+                auth_type="app_password",
+                connection_status="connected",
+                ai_enabled=False,
+            )
+            db.add(acc)
+            db.flush()
+            ciphertext, key_ver = encrypt_secret("abcdefghijkl1234")
+            db.add(
+                AccountCredential(
+                    account_id=acc.id,
+                    ciphertext=ciphertext,
+                    key_version=key_ver,
+                )
+            )
+            folder = MailFolder(
+                workspace_id=ws.id,
+                account_id=acc.id,
+                remote_id="INBOX",
+                name="INBOX",
+                is_sync_enabled=True,
+            )
+            db.add(folder)
+            db.commit()
+            ws_id = ws.id
+            acc_id = acc.id
+            folder_id = folder.id
+
+        # 0. 先完成基线同步（UID 101），确立初始增量游标 uid_next=102
+        with SF() as db:
+            run0 = create_sync_run(
+                db, workspace_id=ws_id, account_id=acc_id, requested_mode="initial"
+            )
+            run0_id = run0.id
+        execute_sync_run(
+            run_id=run0_id,
+            requested_mode="initial",
+            session_factory=SF,
+            provider_builder=build_provider,
+            storage=storage,
+        )
+
+        # 1. 新到达 UID 102 与 103（远端 UIDNEXT=104），首轮增量拉取时 UID 102 仅返回 FLAGS 缺 BODY[]
+        fake_client.advertised_uids = [101, 102, 103]
+        fake_client.uid_next = 104
+        fake_client.incomplete_uids = {102}
+
+        with SF() as db:
+            run1 = create_sync_run(
+                db, workspace_id=ws_id, account_id=acc_id, requested_mode="auto"
+            )
+            run1_id = run1.id
+        execute_sync_run(
+            run_id=run1_id,
+            requested_mode="auto",
+            session_factory=SF,
+            provider_builder=build_provider,
+            storage=storage,
+        )
+
+        with SF() as db:
+            state_after_1 = db.scalar(
+                select(SyncState).where(
+                    SyncState.account_id == acc_id,
+                    SyncState.folder_id == folder_id,
+                )
+            )
+            assert state_after_1 is not None
+            assert 102 in state_after_1.resume_state.get("remaining_uids", [])
+            assert state_after_1.uid_next is not None and state_after_1.uid_next <= 102
+            saved_keys_1 = sorted(
+                db.scalars(
+                    select(MailMessage.remote_key).where(MailMessage.account_id == acc_id)
+                )
+            )
+            assert saved_keys_1 == ["INBOX:9500:101", "INBOX:9500:103"]
+
+        # 2. 第二轮同步时服务端恢复完整返回 UID 102：应成功补齐入库、无重复记录，并推进游标清空断点
+        fake_client.incomplete_uids.clear()
+        with SF() as db:
+            run2 = create_sync_run(
+                db, workspace_id=ws_id, account_id=acc_id, requested_mode="auto"
+            )
+            run2_id = run2.id
+        execute_sync_run(
+            run_id=run2_id,
+            requested_mode="auto",
+            session_factory=SF,
+            provider_builder=build_provider,
+            storage=storage,
+        )
+
+        with SF() as db:
+            state_after_2 = db.scalar(
+                select(SyncState).where(
+                    SyncState.account_id == acc_id,
+                    SyncState.folder_id == folder_id,
+                )
+            )
+            assert state_after_2 is not None
+            assert state_after_2.resume_state == {}
+            assert state_after_2.uid_next == 104
+            all_msgs = list(
+                db.scalars(select(MailMessage).where(MailMessage.account_id == acc_id))
+            )
+            assert len(all_msgs) == 3
+            assert sorted(m.remote_key for m in all_msgs) == [
+                "INBOX:9500:101",
+                "INBOX:9500:102",
+                "INBOX:9500:103",
+            ]
+    finally:
+        Base.metadata.drop_all(bind=engine)
+
+
+def test_sync_drops_permanently_missing_uid_after_retry_cap(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """当某 UID 连续缺失达到重试上限（3 次）时，记录 warning 并跳过该幽灵 UID、正常推进 uid_next。"""
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+    Base.metadata.create_all(bind=engine)
+    SF = sessionmaker(
+        bind=engine, autocommit=False, autoflush=False, expire_on_commit=False
+    )
+    storage = LocalDiskStorage(tmp_path / "storage")
+
+    # UID 101 正常存在，UID 102 在 SEARCH 中出现但 FETCH 始终不返回（例如并发物理清除或幽灵索引）
+    fake_client = _TransientImapClient(
+        uid_validity=9600,
+        uid_next=104,
+        advertised_uids=[101, 102, 103],
+        full_messages={
+            101: _make_raw_eml(101),
+            103: _make_raw_eml(103),
+        },
+    )
+
+    def build_provider(provider: str, email_address: str, auth_code: str) -> MailProvider:
+        return QQImapProvider(
+            email_address=email_address,
+            auth_code=auth_code,
+            client_factory=lambda **_kw: fake_client,
+        )
+
+    try:
+        with SF() as db:
+            init_owner(db, "owner@example.com", "Pass123456!")
+            ws = db.scalar(select(Workspace))
+            assert ws is not None
+            acc = EmailAccount(
+                workspace_id=ws.id,
+                provider="imap_qq",
+                email_address="myqq@qq.com",
+                auth_type="app_password",
+                connection_status="connected",
+                ai_enabled=False,
+            )
+            db.add(acc)
+            db.flush()
+            ciphertext, key_ver = encrypt_secret("abcdefghijkl1234")
+            db.add(
+                AccountCredential(
+                    account_id=acc.id,
+                    ciphertext=ciphertext,
+                    key_version=key_ver,
+                )
+            )
+            folder = MailFolder(
+                workspace_id=ws.id,
+                account_id=acc.id,
+                remote_id="INBOX",
+                name="INBOX",
+                is_sync_enabled=True,
+            )
+            db.add(folder)
+            db.commit()
+            ws_id = ws.id
+            acc_id = acc.id
+            folder_id = folder.id
+
+        # 前 2 轮：未达重试上限（1, 2 < 3），UID 102 仍保留在 remaining_uids 中且不推进 uid_next
+        for expected_attempt in (1, 2):
+            with SF() as db:
+                run = create_sync_run(
+                    db, workspace_id=ws_id, account_id=acc_id, requested_mode="auto"
+                )
+                run_id = run.id
+            execute_sync_run(
+                run_id=run_id,
+                requested_mode="auto",
+                session_factory=SF,
+                provider_builder=build_provider,
+                storage=storage,
+            )
+            with SF() as db:
+                state = db.scalar(
+                    select(SyncState).where(
+                        SyncState.account_id == acc_id,
+                        SyncState.folder_id == folder_id,
+                    )
+                )
+                assert state is not None
+                assert state.resume_state.get("remaining_uids") == [102]
+                assert state.resume_state.get("retry_counts", {}).get("102") == expected_attempt
+                assert state.uid_next is None or state.uid_next <= 102
+
+        # 第 3 轮：达到上限（3 次），应记录 warning、跳过 UID 102、清空 resume_state 并将 uid_next 推至 104
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="app.sync"):
+            with SF() as db:
+                run3 = create_sync_run(
+                    db, workspace_id=ws_id, account_id=acc_id, requested_mode="auto"
+                )
+                run3_id = run3.id
+            execute_sync_run(
+                run_id=run3_id,
+                requested_mode="auto",
+                session_factory=SF,
+                provider_builder=build_provider,
+                storage=storage,
+            )
+
+        assert any("102" in rec.message for rec in caplog.records)
+
+        with SF() as db:
+            final_state = db.scalar(
+                select(SyncState).where(
+                    SyncState.account_id == acc_id,
+                    SyncState.folder_id == folder_id,
+                )
+            )
+            assert final_state is not None
+            assert final_state.resume_state == {}
+            assert final_state.uid_next == 104
+            saved_keys = sorted(
+                db.scalars(
+                    select(MailMessage.remote_key).where(MailMessage.account_id == acc_id)
+                )
+            )
+            assert saved_keys == ["INBOX:9600:101", "INBOX:9600:103"]
+    finally:
+        Base.metadata.drop_all(bind=engine)
+
