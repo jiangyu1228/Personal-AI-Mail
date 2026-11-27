@@ -1,5 +1,5 @@
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import uuid
 
 import pytest
@@ -337,3 +337,156 @@ def test_smtp_failure_marks_approval_failed_and_rejects_crlf(approval_env):
     r_detail = client.get(f"/approvals/{fail_id}", headers=h1)
     assert r_detail.status_code == 200
     assert r_detail.json()["status"] == "failed"
+    assert r_detail.json()["payload"]["execution"]["stage"] == "failed"
+
+
+def test_stalled_send_approval_recovers_to_needs_reconciliation_and_never_resends(
+    approval_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证中断卡死在 approved 状态的发信审批单转为 needs_reconciliation、严禁自动重发且支持人工核对结案。"""
+    from app.approvals.service import recover_stalled_approvals
+    from app.shared.constants import APPROVAL_STATUSES
+    from app.sync.scheduler import SyncSchedulerManager
+
+    assert "needs_reconciliation" in APPROVAL_STATUSES
+
+    client, SF, spy_sender, ws_id, acc_id, _ = approval_env
+    h1 = _login_headers(client, "owner@example.com")
+    h2 = _login_headers(client, "other@example.com")
+
+    # 1. 构造卡在 approved 且阶段为 remote_io_started 的发信审批单（模拟 SMTP 发送途中进程崩溃）
+    c1 = client.post(
+        "/approvals/send-mail",
+        headers=h1,
+        json={
+            "idempotency_key": "idem-stalled-send-1",
+            "account_id": str(acc_id),
+            "to_recipients": ["partner@example.com"],
+            "cc_recipients": [],
+            "subject": "关键报价单",
+            "body_text": "请查收最新报价。",
+        },
+    )
+    assert c1.status_code == 201
+    stalled_id = uuid.UUID(c1.json()["id"])
+
+    with SF() as db:
+        rec = db.get(Approval, stalled_id)
+        assert rec is not None
+        rec.status = "approved"
+        rec.payload = {
+            **dict(rec.payload or {}),
+            "execution": {
+                "attempt": 1,
+                "stage": "remote_io_started",
+                "started_at": datetime(2026, 11, 27, 7, 0, tzinfo=UTC).isoformat(),
+                "completed_remote_batches": [],
+            },
+        }
+        db.commit()
+
+    # 通过调度器启动恢复入口（内部以 stale_after_seconds=0 调用 recover_stalled_approvals）执行恢复
+    monkeypatch.setattr("app.sync.scheduler.get_session_factory", lambda: SF)
+    SyncSchedulerManager().recover_interrupted_runs()
+
+    r_recovered = client.get(f"/approvals/{stalled_id}", headers=h1)
+    assert r_recovered.status_code == 200
+    rec_body = r_recovered.json()
+    assert rec_body["status"] == "needs_reconciliation"
+    assert rec_body["payload"]["error_code"] == "interrupted_during_execution"
+    assert rec_body["payload"]["execution"]["stage"] == "remote_io_started"
+    assert len(spy_sender.sent_messages) == 0
+
+    # 2. 处于 needs_reconciliation 状态时再次点击 approve 必须返回 409，绝不调用 SMTP 重发！
+    r_approve_again = client.post(f"/approvals/{stalled_id}/approve", headers=h1)
+    assert r_approve_again.status_code == 409
+    assert r_approve_again.json()["error"]["code"] == "approval_needs_reconciliation"
+    assert len(spy_sender.sent_messages) == 0
+
+    # 3. 跨工作区隔离校验：其他工作区用户调用 reconcile 必须返回 404
+    r_cross = client.post(
+        f"/approvals/{stalled_id}/reconcile",
+        headers=h2,
+        json={"resolution": "mark_executed", "note": "跨区越权尝试"},
+    )
+    assert r_cross.status_code == 404
+
+    # 4. 人工核实 QQ 发件箱已发出后调用 reconcile -> mark_executed 结案，仍不触发任何 SMTP 调用
+    r_reconcile_exec = client.post(
+        f"/approvals/{stalled_id}/reconcile",
+        headers=h1,
+        json={"resolution": "mark_executed", "note": "已核对 QQ 邮箱发件箱确认送达"},
+    )
+    assert r_reconcile_exec.status_code == 200
+    exec_body = r_reconcile_exec.json()
+    assert exec_body["status"] == "executed"
+    assert exec_body["executed_at"] is not None
+    assert exec_body["payload"]["error_code"] is None
+    assert exec_body["payload"]["reconciled_at"] is not None
+    assert exec_body["payload"]["reconcile_resolution"] == "mark_executed"
+    assert exec_body["payload"]["reconcile_note"] == "已核对 QQ 邮箱发件箱确认送达"
+    assert len(spy_sender.sent_messages) == 0
+
+    # 已结案后再调用 reconcile 必须 409 拒绝
+    r_reconcile_dup = client.post(
+        f"/approvals/{stalled_id}/reconcile",
+        headers=h1,
+        json={"resolution": "mark_failed"},
+    )
+    assert r_reconcile_dup.status_code == 409
+    assert r_reconcile_dup.json()["error"]["code"] == "invalid_approval_transition"
+
+    # 5. 验证无调度器部署下超时（>300s）惰性恢复及 mark_failed 人工结案路径
+    c2 = client.post(
+        "/approvals/send-mail",
+        headers=h1,
+        json={
+            "idempotency_key": "idem-stalled-send-2",
+            "account_id": str(acc_id),
+            "to_recipients": ["client@example.com"],
+            "cc_recipients": [],
+            "subject": "超时中断演练",
+            "body_text": "正文",
+        },
+    )
+    stalled_id2 = uuid.UUID(c2.json()["id"])
+    stale_time = datetime.now(UTC) - timedelta(seconds=360)
+    with SF() as db:
+        rec2 = db.get(Approval, stalled_id2)
+        assert rec2 is not None
+        rec2.status = "approved"
+        rec2.updated_at = stale_time
+        rec2.payload = {
+            **dict(rec2.payload or {}),
+            "execution": {
+                "attempt": 1,
+                "stage": "remote_io_started",
+                "started_at": stale_time.isoformat(),
+                "completed_remote_batches": [],
+            },
+        }
+        db.commit()
+
+    # 直接调用 approve 触发超时惰性恢复为 needs_reconciliation 并返回 409，绝不自动重发
+    r_lazy = client.post(f"/approvals/{stalled_id2}/approve", headers=h1)
+    assert r_lazy.status_code == 409
+    assert r_lazy.json()["error"]["code"] == "approval_needs_reconciliation"
+    assert len(spy_sender.sent_messages) == 0
+
+    # 再次直接调用 recover_stalled_approvals 幂等返回 0（因为已转为 needs_reconciliation）
+    assert recover_stalled_approvals(SF, stale_after_seconds=300, workspace_id=ws_id) == 0
+
+    r_reconcile_fail = client.post(
+        f"/approvals/{stalled_id2}/reconcile",
+        headers=h1,
+        json={"resolution": "mark_failed", "note": "核对发件箱确认未发出"},
+    )
+    assert r_reconcile_fail.status_code == 200
+    fail_body = r_reconcile_fail.json()
+    assert fail_body["status"] == "failed"
+    assert fail_body["payload"]["error_code"] == "interrupted_during_execution"
+    assert fail_body["payload"]["reconciled_at"] is not None
+    assert fail_body["payload"]["reconcile_resolution"] == "mark_failed"
+    assert fail_body["payload"]["reconcile_note"] == "核对发件箱确认未发出"
+    assert len(spy_sender.sent_messages) == 0
+

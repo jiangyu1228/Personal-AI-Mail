@@ -5,6 +5,7 @@ from sqlalchemy import select, update
 
 from app.ai.dependencies import build_default_llm_client
 from app.ai.service import analyze_messages_batch
+from app.approvals.service import recover_stalled_approvals
 from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.models.identity import EmailAccount, utc_now
@@ -23,7 +24,7 @@ class SyncSchedulerManager:
         self._scheduler: BackgroundScheduler | None = None
 
     def recover_interrupted_runs(self) -> None:
-        """应用启动时清理上次异常退出遗留的 pending/running 同步记录。"""
+        """应用启动时清理上次异常退出遗留的 pending/running 同步记录与卡死的审批单。"""
         session_factory = get_session_factory()
         with session_factory() as db:
             db.execute(
@@ -36,12 +37,21 @@ class SyncSchedulerManager:
                 )
             )
             db.commit()
+        recover_stalled_approvals(session_factory, stale_after_seconds=0)
 
     def poll_connected_accounts(self) -> None:
-        """轮询所有处于 connected 状态的邮箱账号执行增量/断点续传同步。"""
+        """轮询所有处于 connected 状态的邮箱账号执行增量/断点续传同步，并巡检超时卡死的审批单。"""
         settings = get_settings()
         session_factory = get_session_factory()
         storage = get_storage()
+
+        try:
+            recover_stalled_approvals(session_factory, stale_after_seconds=300)
+        except Exception as exc:
+            logger.warning(
+                "Scheduled approval stall recovery failed err=%s",
+                type(exc).__name__,
+            )
 
         with session_factory() as db:
             accounts = list(

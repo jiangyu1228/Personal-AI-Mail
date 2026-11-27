@@ -55,6 +55,7 @@ APPROVAL_ACTION_TYPES: tuple[str, ...] = (
 APPROVAL_STATUSES: tuple[str, ...] = (
     "pending",
     "approved",
+    "needs_reconciliation",
     "rejected",
     "executed",
     "failed",

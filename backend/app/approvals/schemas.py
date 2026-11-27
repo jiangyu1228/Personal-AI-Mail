@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -50,6 +50,13 @@ class CreateDeleteMailApprovalRequest(BaseModel):
                 seen.add(item)
                 deduped.append(item)
         return deduped
+
+
+class ReconcileApprovalRequest(BaseModel):
+    """人工核实外部执行结果后的中断审批单结案请求体。"""
+
+    resolution: Literal["mark_executed", "mark_failed"]
+    note: str | None = Field(default=None, max_length=500)
 
 
 class ApprovalOut(BaseModel):

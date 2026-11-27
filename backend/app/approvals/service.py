@@ -9,6 +9,7 @@
 """
 
 from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.approvals.schemas import (
     CreateDeleteMailApprovalRequest,
     CreateSendMailApprovalRequest,
+    ReconcileApprovalRequest,
 )
 from app.core.exceptions import (
     AppError,
@@ -432,6 +434,38 @@ def reject_approval(
     )
 
 
+def _normalize_utc(dt: datetime | None) -> datetime | None:
+    """将可能无时区信息（如 SQLite 读出）的时间统一归一化为 UTC aware datetime。"""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _merge_execution_stage(
+    payload: dict[str, Any] | None,
+    *,
+    stage: str,
+    extra_execution: dict[str, Any] | None = None,
+    extra_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """在不覆盖已有 payload 其他键的前提下，合并更新 execution 阶段与附加字段。"""
+    base_payload = dict(payload or {})
+    raw_exec = base_payload.get("execution")
+    exec_dict: dict[str, Any] = dict(raw_exec) if isinstance(raw_exec, dict) else {}
+    exec_dict["stage"] = stage
+    if extra_execution:
+        exec_dict.update(extra_execution)
+    merged: dict[str, Any] = {
+        **base_payload,
+        "execution": exec_dict,
+    }
+    if extra_payload:
+        merged.update(extra_payload)
+    return merged
+
+
 def _mark_approval_failed(
     session_factory: sessionmaker[Session],
     *,
@@ -439,15 +473,148 @@ def _mark_approval_failed(
     approval_id: uuid.UUID,
     error_code: str,
 ) -> None:
-    """开启短事务将审批单更新为 failed 并记录错误码。"""
+    """开启短事务将审批单更新为 failed，保留已有阶段与已完成批次信息并记录错误码。"""
     with session_factory() as db:
         rec = get_approval_detail(
             db, workspace_id=workspace_id, approval_id=approval_id
         )
         rec.status = "failed"
-        rec.payload = {**dict(rec.payload or {}), "error_code": error_code}
+        rec.payload = _merge_execution_stage(
+            rec.payload,
+            stage="failed",
+            extra_payload={"error_code": error_code},
+        )
         rec.updated_at = utc_now()
         db.commit()
+
+
+def recover_stalled_approvals(
+    session_factory: sessionmaker[Session],
+    *,
+    stale_after_seconds: int = 300,
+    workspace_id: uuid.UUID | None = None,
+) -> int:
+    """将进程重启遗留或执行超时的 approved 审批单原子转为 needs_reconciliation。
+
+    安全红线：严禁回退为 pending，严禁自动重发 SMTP 邮件或自动重试 IMAP 远端移入垃圾箱；
+    完整保留 payload['execution'] 阶段与已完成远端批次明细，交由人工核实后结案。
+    """
+    recovered_count = 0
+    with session_factory() as db:
+        now = utc_now()
+        stmt = select(Approval).where(Approval.status == "approved")
+        if workspace_id is not None:
+            stmt = stmt.where(Approval.workspace_id == workspace_id)
+        candidates = list(db.scalars(stmt))
+
+        for row in candidates:
+            if stale_after_seconds > 0:
+                updated_utc = _normalize_utc(row.updated_at)
+                cutoff = now - timedelta(seconds=stale_after_seconds)
+                if updated_utc is not None and updated_utc > cutoff:
+                    continue
+
+            next_payload = {
+                **dict(row.payload or {}),
+                "error_code": "interrupted_during_execution",
+            }
+            res = db.execute(
+                update(Approval)
+                .where(
+                    Approval.id == row.id,
+                    Approval.status == "approved",
+                )
+                .values(
+                    status="needs_reconciliation",
+                    payload=next_payload,
+                    updated_at=now,
+                )
+            )
+            if res.rowcount == 1:
+                recovered_count += 1
+
+        if recovered_count > 0:
+            db.commit()
+            logger.warning(
+                "Recovered stalled approvals count=%d stale_after_seconds=%d",
+                recovered_count,
+                stale_after_seconds,
+            )
+        else:
+            db.rollback()
+    return recovered_count
+
+
+def reconcile_approval(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    approval_id: uuid.UUID,
+    request: ReconcileApprovalRequest,
+) -> Approval:
+    """人工核实外部执行结果后，将 needs_reconciliation 审批单结案为 executed 或 failed。
+
+    绝不触发任何 SMTP 发信、IMAP 远端移入垃圾箱或本地删库/删盘副作用。
+    """
+    existing = get_approval_detail(
+        db, workspace_id=workspace_id, approval_id=approval_id
+    )
+    if existing.status != "needs_reconciliation":
+        raise ConflictError(
+            f"当前审批单状态为 {existing.status}，仅待人工核对记录允许执行人工结案",
+            code="invalid_approval_transition",
+        )
+
+    now = utc_now()
+    clean_note = (request.note or "").strip() or None
+    cur_payload = dict(existing.payload or {})
+
+    if request.resolution == "mark_executed":
+        target_status = "executed"
+        executed_at = existing.executed_at or now
+        error_code = None
+    else:
+        target_status = "failed"
+        executed_at = existing.executed_at
+        error_code = cur_payload.get("error_code") or "reconciled_failed"
+
+    next_payload = {
+        **cur_payload,
+        "error_code": error_code,
+        "reconciled_at": now.isoformat(),
+        "reconcile_resolution": request.resolution,
+        "reconcile_note": clean_note,
+    }
+
+    res = db.execute(
+        update(Approval)
+        .where(
+            Approval.id == approval_id,
+            Approval.workspace_id == workspace_id,
+            Approval.status == "needs_reconciliation",
+        )
+        .values(
+            status=target_status,
+            executed_at=executed_at,
+            payload=next_payload,
+            updated_at=now,
+        )
+    )
+    if res.rowcount == 0:
+        db.rollback()
+        latest = get_approval_detail(
+            db, workspace_id=workspace_id, approval_id=approval_id
+        )
+        raise ConflictError(
+            f"当前审批单状态已变更为 {latest.status}，无法执行人工结案",
+            code="invalid_approval_transition",
+        )
+
+    db.commit()
+    db.expire_all()
+    return get_approval_detail(
+        db, workspace_id=workspace_id, approval_id=approval_id
+    )
 
 
 def _execute_send_mail_approval(
@@ -458,7 +625,7 @@ def _execute_send_mail_approval(
     payload_snapshot: dict[str, Any],
     sender_builder: MailSenderBuilder,
 ) -> Approval:
-    """执行已抢占的 send_mail 审批单（短事务读取凭据 -> 无事务 SMTP -> 短事务终态）。"""
+    """执行已抢占的 send_mail 审批单（短事务读取凭据并记 remote_io_started -> 无事务 SMTP -> 短事务终态）。"""
     with session_factory() as db:
         raw_acc_id = uuid.UUID(str(payload_snapshot["account_id"]))
         account = db.scalar(
@@ -485,10 +652,11 @@ def _execute_send_mail_approval(
                 db, workspace_id=workspace_id, approval_id=approval_id
             )
             rec.status = "failed"
-            rec.payload = {
-                **payload_snapshot,
-                "error_code": "account_disconnected",
-            }
+            rec.payload = _merge_execution_stage(
+                rec.payload,
+                stage="failed",
+                extra_payload={"error_code": "account_disconnected"},
+            )
             rec.updated_at = utc_now()
             db.commit()
             raise AppError(
@@ -506,10 +674,11 @@ def _execute_send_mail_approval(
                 db, workspace_id=workspace_id, approval_id=approval_id
             )
             rec.status = "failed"
-            rec.payload = {
-                **payload_snapshot,
-                "error_code": "credential_decrypt_failed",
-            }
+            rec.payload = _merge_execution_stage(
+                rec.payload,
+                stage="failed",
+                extra_payload={"error_code": "credential_decrypt_failed"},
+            )
             rec.updated_at = utc_now()
             db.commit()
             raise AppError(
@@ -517,6 +686,13 @@ def _execute_send_mail_approval(
                 code="credential_decrypt_failed",
                 status_code=400,
             ) from exc
+
+        rec = get_approval_detail(
+            db, workspace_id=workspace_id, approval_id=approval_id
+        )
+        rec.payload = _merge_execution_stage(rec.payload, stage="remote_io_started")
+        rec.updated_at = utc_now()
+        db.commit()
 
     outbound = OutboundEmailMessage(
         from_email=sender_email,
@@ -573,11 +749,14 @@ def _execute_send_mail_approval(
         rec.status = "executed"
         rec.executed_at = utc_now()
         rec.updated_at = rec.executed_at
-        rec.payload = {
-            **dict(rec.payload or {}),
-            "sent_message_id": receipt.internet_message_id,
-            "error_code": None,
-        }
+        rec.payload = _merge_execution_stage(
+            rec.payload,
+            stage="completed",
+            extra_payload={
+                "sent_message_id": receipt.internet_message_id,
+                "error_code": None,
+            },
+        )
         db.commit()
         db.refresh(rec)
         logger.info(
@@ -630,6 +809,9 @@ def _execute_delete_mail_approval(
                     )
                 )
             )
+            order_index = {mid: idx for idx, mid in enumerate(target_ids)}
+            existing_msgs.sort(key=lambda m: order_index.get(m.id, len(target_ids)))
+
             grouped_uids: dict[uuid.UUID, dict[tuple[str, int], list[int]]] = defaultdict(
                 lambda: defaultdict(list)
             )
@@ -666,10 +848,11 @@ def _execute_delete_mail_approval(
                         db, workspace_id=workspace_id, approval_id=approval_id
                     )
                     rec.status = "failed"
-                    rec.payload = {
-                        **dict(rec.payload or {}),
-                        "error_code": "account_disconnected",
-                    }
+                    rec.payload = _merge_execution_stage(
+                        rec.payload,
+                        stage="failed",
+                        extra_payload={"error_code": "account_disconnected"},
+                    )
                     rec.updated_at = utc_now()
                     db.commit()
                     raise AppError(
@@ -684,10 +867,11 @@ def _execute_delete_mail_approval(
                         db, workspace_id=workspace_id, approval_id=approval_id
                     )
                     rec.status = "failed"
-                    rec.payload = {
-                        **dict(rec.payload or {}),
-                        "error_code": "credential_decrypt_failed",
-                    }
+                    rec.payload = _merge_execution_stage(
+                        rec.payload,
+                        stage="failed",
+                        extra_payload={"error_code": "credential_decrypt_failed"},
+                    )
                     rec.updated_at = utc_now()
                     db.commit()
                     raise AppError(
@@ -706,8 +890,16 @@ def _execute_delete_mail_approval(
                     )
                 )
 
-    # 阶段 2（无数据库事务）：校验远端 UIDVALIDITY 并执行移入垃圾箱；任何失败直接标 failed，绝不删本地
+            rec = get_approval_detail(
+                db, workspace_id=workspace_id, approval_id=approval_id
+            )
+            rec.payload = _merge_execution_stage(rec.payload, stage="remote_io_started")
+            rec.updated_at = utc_now()
+            db.commit()
+
+    # 阶段 2（无长事务）：校验远端 UIDVALIDITY 并按文件夹分批移入垃圾箱；每批成功后立即短事务记录进度
     remote_trashed_count = 0
+    completed_remote_batches: list[dict[str, Any]] = []
     if sync_remote_trash and remote_plan and provider_builder is not None:
         try:
             for _acc_id, prov_type, acc_email, secret, folder_map in remote_plan:
@@ -729,9 +921,37 @@ def _execute_delete_mail_approval(
                                 "远端邮箱文件夹 UIDVALIDITY 已变更，为防误删其他邮件已中止远端移入垃圾箱",
                                 code="imap_uid_validity_mismatch",
                             )
-                        remote_trashed_count += provider.move_to_trash(
-                            folder_remote_id, uids
+                        moved = provider.move_to_trash(folder_remote_id, uids)
+                        remote_trashed_count += moved
+                        completed_remote_batches.append(
+                            {
+                                "account_id": str(_acc_id),
+                                "folder_remote_id": folder_remote_id,
+                                "uid_validity": actual_validity,
+                                "uids": list(uids),
+                                "moved_count": moved,
+                            }
                         )
+                        with session_factory() as progress_db:
+                            rec_prog = get_approval_detail(
+                                progress_db,
+                                workspace_id=workspace_id,
+                                approval_id=approval_id,
+                            )
+                            rec_prog.payload = _merge_execution_stage(
+                                rec_prog.payload,
+                                stage="remote_partial",
+                                extra_execution={
+                                    "completed_remote_batches": list(
+                                        completed_remote_batches
+                                    )
+                                },
+                                extra_payload={
+                                    "remote_trashed_count": remote_trashed_count
+                                },
+                            )
+                            rec_prog.updated_at = utc_now()
+                            progress_db.commit()
         except AppError as exc:
             logger.warning(
                 "Approval delete_mail remote trash failed approval_id=%s code=%s",
@@ -856,13 +1076,18 @@ def _execute_delete_mail_approval(
             rec.status = "executed"
             rec.executed_at = now
             rec.updated_at = now
-            rec.payload = {
-                **dict(rec.payload or {}),
-                "deleted_count": deleted_count,
-                "remote_trashed_count": remote_trashed_count,
-                "purged_files_count": len(safe_delete_keys) if storage is not None else 0,
-                "error_code": None,
-            }
+            rec.payload = _merge_execution_stage(
+                rec.payload,
+                stage="completed",
+                extra_payload={
+                    "deleted_count": deleted_count,
+                    "remote_trashed_count": remote_trashed_count,
+                    "purged_files_count": (
+                        len(safe_delete_keys) if storage is not None else 0
+                    ),
+                    "error_code": None,
+                },
+            )
             db.commit()
             db.refresh(rec)
 
@@ -898,6 +1123,7 @@ def approve_and_execute(
     provider_builder: MailProviderBuilder | None = None,
 ) -> Approval:
     """人工确认并执行审批单：原子 CAS 抢占 -> 按 action_type 派发执行 -> 短事务写回终态。"""
+    stalled_in_approved = False
     with session_factory() as db:
         now = utc_now()
         claim = db.execute(
@@ -916,22 +1142,74 @@ def approve_and_execute(
             )
             if existing.status == "executed":
                 return existing
-            if existing.status == "approved":
+            if existing.status == "needs_reconciliation":
                 raise ConflictError(
-                    "该审批单正在执行中，请勿重复点击",
-                    code="approval_in_progress",
+                    "该审批单执行中断，请先核实外部执行结果并人工结案，切勿直接重复执行",
+                    code="approval_needs_reconciliation",
                 )
-            raise ConflictError(
-                f"当前审批单状态为 {existing.status}，不可执行",
-                code="invalid_approval_transition",
+            if existing.status == "approved":
+                existing_updated = _normalize_utc(existing.updated_at)
+                if (
+                    existing_updated is not None
+                    and existing_updated <= now - timedelta(seconds=300)
+                ):
+                    stalled_in_approved = True
+                else:
+                    raise ConflictError(
+                        "该审批单正在执行中，请勿重复点击",
+                        code="approval_in_progress",
+                    )
+            else:
+                raise ConflictError(
+                    f"当前审批单状态为 {existing.status}，不可执行",
+                    code="invalid_approval_transition",
+                )
+        else:
+            approval = get_approval_detail(
+                db, workspace_id=workspace_id, approval_id=approval_id
             )
+            cur_payload = dict(approval.payload or {})
+            prev_exec = (
+                dict(cur_payload["execution"])
+                if isinstance(cur_payload.get("execution"), dict)
+                else {}
+            )
+            prev_attempt = int(prev_exec.get("attempt") or 0)
+            approval.payload = {
+                **cur_payload,
+                "execution": {
+                    "attempt": prev_attempt + 1,
+                    "stage": "claimed",
+                    "started_at": now.isoformat(),
+                    "completed_remote_batches": [],
+                },
+            }
+            approval.updated_at = now
+            action_type = approval.action_type
+            payload_snapshot = dict(approval.payload)
+            db.commit()
 
-        approval = get_approval_detail(
-            db, workspace_id=workspace_id, approval_id=approval_id
+    if stalled_in_approved:
+        recover_stalled_approvals(
+            session_factory,
+            stale_after_seconds=300,
+            workspace_id=workspace_id,
         )
-        action_type = approval.action_type
-        payload_snapshot = dict(approval.payload or {})
-        db.commit()
+        with session_factory() as check_db:
+            refreshed = get_approval_detail(
+                check_db, workspace_id=workspace_id, approval_id=approval_id
+            )
+            if refreshed.status == "executed":
+                return refreshed
+            if refreshed.status == "needs_reconciliation":
+                raise ConflictError(
+                    "该审批单执行中断，请先核实外部执行结果并人工结案，切勿直接重复执行",
+                    code="approval_needs_reconciliation",
+                )
+        raise ConflictError(
+            "该审批单正在执行中，请勿重复点击",
+            code="approval_in_progress",
+        )
 
     if action_type == "send_mail":
         return _execute_send_mail_approval(

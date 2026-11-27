@@ -410,3 +410,70 @@ test("splitSearchTerms and buildHighlightSegments handle regex meta chars and ma
     { text: "纯文本内容", matched: false },
   ]);
 });
+
+test("apiClient supports needs_reconciliation listing and manual reconcileApproval", async () => {
+  const store = new MemorySessionStore({
+    accessToken: "token-ok",
+    workspaceId: "ws-001",
+  });
+  const requests: Array<{ url: string; method: string; body?: string }> = [];
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? init.body : undefined;
+    requests.push({ url, method, body });
+
+    if (url.endsWith("/approvals/app-stalled-1/reconcile")) {
+      return new Response(
+        JSON.stringify({
+          id: "app-stalled-1",
+          workspace_id: "ws-001",
+          action_type: "send_mail",
+          status: "executed",
+          payload: {
+            execution: {
+              attempt: 1,
+              stage: "remote_io_started",
+              started_at: "2026-11-27T07:00:00Z",
+              completed_remote_batches: [],
+            },
+            reconciled_at: "2026-11-27T07:10:00Z",
+            reconcile_resolution: "mark_executed",
+            reconcile_note: "已核对 QQ 发件箱确认已发出",
+            error_code: null,
+          },
+          executed_at: "2026-11-27T07:10:00Z",
+          created_at: "2026-11-27T07:00:00Z",
+          updated_at: "2026-11-27T07:10:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  const client = createApiClient({
+    baseUrl: "http://localhost:8000",
+    sessionStore: store,
+    fetchImpl: fakeFetch,
+  });
+
+  await client.listApprovals("needs_reconciliation");
+  assert.ok(requests[0].url.includes("status=needs_reconciliation"));
+
+  const reconciled = await client.reconcileApproval("app-stalled-1", {
+    resolution: "mark_executed",
+    note: "  已核对 QQ 发件箱确认已发出  ",
+  });
+  assert.equal(reconciled.status, "executed");
+  assert.equal(reconciled.payload.reconcile_note, "已核对 QQ 发件箱确认已发出");
+  assert.equal(requests[1].method, "POST");
+  assert.deepEqual(JSON.parse(requests[1].body || "{}"), {
+    resolution: "mark_executed",
+    note: "已核对 QQ 发件箱确认已发出",
+  });
+});

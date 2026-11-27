@@ -609,3 +609,109 @@ def test_duplicate_delete_approvals_and_preexisting_tombstone_do_not_fail(
     assert r2.status_code == 200
     assert r2.json()["status"] == "executed"
     assert r2.json()["payload"]["deleted_count"] == 0
+
+
+def test_delete_approval_records_partial_remote_progress_on_second_folder_failure(
+    delete_approval_env,
+) -> None:
+    """验证多文件夹远端移入垃圾箱第一批成功、第二批失败时，数据库保留已完成远端批次明细与数量。"""
+    client, sf, storage, spy_provider, ws_id, msg_ids, keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 新增第二个文件夹 Archive 及其下的一封待删除邮件 m3
+    with sf() as db:
+        m1 = db.get(MailMessage, msg_ids[0])
+        assert m1 is not None
+        acc_id = m1.account_id
+        archive_folder = MailFolder(
+            workspace_id=ws_id,
+            account_id=acc_id,
+            remote_id="Archive",
+            name="归档",
+            is_sync_enabled=True,
+        )
+        db.add(archive_folder)
+        db.flush()
+        raw3_key = f"{ws_id}/raw/{acc_id}/m3.eml.zst"
+        storage.put_bytes(raw3_key, b"raw-email-3", compress=True)
+        m3 = MailMessage(
+            workspace_id=ws_id,
+            account_id=acc_id,
+            folder_id=archive_folder.id,
+            remote_key="Archive:200:33",
+            internet_message_id="<m3@qq.com>",
+            subject="归档待删邮件 3",
+            sender="sender3@example.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="正文 3",
+            raw_mime_storage_key=raw3_key,
+            received_at=datetime(2026, 11, 26, 10, 0, tzinfo=UTC),
+            deleted_at=utc_now(),
+            deleted_reason="user_trash",
+            content_hash="3" * 64,
+        )
+        db.add(m3)
+        db.commit()
+        m3_id = m3.id
+
+    def get_status_per_folder(remote_folder: str) -> FolderStatus:
+        if remote_folder == "Archive":
+            return FolderStatus(uid_validity=200, uid_next=50)
+        return FolderStatus(uid_validity=100, uid_next=20)
+
+    call_count = 0
+
+    def move_first_ok_second_fail(remote_folder: str, uids: list[int]) -> int:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            spy_provider.moved_calls.append((remote_folder, list(uids)))
+            return len(uids)
+        raise ExternalServiceError(
+            "模拟第二批文件夹移入远端垃圾箱失败",
+            code="imap_move_trash_failed",
+        )
+
+    spy_provider.get_folder_status = get_status_per_folder  # type: ignore[method-assign]
+    spy_provider.move_to_trash = move_first_ok_second_fail  # type: ignore[method-assign]
+
+    approval = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-partial-two-folders",
+            "message_ids": [str(msg_ids[0]), str(m3_id)],
+            "sync_remote_trash": True,
+        },
+        headers=headers,
+    ).json()
+
+    resp = client.post(f"/approvals/{approval['id']}/approve", headers=headers)
+    assert resp.status_code == 502
+    assert resp.json()["error"]["code"] == "imap_move_trash_failed"
+    assert len(spy_provider.moved_calls) == 1
+
+    with sf() as db:
+        rec = db.get(Approval, uuid.UUID(approval["id"]))
+        assert rec is not None
+        assert rec.status == "failed"
+        assert rec.payload["error_code"] == "imap_move_trash_failed"
+        assert rec.payload["remote_trashed_count"] == 1
+        execution = rec.payload.get("execution")
+        assert isinstance(execution, dict)
+        assert execution["stage"] == "failed"
+        batches = execution.get("completed_remote_batches")
+        assert isinstance(batches, list) and len(batches) == 1
+        assert batches[0] == {
+            "account_id": str(acc_id),
+            "folder_remote_id": "INBOX",
+            "uid_validity": 100,
+            "uids": [11],
+            "moved_count": 1,
+        }
+        # 远端部分失败时绝不删除本地记录与文件
+        assert db.get(MailMessage, msg_ids[0]) is not None
+        assert db.get(MailMessage, m3_id) is not None
+    assert storage.exists(keys["raw1"])
+    assert storage.exists(raw3_key)
+

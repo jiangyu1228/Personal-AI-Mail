@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   ClipboardCheck,
@@ -31,20 +32,42 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import {
   apiClient,
   type ApprovalItem,
   type EmailAccountItem,
+  type ReconcileResolution,
 } from "@/lib/api-client";
 import { formatMailDate, LatestRequestGate } from "@/lib/format";
 
 const STATUS_TABS = [
   { key: "", label: "全部记录" },
   { key: "pending", label: "待人工确认" },
+  { key: "needs_reconciliation", label: "待人工核对" },
   { key: "executed", label: "已执行" },
   { key: "rejected", label: "已驳回" },
   { key: "failed", label: "执行失败" },
 ] as const;
+
+function formatExecutionStage(stage?: string): string {
+  switch (stage) {
+    case "claimed":
+      return "已抢占执行锁（尚未发起外部协议请求）";
+    case "remote_io_started":
+      return "外部协议调用途中中断（SMTP/IMAP 已发起）";
+    case "remote_partial":
+      return "远端部分文件夹批次已移入垃圾箱";
+    case "local_cleanup":
+      return "本地墓碑与数据清理阶段";
+    case "completed":
+      return "全部阶段已完成";
+    case "failed":
+      return "执行异常终止";
+    default:
+      return stage || "未知阶段";
+  }
+}
 
 function renderStatusBadge(status: string, actionType: string) {
   const isDelete = actionType === "delete_mail";
@@ -53,6 +76,8 @@ function renderStatusBadge(status: string, actionType: string) {
       return <Badge variant="warning">待确认</Badge>;
     case "approved":
       return <Badge variant="default">{isDelete ? "删除中" : "发送中"}</Badge>;
+    case "needs_reconciliation":
+      return <Badge variant="warning">待人工核对</Badge>;
     case "executed":
       return <Badge variant="success">{isDelete ? "已删除" : "已发送"}</Badge>;
     case "rejected":
@@ -92,6 +117,12 @@ export default function ApprovalsAuditPage() {
   const [accounts, setAccounts] = useState<EmailAccountItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const [reconcilingId, setReconcilingId] = useState<string | null>(null);
+  const [reconcileDraft, setReconcileDraft] = useState<{
+    approvalId: string;
+    resolution: ReconcileResolution;
+    note: string;
+  } | null>(null);
   const [activeSendConfirm, setActiveSendConfirm] =
     useState<ApprovalItem | null>(null);
   const [activeDeleteConfirm, setActiveDeleteConfirm] =
@@ -148,6 +179,30 @@ export default function ApprovalsAuditPage() {
       setError(err instanceof Error ? err.message : "驳回审批单失败");
     } finally {
       setRejectingId(null);
+    }
+  }
+
+  async function handleConfirmReconcile() {
+    if (!reconcileDraft || reconcilingId) return;
+    setReconcilingId(reconcileDraft.approvalId);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiClient.reconcileApproval(reconcileDraft.approvalId, {
+        resolution: reconcileDraft.resolution,
+        note: reconcileDraft.note,
+      });
+      setNotice(
+        reconcileDraft.resolution === "mark_executed"
+          ? "已人工核对并将审批单结案为“已执行”（未触发任何重复发信或远端操作）。"
+          : "已人工核对并将审批单结案为“执行失败”，如需补发可重新编辑创建新审批单。"
+      );
+      setReconcileDraft(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "人工核对结案失败");
+    } finally {
+      setReconcilingId(null);
     }
   }
 
@@ -274,6 +329,14 @@ export default function ApprovalsAuditPage() {
                     const isDelete = item.action_type === "delete_mail";
                     const delMsgs = p.messages || [];
                     const toText = (p.to_recipients || []).join(", ");
+                    const completedBatches =
+                      p.execution?.completed_remote_batches || [];
+                    const totalBatchMoved = completedBatches.reduce(
+                      (acc, b) => acc + (b.moved_count || 0),
+                      0
+                    );
+                    const isReconcilingThis =
+                      reconcileDraft?.approvalId === item.id;
 
                     return (
                       <div
@@ -357,14 +420,114 @@ export default function ApprovalsAuditPage() {
                             </>
                           )}
 
+                          {item.status === "needs_reconciliation" && (
+                            <div className="rounded-xl border border-amber-300/80 bg-amber-50/80 p-3 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-200">
+                              <p className="flex items-center gap-1.5 font-medium">
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                执行途中异常中断，严禁自动重发或自动重试，请人工核实外部结果后结案
+                              </p>
+                              <p className="mt-1">
+                                中断阶段：{formatExecutionStage(p.execution?.stage)}
+                              </p>
+                              <p className="mt-0.5">
+                                {isDelete
+                                  ? "核对指引：请先登录 QQ 邮箱检查远端「已删除 / 垃圾箱」与原文件夹状态，确认后再选择结案动作。"
+                                  : "核对指引：请先登录 QQ 邮箱检查「已发送」文件夹确认邮件是否已实际发出，确认后再选择结案动作（切勿在核实前重发）。"}
+                              </p>
+                            </div>
+                          )}
+
+                          {completedBatches.length > 0 &&
+                            (item.status === "needs_reconciliation" ||
+                              item.status === "failed") && (
+                              <div className="rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                                <p className="font-medium text-foreground">
+                                  已完成远端移入垃圾箱批次（累计{" "}
+                                  {p.remote_trashed_count ?? totalBatchMoved} 封）：
+                                </p>
+                                <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                                  {completedBatches.map((batch, idx) => (
+                                    <li
+                                      key={`${batch.account_id}-${batch.folder_remote_id}-${idx}`}
+                                    >
+                                      文件夹{" "}
+                                      <span className="font-mono text-foreground">
+                                        {batch.folder_remote_id}
+                                      </span>
+                                      ：已移入 {batch.moved_count} 封（UIDVALIDITY{" "}
+                                      {batch.uid_validity}）
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
                           {p.error_code && item.status === "failed" && (
                             <p className="text-xs text-rose-600 dark:text-rose-400">
                               错误标识：{p.error_code}
                             </p>
                           )}
+
+                          {p.reconciled_at && (
+                            <p className="text-xs text-muted-foreground">
+                              人工核对结案于 {formatMailDate(p.reconciled_at)}
+                              {p.reconcile_note ? ` · 备注：${p.reconcile_note}` : ""}
+                            </p>
+                          )}
+
+                          {isReconcilingThis && reconcileDraft && (
+                            <div className="mt-2 space-y-2 rounded-xl border border-border/80 bg-background/85 p-3 text-xs shadow-sm">
+                              <p className="font-medium text-foreground">
+                                {reconcileDraft.resolution === "mark_executed"
+                                  ? isDelete
+                                    ? "二次确认：您已核实远端垃圾箱/邮件状态，确认将该删信审批单标记为「已执行」？"
+                                    : "二次确认：您已核实 QQ 邮箱「已发送」记录，确认将该发信审批单标记为「已执行」？"
+                                  : isDelete
+                                    ? "二次确认：您已核实远端与本地状态，确认将该删信审批单标记为「执行失败」？"
+                                    : "二次确认：您已核实 QQ 邮箱「已发送」中无此邮件，确认标记为「执行失败」（结案后可重新编辑再发）？"}
+                              </p>
+                              <Input
+                                value={reconcileDraft.note}
+                                onChange={(e) =>
+                                  setReconcileDraft((prev) =>
+                                    prev
+                                      ? { ...prev, note: e.target.value }
+                                      : null
+                                  )
+                                }
+                                maxLength={500}
+                                placeholder="可选：填写人工核对备注（如：已查 QQ 发件箱确认未发出）"
+                                className="h-8 text-xs"
+                              />
+                              <div className="flex items-center gap-2">
+                                <Button
+                                  size="sm"
+                                  variant={
+                                    reconcileDraft.resolution === "mark_executed"
+                                      ? "default"
+                                      : "destructive"
+                                  }
+                                  disabled={reconcilingId === item.id}
+                                  onClick={() => void handleConfirmReconcile()}
+                                >
+                                  {reconcilingId === item.id
+                                    ? "提交中…"
+                                    : "确认人工结案"}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={reconcilingId === item.id}
+                                  onClick={() => setReconcileDraft(null)}
+                                >
+                                  取消
+                                </Button>
+                              </div>
+                            </div>
+                          )}
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-2">
+                        <div className="flex shrink-0 flex-wrap items-center gap-2">
                           {item.status === "pending" && (
                             <>
                               <Button
@@ -393,6 +556,40 @@ export default function ApprovalsAuditPage() {
                               >
                                 <XCircle className="h-3.5 w-3.5" />
                                 {rejectingId === item.id ? "驳回中…" : "驳回"}
+                              </Button>
+                            </>
+                          )}
+                          {item.status === "needs_reconciliation" && (
+                            <>
+                              <Button
+                                size="sm"
+                                variant="default"
+                                disabled={reconcilingId === item.id}
+                                onClick={() =>
+                                  setReconcileDraft({
+                                    approvalId: item.id,
+                                    resolution: "mark_executed",
+                                    note: "",
+                                  })
+                                }
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                核实已执行
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={reconcilingId === item.id}
+                                onClick={() =>
+                                  setReconcileDraft({
+                                    approvalId: item.id,
+                                    resolution: "mark_failed",
+                                    note: "",
+                                  })
+                                }
+                              >
+                                <XCircle className="h-3.5 w-3.5" />
+                                标记为失败
                               </Button>
                             </>
                           )}
