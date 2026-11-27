@@ -55,18 +55,35 @@
 Copy-Item .env.example .env
 ```
 
-> 请按需修改 `.env` 中的 `JWT_SECRET_KEY`、`CREDENTIALS_MASTER_KEY`（可用 `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` 生成）以及数据库密码。
+> 请按需修改 `.env` 中的 `JWT_SECRET_KEY`、`CREDENTIALS_MASTER_KEY`（可用 `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` 生成）以及 `POSTGRES_PASSWORD` / `DATABASE_URL` 数据库口令（当 `APP_ENV=production` 时，服务启动会强制拒绝默认占位密钥与默认开发口令 `mailos_dev_password`）。
 
-### 2. 启动容器服务
+### 2. 启动容器服务（自动执行前置数据库迁移）
 
 ```powershell
 docker compose up -d --build
 ```
 
-### 3. 执行数据库迁移并初始化 Owner 账号
+`compose.yaml` 默认仅在容器内网互通 `postgres` 与 `redis`（不向宿主机公网暴露数据库与缓存端口），并按以下顺序冷启动：
+1. 等待 `postgres` 与 `redis` 健康检查通过；
+2. 运行一次性前置迁移服务 `migrate`（执行 `alembic upgrade head`）；
+3. 待 `migrate` 成功退出（`service_completed_successfully`）后，再启动 `backend` API 与后台同步调度器。
+
+> **本地调试端口说明**：如宿主机客户端确需直连容器内 PostgreSQL 或 Redis，请新建本地不提交的 `compose.override.yaml` 并显式绑定回环地址 `127.0.0.1`（避免暴露到 `0.0.0.0`）：
+> ```yaml
+> services:
+>   postgres:
+>     ports:
+>       - "127.0.0.1:5432:5432"
+>   redis:
+>     ports:
+>       - "127.0.0.1:6379:6379"
+> ```
+
+### 3. 初始化 Owner 账号
+
+待后端启动就绪后，初始化首个管理员账号与默认工作区（后续拉取新迁移时也可随时执行 `docker compose run --rm migrate`）：
 
 ```powershell
-docker compose exec backend alembic upgrade head
 docker compose exec backend python -m app.cli init-owner --email your@qq.com --password YourPassword123!
 ```
 

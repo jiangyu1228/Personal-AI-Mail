@@ -13,6 +13,7 @@ from app.approvals.schemas import (
     ApprovalOut,
     CreateDeleteMailApprovalRequest,
     CreateSendMailApprovalRequest,
+    ReconcileApprovalRequest,
 )
 from app.approvals.service import (
     approve_and_execute,
@@ -20,6 +21,7 @@ from app.approvals.service import (
     create_send_mail_approval,
     get_approval_detail,
     list_approvals,
+    reconcile_approval,
     reject_approval,
 )
 from app.auth.dependencies import get_current_workspace
@@ -144,3 +146,20 @@ def reject_approval_endpoint(
         db, workspace_id=workspace.id, approval_id=approval_id
     )
     return ApprovalOut.model_validate(rejected)
+
+
+@router.post("/{approval_id}/reconcile", response_model=ApprovalOut)
+def reconcile_approval_endpoint(
+    approval_id: uuid.UUID,
+    body: ReconcileApprovalRequest,
+    workspace: Annotated[Workspace, Depends(get_current_workspace)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ApprovalOut:
+    """人工核实外部执行结果后结案处于 needs_reconciliation 状态的审批单。"""
+    reconciled = reconcile_approval(
+        db,
+        workspace_id=workspace.id,
+        approval_id=approval_id,
+        request=body,
+    )
+    return ApprovalOut.model_validate(reconciled)

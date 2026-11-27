@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -473,3 +473,186 @@ def test_ai_analyze_pending_skips_soft_deleted_messages(
         )
     assert active_id in pending_ids
     assert trashed_id not in pending_ids
+
+
+def test_list_mail_messages_page_attachment_counts_accurate_across_pages(
+    mail_m4_env: tuple[
+        TestClient, sessionmaker[Session], uuid.UUID, uuid.UUID, list[uuid.UUID]
+    ],
+) -> None:
+    """验证分页列表的附件计数采用按页聚合查询，在多页、空页及跨工作区隔离下准确无误。"""
+    from app.mail.service import list_mail_messages
+
+    _client, sf, ws_id, acc_id, existing_msg_ids = mail_m4_env
+    base_time = datetime(2026, 11, 25, 10, 0, 0, tzinfo=UTC)
+
+    with sf() as db:
+        # 构造额外 3 封邮件（含 0 / 2 / 3 个附件），连同 fixture 的 3 封共 6 封
+        # 倒序排列后：m_extra_3(3附件) -> m_extra_2(0附件) -> m_extra_1(2附件) -> m3(0) -> m2(1) -> m1(0)
+        extra_msgs: list[MailMessage] = []
+        att_plan = [2, 0, 3]
+        for idx, att_cnt in enumerate(att_plan, start=1):
+            msg = MailMessage(
+                workspace_id=ws_id,
+                account_id=acc_id,
+                remote_key=f"INBOX:100:extra_{idx}",
+                subject=f"分页附件测试邮件 #{idx}",
+                sender=f"sender{idx}@corp.com",
+                to_recipients=["owner@qq.com"],
+                cc_recipients=[],
+                body_text=f"正文 #{idx}",
+                raw_mime_storage_key=f"ws/raw/extra_{idx}.eml.zst",
+                received_at=base_time + timedelta(hours=idx),
+                content_hash=f"{idx}" * 64,
+            )
+            db.add(msg)
+            db.flush()
+            extra_msgs.append(msg)
+            for a_idx in range(att_cnt):
+                db.add(
+                    Attachment(
+                        workspace_id=ws_id,
+                        message_id=msg.id,
+                        filename=f"doc_{idx}_{a_idx}.pdf",
+                        content_type="application/pdf",
+                        size_bytes=512 + a_idx,
+                        checksum_sha256="b" * 64,
+                        storage_key=f"ws/attachments/extra_{idx}_{a_idx}.zst",
+                        is_inline=False,
+                    )
+                )
+
+        # 构造另一个工作区（Workspace B）的邮件与附件，验证严格按 workspace_id 隔离
+        ws_other = Workspace(name="Other Att WS", slug="other-att-ws")
+        db.add(ws_other)
+        db.flush()
+        acc_other = EmailAccount(
+            workspace_id=ws_other.id,
+            provider="imap_qq",
+            email_address="other@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=True,
+        )
+        db.add(acc_other)
+        db.flush()
+        other_msg = MailMessage(
+            workspace_id=ws_other.id,
+            account_id=acc_other.id,
+            remote_key="INBOX:200:1",
+            subject="其他工作区带附件邮件",
+            sender="other@corp.com",
+            to_recipients=["other@qq.com"],
+            cc_recipients=[],
+            body_text="other ws body",
+            raw_mime_storage_key="ws_other/raw/1.eml.zst",
+            received_at=base_time + timedelta(hours=10),
+            content_hash="f" * 64,
+        )
+        db.add(other_msg)
+        db.flush()
+        for a_idx in range(4):
+            db.add(
+                Attachment(
+                    workspace_id=ws_other.id,
+                    message_id=other_msg.id,
+                    filename=f"other_{a_idx}.pdf",
+                    content_type="application/pdf",
+                    size_bytes=256,
+                    checksum_sha256="c" * 64,
+                    storage_key=f"ws_other/attachments/o_{a_idx}.zst",
+                    is_inline=False,
+                )
+            )
+        # 额外插入一条跨工作区 workspace_id 指向 ws_other、但 message_id 指向 ws_id 邮件的异常附件行，
+        # 用于防御性验证附件聚合查询显式带 Attachment.workspace_id == workspace_id 过滤。
+        db.add(
+            Attachment(
+                workspace_id=ws_other.id,
+                message_id=extra_msgs[1].id,
+                filename="cross_ws_leak.pdf",
+                content_type="application/pdf",
+                size_bytes=128,
+                checksum_sha256="d" * 64,
+                storage_key="ws_other/attachments/leak.zst",
+                is_inline=False,
+            )
+        )
+        db.commit()
+
+        expected_order_and_counts = [
+            (extra_msgs[2].id, 3),
+            (extra_msgs[1].id, 0),
+            (extra_msgs[0].id, 2),
+            (existing_msg_ids[2], 0),
+            (existing_msg_ids[1], 1),
+            (existing_msg_ids[0], 0),
+        ]
+        ws_other_id = ws_other.id
+        other_msg_id = other_msg.id
+
+    with sf() as db:
+        engine = db.get_bind()
+        executed_sql: list[str] = []
+
+        def _capture_sql(
+            _conn, _cursor, statement: str, _parameters, _context, _executemany
+        ) -> None:
+            executed_sql.append(statement)
+
+        event.listen(engine, "before_cursor_execute", _capture_sql)
+        try:
+            # 第 1 页（page_size=2）
+            executed_sql.clear()
+            page1 = list_mail_messages(db, workspace_id=ws_id, page=1, page_size=2)
+            assert page1.total == 6
+            assert [(it.id, it.attachment_count) for it in page1.items] == (
+                expected_order_and_counts[0:2]
+            )
+            # 主分页查询不得包含对 attachments 的全工作区 GROUP BY 子查询
+            main_mail_sqls = [
+                s for s in executed_sql if "FROM mail_messages" in s and "LIMIT" in s
+            ]
+            assert len(main_mail_sqls) == 1
+            assert "FROM attachments" not in main_mail_sqls[0]
+            assert "GROUP BY" not in main_mail_sqls[0]
+            # 应有且仅有一次按当前页 message_id IN (...) 限定的附件分组查询
+            att_agg_sqls = [
+                s
+                for s in executed_sql
+                if "FROM attachments" in s and "GROUP BY" in s
+            ]
+            assert len(att_agg_sqls) == 1
+            assert "attachments.message_id IN" in att_agg_sqls[0]
+            assert "attachments.workspace_id =" in att_agg_sqls[0]
+
+            # 第 2 页与第 3 页
+            page2 = list_mail_messages(db, workspace_id=ws_id, page=2, page_size=2)
+            assert [(it.id, it.attachment_count) for it in page2.items] == (
+                expected_order_and_counts[2:4]
+            )
+
+            page3 = list_mail_messages(db, workspace_id=ws_id, page=3, page_size=2)
+            assert [(it.id, it.attachment_count) for it in page3.items] == (
+                expected_order_and_counts[4:6]
+            )
+
+            # 空页（page=4）：items 为空且完全不发起附件聚合查询
+            executed_sql.clear()
+            page_empty = list_mail_messages(
+                db, workspace_id=ws_id, page=4, page_size=2
+            )
+            assert page_empty.total == 6
+            assert page_empty.items == []
+            assert not any("FROM attachments" in s for s in executed_sql)
+
+            # Workspace B 只看到自身 1 封邮件与 4 个附件，不混入 Workspace A 数据
+            page_other = list_mail_messages(
+                db, workspace_id=ws_other_id, page=1, page_size=10
+            )
+            assert page_other.total == 1
+            assert [(it.id, it.attachment_count) for it in page_other.items] == [
+                (other_msg_id, 4)
+            ]
+        finally:
+            event.remove(engine, "before_cursor_execute", _capture_sql)

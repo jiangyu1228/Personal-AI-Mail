@@ -13,6 +13,7 @@ from app.models.mail import (
     MailFolder,
     MailMessage,
     MailThread,
+    StorageCleanupTask,
 )
 from app.models.sync import SyncRun, SyncState
 
@@ -28,6 +29,7 @@ __all__ = [
     "MailMessage",
     "MailDeletionTombstone",
     "Attachment",
+    "StorageCleanupTask",
     "SyncState",
     "SyncRun",
     "AIFilterRule",

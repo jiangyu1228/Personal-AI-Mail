@@ -144,16 +144,6 @@ def list_mail_messages(
     )
     total = int(db.scalar(count_stmt) or 0)
 
-    att_count_subq = (
-        select(
-            Attachment.message_id,
-            func.count(Attachment.id).label("att_count"),
-        )
-        .where(Attachment.workspace_id == workspace_id)
-        .group_by(Attachment.message_id)
-        .subquery()
-    )
-
     order_clauses = (
         (MailMessage.received_at.asc(), MailMessage.created_at.asc())
         if sort_by == "received_at_asc"
@@ -161,12 +151,7 @@ def list_mail_messages(
     )
 
     stmt = (
-        select(
-            MailMessage,
-            func.coalesce(att_count_subq.c.att_count, 0),
-            AIAnalysis,
-        )
-        .outerjoin(att_count_subq, att_count_subq.c.message_id == MailMessage.id)
+        select(MailMessage, AIAnalysis)
         .outerjoin(AIAnalysis, ai_join_cond)
         .where(*filters)
         .order_by(*order_clauses)
@@ -175,8 +160,24 @@ def list_mail_messages(
     )
 
     rows = db.execute(stmt).all()
+
+    # 仅对当前页命中的邮件执行一次按 workspace_id 与 message_id IN 限定的附件聚合查询，
+    # 避免在大邮件量场景下对全工作区 attachments 表做全量 GROUP BY。
+    att_counts: dict[uuid.UUID, int] = {}
+    if rows:
+        page_msg_ids = [msg.id for msg, _ in rows]
+        att_rows = db.execute(
+            select(Attachment.message_id, func.count(Attachment.id))
+            .where(
+                Attachment.workspace_id == workspace_id,
+                Attachment.message_id.in_(page_msg_ids),
+            )
+            .group_by(Attachment.message_id)
+        ).all()
+        att_counts = {msg_id: int(cnt or 0) for msg_id, cnt in att_rows}
+
     items: list[MailMessageListItemOut] = []
-    for msg, att_count, ai in rows:
+    for msg, ai in rows:
         items.append(
             MailMessageListItemOut(
                 id=msg.id,
@@ -189,7 +190,7 @@ def list_mail_messages(
                 received_at=msg.received_at,
                 is_read=msg.is_read,
                 is_starred=msg.is_starred,
-                attachment_count=int(att_count or 0),
+                attachment_count=att_counts.get(msg.id, 0),
                 ai_category=ai.category if ai is not None else None,
                 ai_summary=ai.summary if ai is not None else None,
                 ai_status=ai.status if ai is not None else None,

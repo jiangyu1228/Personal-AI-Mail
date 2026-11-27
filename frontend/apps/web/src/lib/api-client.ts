@@ -164,9 +164,41 @@ export interface ReplyDraftResult {
 export type ApprovalStatus =
   | "pending"
   | "approved"
+  | "needs_reconciliation"
   | "rejected"
   | "executed"
   | "failed";
+
+export type ReconcileResolution = "mark_executed" | "mark_failed";
+
+export interface ApprovalCompletedRemoteBatch {
+  account_id: string;
+  folder_remote_id: string;
+  uid_validity: number;
+  uids: number[];
+  moved_count: number;
+}
+
+export interface ApprovalExecutionInfo {
+  attempt?: number;
+  stage?:
+    | "claimed"
+    | "remote_io_started"
+    | "remote_partial"
+    | "local_cleanup"
+    | "completed"
+    | "failed"
+    | string;
+  started_at?: string;
+  completed_remote_batches?: ApprovalCompletedRemoteBatch[];
+}
+
+export interface ApprovalReconcileFields {
+  execution?: ApprovalExecutionInfo;
+  reconciled_at?: string | null;
+  reconcile_resolution?: ReconcileResolution | string | null;
+  reconcile_note?: string | null;
+}
 
 export interface SendMailApprovalPayload {
   account_id?: string;
@@ -199,11 +231,13 @@ export interface DeleteMailApprovalPayload {
   deleted_count?: number;
   remote_trashed_count?: number;
   purged_files_count?: number;
+  pending_purge_files_count?: number;
   error_code?: string | null;
 }
 
 export type ApprovalPayload = SendMailApprovalPayload &
-  DeleteMailApprovalPayload;
+  DeleteMailApprovalPayload &
+  ApprovalReconcileFields;
 
 export interface ApprovalItem {
   id: string;
@@ -759,6 +793,23 @@ export function createApiClient(options?: {
     rejectApproval(approvalId: string): Promise<ApprovalItem> {
       return requestJson<ApprovalItem>(`/approvals/${approvalId}/reject`, {
         method: "POST",
+      });
+    },
+
+    reconcileApproval(
+      approvalId: string,
+      payload: {
+        resolution: ReconcileResolution;
+        note?: string | null;
+      }
+    ): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>(`/approvals/${approvalId}/reconcile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          resolution: payload.resolution,
+          note: payload.note?.trim() || undefined,
+        }),
       });
     },
   };

@@ -5,6 +5,10 @@ from sqlalchemy import select, update
 
 from app.ai.dependencies import build_default_llm_client
 from app.ai.service import analyze_messages_batch
+from app.approvals.service import (
+    recover_stalled_approvals,
+    retry_pending_storage_cleanups,
+)
 from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.models.identity import EmailAccount, utc_now
@@ -23,7 +27,7 @@ class SyncSchedulerManager:
         self._scheduler: BackgroundScheduler | None = None
 
     def recover_interrupted_runs(self) -> None:
-        """应用启动时清理上次异常退出遗留的 pending/running 同步记录。"""
+        """应用启动时清理上次异常退出遗留的 pending/running 同步记录与卡死的审批单。"""
         session_factory = get_session_factory()
         with session_factory() as db:
             db.execute(
@@ -36,12 +40,42 @@ class SyncSchedulerManager:
                 )
             )
             db.commit()
+        recover_stalled_approvals(session_factory, stale_after_seconds=0)
 
     def poll_connected_accounts(self) -> None:
-        """轮询所有处于 connected 状态的邮箱账号执行增量/断点续传同步。"""
+        """轮询所有处于 connected 状态的邮箱账号执行增量/断点续传同步，并巡检超时审批单与待清理磁盘队列。"""
         settings = get_settings()
         session_factory = get_session_factory()
         storage = get_storage()
+
+        try:
+            recover_stalled_approvals(session_factory, stale_after_seconds=300)
+        except Exception as exc:
+            logger.warning(
+                "Scheduled approval stall recovery failed err=%s",
+                type(exc).__name__,
+            )
+
+        try:
+            cleanup_summary = retry_pending_storage_cleanups(
+                session_factory, storage=storage
+            )
+            if (
+                cleanup_summary["completed"]
+                or cleanup_summary["skipped_referenced"]
+                or cleanup_summary["failed"]
+            ):
+                logger.info(
+                    "Scheduled storage cleanup retry completed=%d skipped_referenced=%d failed=%d",
+                    cleanup_summary["completed"],
+                    cleanup_summary["skipped_referenced"],
+                    cleanup_summary["failed"],
+                )
+        except Exception as exc:
+            logger.warning(
+                "Scheduled storage cleanup retry failed err=%s",
+                type(exc).__name__,
+            )
 
         with session_factory() as db:
             accounts = list(

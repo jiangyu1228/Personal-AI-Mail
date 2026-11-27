@@ -5,6 +5,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.accounts.schemas import BindImapAccountRequest
+from app.ai.service import ensure_default_filter_rules_initialized
 from app.core.exceptions import AppError, NotFoundError
 from app.core.security import encrypt_secret
 from app.models.identity import AccountCredential, EmailAccount, utc_now
@@ -115,6 +116,11 @@ def bind_qq_imap_account(
             )
         else:
             existing.name = folder_info.name
+
+    if payload.ai_enabled:
+        ensure_default_filter_rules_initialized(
+            db, workspace_id=workspace_id, commit=False
+        )
 
     db.commit()
     db.refresh(account)

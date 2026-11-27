@@ -21,12 +21,14 @@ from app.models.mail import (
     MailThread,
 )
 from app.models.sync import SyncRun, SyncState
-from app.providers.base import FetchedRawMessage, FolderStatus
+from app.providers.base import FetchBatchResult, FetchedRawMessage, FolderStatus
 from app.providers.factory import MailProviderBuilder
 from app.storage.base import StorageBackend
 from app.storage.dependencies import get_workspace_storage_lock
 
 logger = logging.getLogger("app.sync")
+
+MAX_MISSING_UID_RETRIES = 3
 
 _locks_guard = threading.Lock()
 _account_locks: dict[uuid.UUID, threading.Lock] = {}
@@ -298,6 +300,7 @@ def execute_sync_run(
                 resume_uids: list[int] = [
                     int(u) for u in existing_resume.get("remaining_uids", [])
                 ]
+                retry_counts: dict[str, int] = {}
 
                 if (
                     not validity_changed
@@ -305,16 +308,86 @@ def execute_sync_run(
                     and resume_uids
                     and requested_mode != "initial"
                 ):
-                    saved_mode = str(existing_resume.get("mode") or "initial")
-                    folder_mode = (
-                        saved_mode
-                        if saved_mode in {"initial", "incremental", "reconcile"}
-                        else "initial"
-                    )
-                    pending_uids = resume_uids
-                    target_uid_next = int(
+                    saved_target_uid_next = int(
                         existing_resume.get("target_uid_next", folder_status.uid_next)
                     )
+                    raw_retry_counts = existing_resume.get("retry_counts")
+                    if isinstance(raw_retry_counts, dict):
+                        for raw_uid, raw_cnt in raw_retry_counts.items():
+                            try:
+                                parsed_cnt = int(raw_cnt)
+                                if parsed_cnt > 0:
+                                    retry_counts[str(int(raw_uid))] = parsed_cnt
+                            except (TypeError, ValueError):
+                                continue
+
+                    # 防队头阻塞：当存在延后重试的滞留 UID 时，仍须合并显式对账或新到达（>= saved_target_uid_next）邮件并优先拉取
+                    resume_uid_set = set(resume_uids)
+                    if requested_mode == "reconcile":
+                        folder_mode = "reconcile"
+                        recent_uids = provider.search_uids_since(
+                            target.remote_id, cutoff_date
+                        )
+                        candidate_keys = {
+                            u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
+                            for u in recent_uids
+                        }
+                        known_keys = _load_known_remote_keys(
+                            session_factory,
+                            account_id=account_id,
+                            candidate_keys=list(candidate_keys.values()),
+                        )
+                        reconcile_new_uids = sorted(
+                            (
+                                u
+                                for u, k in candidate_keys.items()
+                                if k not in known_keys and u not in resume_uid_set
+                            ),
+                            reverse=True,
+                        )
+                        pending_uids = list(
+                            dict.fromkeys([*reconcile_new_uids, *resume_uids])
+                        )
+                        target_uid_next = max(
+                            folder_status.uid_next,
+                            saved_target_uid_next,
+                            existing_uid_next or 1,
+                            (max(recent_uids) + 1) if recent_uids else 1,
+                        )
+                    else:
+                        saved_mode = str(existing_resume.get("mode") or "initial")
+                        folder_mode = (
+                            saved_mode
+                            if saved_mode in {"initial", "incremental", "reconcile"}
+                            else "initial"
+                        )
+                        if folder_status.uid_next > saved_target_uid_next:
+                            min_new_uid = max(1, saved_target_uid_next)
+                            new_arrived_uids = provider.search_uids_after(
+                                target.remote_id, min_new_uid
+                            )
+                            new_uids_desc = sorted(
+                                (
+                                    int(u)
+                                    for u in new_arrived_uids
+                                    if int(u) >= min_new_uid
+                                    and int(u) not in resume_uid_set
+                                ),
+                                reverse=True,
+                            )
+                            pending_uids = list(
+                                dict.fromkeys([*new_uids_desc, *resume_uids])
+                            )
+                            target_uid_next = max(
+                                folder_status.uid_next,
+                                saved_target_uid_next,
+                                (max(new_uids_desc) + 1)
+                                if new_uids_desc
+                                else saved_target_uid_next,
+                            )
+                        else:
+                            pending_uids = list(dict.fromkeys(resume_uids))
+                            target_uid_next = saved_target_uid_next
                 elif (
                     requested_mode == "initial"
                     or existing_validity is None
@@ -397,11 +470,22 @@ def execute_sync_run(
                         db.add(sync_state)
 
                     sync_state.uid_validity = folder_status.uid_validity
+                    if validity_changed:
+                        sync_state.uid_next = None
                     if pending_uids:
+                        if sync_state.uid_next is not None:
+                            sync_state.uid_next = min(
+                                sync_state.uid_next, min(pending_uids)
+                            )
                         sync_state.resume_state = {
                             "mode": folder_mode,
                             "remaining_uids": pending_uids,
                             "target_uid_next": target_uid_next,
+                            "retry_counts": {
+                                k: v
+                                for k, v in retry_counts.items()
+                                if int(k) in pending_uids
+                            },
                         }
                     else:
                         sync_state.uid_next = target_uid_next
@@ -418,6 +502,8 @@ def execute_sync_run(
                     db.commit()
 
                 # 分批拉取并逐批短事务落库（先按已知记录与墓碑预过滤，绝不将已永久删除文件写回磁盘）
+                # 本轮出现的不完整或暂缺 UID 仅收集入 deferred_uids 留待下次触发重试，不在单次循环内热自旋
+                deferred_uids: list[int] = []
                 offset = 0
                 while offset < len(pending_uids):
                     batch_uids = pending_uids[offset : offset + safe_batch_size]
@@ -430,18 +516,85 @@ def execute_sync_run(
                         account_id=account_id,
                         candidate_keys=list(batch_key_map.values()),
                     )
+                    for u in batch_uids:
+                        if batch_key_map[u] in pre_known:
+                            retry_counts.pop(str(int(u)), None)
                     uids_to_fetch = [
                         u for u in batch_uids if batch_key_map[u] not in pre_known
                     ]
 
-                    fetched_batch: list[FetchedRawMessage] = (
-                        provider.fetch_messages_peek(target.remote_id, uids_to_fetch)
+                    batch_result: FetchBatchResult = (
+                        provider.fetch_messages_peek_detailed(
+                            target.remote_id, uids_to_fetch
+                        )
                         if uids_to_fetch
-                        else []
+                        else FetchBatchResult(messages=[])
                     )
 
+                    returned_uid_set = {int(item.uid) for item in batch_result.messages}
+                    incomplete_uid_list = list(
+                        dict.fromkeys(
+                            int(u)
+                            for u in batch_result.incomplete_uids
+                            if int(u) not in returned_uid_set
+                        )
+                    )
+                    incomplete_uid_set = set(incomplete_uid_list)
+                    missing_uid_list = list(
+                        dict.fromkeys(
+                            [
+                                *(
+                                    int(u)
+                                    for u in batch_result.missing_uids
+                                    if int(u) not in returned_uid_set
+                                    and int(u) not in incomplete_uid_set
+                                ),
+                                *(
+                                    int(u)
+                                    for u in uids_to_fetch
+                                    if int(u) not in returned_uid_set
+                                    and int(u) not in incomplete_uid_set
+                                ),
+                            ]
+                        )
+                    )
+
+                    for inc_uid in incomplete_uid_list:
+                        logger.warning(
+                            "Sync retaining incomplete fetch response account_id=%s folder=%s uid=%d",
+                            account_id,
+                            target.remote_id,
+                            inc_uid,
+                        )
+                        deferred_uids.append(inc_uid)
+
+                    for miss_uid in missing_uid_list:
+                        uid_key = str(miss_uid)
+                        attempts = retry_counts.get(uid_key, 0) + 1
+                        if attempts < MAX_MISSING_UID_RETRIES:
+                            retry_counts[uid_key] = attempts
+                            deferred_uids.append(miss_uid)
+                            logger.info(
+                                "Sync retaining missing uid=%d account_id=%s folder=%s attempt=%d/%d",
+                                miss_uid,
+                                account_id,
+                                target.remote_id,
+                                attempts,
+                                MAX_MISSING_UID_RETRIES,
+                            )
+                        else:
+                            retry_counts.pop(uid_key, None)
+                            logger.warning(
+                                "Sync dropping permanently missing uid=%d account_id=%s folder=%s after %d attempts",
+                                miss_uid,
+                                account_id,
+                                target.remote_id,
+                                attempts,
+                            )
+
                     prepared_items: list[_PreparedItem] = []
-                    for item in fetched_batch:
+                    for item in batch_result.messages:
+                        retry_counts.pop(str(int(item.uid)), None)
                         parsed = parse_raw_email(
                             item.raw_bytes, fallback_received_at=item.internal_date
                         )
@@ -469,6 +622,9 @@ def execute_sync_run(
                         )
 
                     remaining_after_batch = pending_uids[offset + len(batch_uids) :]
+                    remaining_uids_for_state = list(
+                        dict.fromkeys([*deferred_uids, *remaining_after_batch])
+                    )
 
                     # 使用按工作区隔离的存储协调锁，保证共享附件写盘与 DB 引用落库相对并发删盘原子一致
                     with get_workspace_storage_lock(workspace_id):
@@ -592,11 +748,21 @@ def execute_sync_run(
                                 )
                             )
                             if sync_state is not None:
-                                if remaining_after_batch:
+                                if remaining_uids_for_state:
+                                    if sync_state.uid_next is not None:
+                                        sync_state.uid_next = min(
+                                            sync_state.uid_next,
+                                            min(remaining_uids_for_state),
+                                        )
                                     sync_state.resume_state = {
                                         "mode": folder_mode,
-                                        "remaining_uids": remaining_after_batch,
+                                        "remaining_uids": remaining_uids_for_state,
                                         "target_uid_next": target_uid_next,
+                                        "retry_counts": {
+                                            k: v
+                                            for k, v in retry_counts.items()
+                                            if int(k) in remaining_uids_for_state
+                                        },
                                     }
                                 else:
                                     sync_state.uid_next = target_uid_next

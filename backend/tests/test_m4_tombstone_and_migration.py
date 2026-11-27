@@ -4,6 +4,8 @@ from email.mime.text import MIMEText
 from pathlib import Path
 import uuid
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
@@ -298,3 +300,113 @@ def test_storage_delete_is_idempotent_and_blocks_traversal(tmp_path: Path) -> No
 
     with pytest.raises(ValueError):
         storage.delete("../outside.txt")
+
+
+def test_all_alembic_revisions_fit_default_varchar32() -> None:
+    """校验全部 Alembic 迁移脚本的 revision 与 down_revision 长度均不超过默认的 VARCHAR(32) 上限。"""
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    cfg.set_main_option("path_separator", "os")
+    script_dir = ScriptDirectory.from_config(cfg)
+
+    scripts = list(script_dir.walk_revisions())
+    assert scripts, "未扫描到任何 Alembic 迁移脚本"
+
+    for script in scripts:
+        assert len(script.revision) <= 32, (
+            f"迁移脚本 {script.path} 的 revision {script.revision!r} "
+            f"长度为 {len(script.revision)}，超过 alembic_version.version_num 默认 VARCHAR(32) 限制"
+        )
+        down_rev = script.down_revision
+        if isinstance(down_rev, str):
+            assert len(down_rev) <= 32, (
+                f"迁移脚本 {script.path} 的 down_revision {down_rev!r} "
+                f"长度为 {len(down_rev)}，超过 VARCHAR(32) 限制"
+            )
+        elif isinstance(down_rev, tuple):
+            for item in down_rev:
+                assert len(item) <= 32, (
+                    f"迁移脚本 {script.path} 的 down_revision 项 {item!r} "
+                    f"长度为 {len(item)}，超过 VARCHAR(32) 限制"
+                )
+
+
+def test_migration_0003_backfills_initialized_flag_for_workspaces_with_existing_rules() -> None:
+    """验证 0003 迁移升级时将已有 ai_filter_rules 记录的工作区回填为已初始化，空规则工作区保持 False。"""
+    import importlib.util
+
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    import sqlalchemy as sa
+
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "0003_ai_rule_init_flag.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_0003", mig_path)
+    assert spec is not None and spec.loader is not None
+    mig_0003 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig_0003)
+
+    engine = create_engine("sqlite://")
+    meta = sa.MetaData()
+    workspaces_pre = sa.Table(
+        "workspaces",
+        meta,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("name", sa.String(120), nullable=False),
+        sa.Column("slug", sa.String(120), nullable=False),
+    )
+    rules_pre = sa.Table(
+        "ai_filter_rules",
+        meta,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("workspace_id", sa.Uuid(), nullable=False),
+        sa.Column("rule_type", sa.String(32), nullable=False),
+        sa.Column("pattern", sa.String(255), nullable=False),
+    )
+    meta.create_all(engine)
+
+    ws_custom_id = uuid.uuid4()
+    ws_empty_id = uuid.uuid4()
+
+    with engine.begin() as conn:
+        conn.execute(
+            sa.insert(workspaces_pre),
+            [
+                {"id": ws_custom_id, "name": "CustomWS", "slug": "custom-ws"},
+                {"id": ws_empty_id, "name": "EmptyWS", "slug": "empty-ws"},
+            ],
+        )
+        conn.execute(
+            sa.insert(rules_pre),
+            [
+                {
+                    "id": uuid.uuid4(),
+                    "workspace_id": ws_custom_id,
+                    "rule_type": "keyword_block",
+                    "pattern": "机密",
+                }
+            ],
+        )
+
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mig_0003.upgrade()
+
+        workspaces_post = sa.table(
+            "workspaces",
+            sa.column("id", sa.Uuid()),
+            sa.column("default_ai_rules_initialized", sa.Boolean()),
+        )
+        rows = {
+            row.id: bool(row.default_ai_rules_initialized)
+            for row in conn.execute(sa.select(workspaces_post))
+        }
+
+    assert rows[ws_custom_id] is True
+    assert rows[ws_empty_id] is False
+

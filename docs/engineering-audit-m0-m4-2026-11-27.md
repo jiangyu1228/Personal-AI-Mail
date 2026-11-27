@@ -97,3 +97,7 @@ IMAP 返回某个 UID 却缺少可用正文时，Provider 会跳过该邮件。�
 
 - 分阶段整改实施计划（含 TDD 测试用例、接口契约与真实 PostgreSQL 17 验收项）已制定于：[M0–M4 审计整改实施计划](./superpowers/plans/2026-11-27-m0-m4-audit-remediation.md)。
 - 建议以 **Phase A（P0 + P1，Task 1–7）全部完成并通过真实 PostgreSQL 17 迁移验收** 作为进入 M5 开发的准入门槛；**Phase B（P2，Task 8–10）** 紧随其后或在 M5 前置窗口完成。
+
+## 整改完成状态（2026-11-27）
+
+- 本报告全部 11 项审计发现及复核补充的 7 项边界约束（Phase A Task 1–7 + Phase B Task 8–10，含终审阶段 `StorageCleanupTask` 原子 Outbox 预写与工作区默认规则原子 CAS 加固）均已在分支 `fix/m0-m4-audit-remediation` 完成实施并通过自动化测试、离线迁移校验、独立 PostgreSQL 17.12 在线迁移（`0001 -> 0004`）与 20,000 封合成邮件检索基准验证；真实外网 QQ IMAP/SMTP/LLM 联调与手工浏览器交互验收仍待实网凭据环境执行。

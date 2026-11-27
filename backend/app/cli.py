@@ -5,6 +5,7 @@ import sys
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai.service import ensure_default_filter_rules_initialized
 from app.core.database import get_session_factory
 from app.core.security import hash_password
 from app.models.identity import User, Workspace, WorkspaceMember
@@ -22,7 +23,7 @@ def init_owner(
     full_name: str = "Owner",
     workspace_name: str = "Personal",
 ) -> tuple[User, Workspace, bool]:
-    """Create initial owner user and default workspace if not already present."""
+    """初始化系统管理员与默认工作区；新建工作区时同步一次性灌入默认 AI 敏感拦截规则。"""
     existing_user = db.scalar(select(User).where(User.email == email))
     if existing_user is not None:
         membership = db.scalar(
@@ -38,7 +39,11 @@ def init_owner(
                     workspace_id=workspace.id, user_id=existing_user.id, role="owner"
                 )
             )
+            ensure_default_filter_rules_initialized(
+                db, workspace_id=workspace.id, commit=False
+            )
             db.commit()
+            db.refresh(workspace)
         return existing_user, workspace, False
 
     user = User(
@@ -63,6 +68,9 @@ def init_owner(
     db.flush()
 
     db.add(WorkspaceMember(workspace_id=workspace.id, user_id=user.id, role="owner"))
+    ensure_default_filter_rules_initialized(
+        db, workspace_id=workspace.id, commit=False
+    )
     db.commit()
     db.refresh(user)
     db.refresh(workspace)

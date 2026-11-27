@@ -280,3 +280,105 @@ def test_draft_reply_endpoint_respects_local_filter_gate_and_missing_key(draft_e
     assert r_disabled.status_code == 403
     assert r_disabled.json()["error"]["code"] == "account_ai_disabled"
     assert len(spy_llm.draft_calls) == 1
+
+
+def test_draft_reply_rejects_trashed_message(draft_env):
+    """安全红线：对回收站邮件调用回复拟稿接口必须返回 409 message_in_trash 且不调用云端 LLM。"""
+    client, SF, spy_llm, ws_id, acc_id = draft_env
+    tok = client.post(
+        "/auth/token",
+        data={"username": "owner@example.com", "password": "StrongPass123!"},
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    with SF() as db:
+        trashed_msg = MailMessage(
+            workspace_id=ws_id,
+            account_id=acc_id,
+            remote_key="INBOX:1:599",
+            subject="回收站中的合作咨询",
+            sender="client@company.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="请问下周方便沟通合作细节吗？",
+            raw_mime_storage_key="raw/599.eml.zst",
+            received_at=datetime(2026, 11, 26, 10, 0, tzinfo=UTC),
+            deleted_at=datetime(2026, 11, 26, 10, 30, tzinfo=UTC),
+            deleted_reason="user_trash",
+            content_hash=uuid.uuid4().hex,
+        )
+        db.add(trashed_msg)
+        db.commit()
+        trashed_id = trashed_msg.id
+
+    resp = client.post(
+        f"/ai/messages/{trashed_id}/draft-reply",
+        headers=headers,
+        json={"instruction": "礼貌回复"},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["error"]["code"] == "message_in_trash"
+    assert len(spy_llm.draft_calls) == 0
+
+
+def test_draft_reply_auto_seeds_default_rules_for_legacy_uninitialized_workspace(
+    draft_env,
+):
+    """回归验证：存量 M0-M4 未初始化规则工作区直接调用拟稿时自动补灌默认规则并拦截敏感邮件。"""
+    from app.ai.service import generate_message_reply_draft, list_filter_rules
+    from app.core.exceptions import AppError
+
+    _, SF, spy_llm, _, _ = draft_env
+
+    with SF() as db:
+        legacy_ws = Workspace(name="LegacyDraft", slug="legacy-draft")
+        db.add(legacy_ws)
+        db.flush()
+        legacy_acc = EmailAccount(
+            workspace_id=legacy_ws.id,
+            provider="imap_qq",
+            email_address="legacy_draft@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=True,
+        )
+        db.add(legacy_acc)
+        db.flush()
+        otp_msg = MailMessage(
+            workspace_id=legacy_ws.id,
+            account_id=legacy_acc.id,
+            remote_key="INBOX:1:699",
+            subject="安全动态密码通知",
+            sender="security@bank.com",
+            to_recipients=["legacy_draft@qq.com"],
+            cc_recipients=[],
+            body_text="您的动态密码为 667788，请勿泄露。",
+            raw_mime_storage_key="raw/699.eml.zst",
+            received_at=datetime(2026, 11, 26, 11, 0, tzinfo=UTC),
+            content_hash=uuid.uuid4().hex,
+        )
+        db.add(otp_msg)
+        db.commit()
+        assert legacy_ws.default_ai_rules_initialized is False
+        legacy_ws_id = legacy_ws.id
+        otp_msg_id = otp_msg.id
+
+    with pytest.raises(AppError) as exc_info:
+        generate_message_reply_draft(
+            SF,
+            workspace_id=legacy_ws_id,
+            message_id=otp_msg_id,
+            llm_client=spy_llm,
+            instruction="回复收到",
+        )
+    assert exc_info.value.code == "draft_blocked_by_rule"
+    assert exc_info.value.status_code == 403
+    assert len(spy_llm.draft_calls) == 0
+
+    with SF() as db:
+        ws_after = db.get(Workspace, legacy_ws_id)
+        assert ws_after is not None
+        assert ws_after.default_ai_rules_initialized is True
+        assert len(list_filter_rules(db, workspace_id=legacy_ws_id)) == 4
+
+
