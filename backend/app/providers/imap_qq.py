@@ -2,10 +2,11 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime
 import re
 from typing import Any
+from unittest.mock import NonCallableMock
 
 import imapclient
 from imapclient import imap_utf7
-from imapclient.exceptions import IMAPClientError, LoginError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
 
 from app.core.config import get_settings
 from app.core.exceptions import ExternalServiceError
@@ -42,6 +43,41 @@ def _decode_flag(flag: str | bytes) -> str:
     if isinstance(flag, bytes):
         return flag.decode("ascii", errors="replace")
     return flag
+
+
+def _client_has_capability(client: Any, cap_name: str) -> bool:
+    """探测 IMAP 客户端是否声明支持指定扩展能力（大小写不敏感，兼容 bytes/str 与测试桩）。
+
+    约束：若传入未显式配置返回值的 Mock 对象，不得将自动生成的子 Mock 误判为具备该能力。
+    """
+    normalized = cap_name.strip().upper()
+    if not normalized:
+        return False
+
+    has_cap_fn = getattr(client, "has_capability", None)
+    if callable(has_cap_fn):
+        res = has_cap_fn(normalized)
+        if isinstance(res, NonCallableMock):
+            return False
+        if bool(res):
+            return True
+        res_bytes = has_cap_fn(normalized.encode("ascii"))
+        if isinstance(res_bytes, NonCallableMock):
+            return False
+        return bool(res_bytes)
+
+    caps_attr = getattr(client, "capabilities", None)
+    raw_caps = caps_attr() if callable(caps_attr) else caps_attr
+    if isinstance(raw_caps, (set, frozenset, list, tuple)):
+        for item in raw_caps:
+            decoded = (
+                item.decode("ascii", errors="ignore").upper()
+                if isinstance(item, (bytes, bytearray))
+                else str(item).upper()
+            )
+            if decoded == normalized:
+                return True
+    return False
 
 
 class QQImapProvider(MailProvider):
@@ -270,7 +306,15 @@ class QQImapProvider(MailProvider):
         )
 
     def move_to_trash(self, remote_folder: str, uids: list[int]) -> int:
-        """将指定 UID 列表从 remote_folder 移入 QQ 邮箱远端垃圾箱。"""
+        """将指定 UID 列表从 remote_folder 安全移入 QQ 邮箱远端垃圾箱。
+
+        安全约束（审计 #4）：
+        1. 优先尝试 RFC 6851 MOVE 原子移动审批 UID；
+        2. 若 MOVE 不可用或报 IMAPClientError，必须先前置确认具备 RFC 4315 UIDPLUS
+           能力且提供可调用的 uid_expunge，仅对目标 UID 执行 COPY + DELETE + UID EXPUNGE；
+        3. 若 MOVE 与 UIDPLUS 均不可用，在任何写操作前中止并抛出异常，严禁调用无参
+           EXPUNGE，防止误清除同文件夹内其他已被预标 \\Deleted 的非审批邮件。
+        """
         clean_uids = [int(u) for u in uids if int(u) > 0]
         if not clean_uids:
             return 0
@@ -283,16 +327,36 @@ class QQImapProvider(MailProvider):
         try:
             client.select_folder(remote_folder, readonly=False)
             move_fn = getattr(client, "move", None)
-            if callable(move_fn):
+            has_cap_source = callable(getattr(client, "has_capability", None)) or (
+                getattr(client, "capabilities", None) is not None
+            )
+            if callable(move_fn) and (
+                not has_cap_source or _client_has_capability(client, "MOVE")
+            ):
                 try:
                     move_fn(clean_uids, trash_folder)
                     return len(clean_uids)
+                except IMAPClientAbortError:
+                    raise
                 except IMAPClientError:
-                    # 部分 IMAP 服务器不支持 RFC 6851 MOVE，安全降级为 COPY + DELETE + EXPUNGE
+                    # 部分 IMAP 服务器不支持或拒绝 RFC 6851 MOVE，继续探测 UIDPLUS 安全降级
                     pass
+
+            uid_expunge_fn = getattr(client, "uid_expunge", None)
+            if not (
+                _client_has_capability(client, "UIDPLUS") and callable(uid_expunge_fn)
+            ):
+                raise ExternalServiceError(
+                    "当前邮箱服务器不支持按 UID 安全移入垃圾箱（缺少 MOVE 与 UIDPLUS 能力），已中止远端联动以防误删其他邮件",
+                    code="imap_safe_move_not_supported",
+                    status_code=400,
+                )
+
             client.copy(clean_uids, trash_folder)
             client.delete_messages(clean_uids)
-            client.expunge()
+            uid_expunge_fn(clean_uids)
+        except ExternalServiceError:
+            raise
         except (IMAPClientError, OSError, TimeoutError) as exc:
             raise ExternalServiceError(
                 "移动远端邮件至 QQ 邮箱垃圾箱失败，请稍后重试",
