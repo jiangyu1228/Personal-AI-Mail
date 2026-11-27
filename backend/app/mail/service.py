@@ -1,22 +1,31 @@
+from datetime import UTC, datetime
 import hashlib
 import re
 import uuid
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, exists, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppError, NotFoundError
 from app.mail.schemas import (
+    AccountMailStatOut,
     AttachmentOut,
+    BatchMailActionOut,
+    BatchMailActionRequest,
     MailMessageDetailOut,
     MailMessageListItemOut,
     MailMessagePageOut,
+    MailSearchScope,
+    MailSortBy,
+    MailStatsOut,
     UpdateMailFlagsRequest,
 )
 from app.models.ai_approval import AIAnalysis
-from app.models.identity import EmailAccount
+from app.models.identity import EmailAccount, utc_now
 from app.models.mail import Attachment, MailFolder, MailMessage
 from app.storage.base import StorageBackend
+
+_MAX_SEARCH_TERMS = 5
 
 
 def _make_snippet(body_text: str, max_len: int = 140) -> str:
@@ -31,6 +40,37 @@ def _escape_like_pattern(raw: str) -> str:
     return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _split_search_terms(raw: str, max_terms: int = _MAX_SEARCH_TERMS) -> list[str]:
+    """按空白拆分为最多 max_terms 个检索词，避免超长输入放大查询。"""
+    parts = [token for token in raw.strip().split() if token]
+    return parts[:max_terms]
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _build_term_filter(term: str, search_scope: MailSearchScope):
+    escaped = _escape_like_pattern(term)
+    kw = f"%{escaped}%"
+    if search_scope == "subject":
+        return MailMessage.subject.ilike(kw, escape="\\")
+    if search_scope == "sender":
+        return MailMessage.sender.ilike(kw, escape="\\")
+    if search_scope == "body":
+        return MailMessage.body_text.ilike(kw, escape="\\")
+    if search_scope == "ai":
+        return AIAnalysis.summary.ilike(kw, escape="\\")
+    return or_(
+        MailMessage.subject.ilike(kw, escape="\\"),
+        MailMessage.sender.ilike(kw, escape="\\"),
+        MailMessage.body_text.ilike(kw, escape="\\"),
+        AIAnalysis.summary.ilike(kw, escape="\\"),
+    )
+
+
 def list_mail_messages(
     db: Session,
     *,
@@ -42,14 +82,27 @@ def list_mail_messages(
     ai_category: str | None = None,
     ai_status: str | None = None,
     query: str | None = None,
+    only_deleted: bool = False,
+    include_deleted: bool = False,
+    sender: str | None = None,
+    has_attachment: bool | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    search_scope: MailSearchScope = "all",
+    sort_by: MailSortBy = "received_at_desc",
     page: int = 1,
     page_size: int = 20,
 ) -> MailMessagePageOut:
-    """分页查询工作区内的邮件列表，严格落实 workspace_id 数据隔离。"""
+    """分页查询工作区内的邮件列表，严格落实 workspace_id 数据隔离与软删除过滤。"""
     safe_page = max(1, page)
     safe_size = max(1, min(page_size, 100))
 
     filters = [MailMessage.workspace_id == workspace_id]
+    if only_deleted:
+        filters.append(MailMessage.deleted_at.is_not(None))
+    elif not include_deleted:
+        filters.append(MailMessage.deleted_at.is_(None))
+
     if account_id is not None:
         filters.append(MailMessage.account_id == account_id)
     if folder_id is not None:
@@ -62,52 +115,69 @@ def list_mail_messages(
         filters.append(AIAnalysis.category == ai_category.strip())
     if ai_status and ai_status.strip():
         filters.append(AIAnalysis.status == ai_status.strip())
-    if query and query.strip():
-        escaped = _escape_like_pattern(query.strip())
-        kw = f"%{escaped}%"
-        filters.append(
-            or_(
-                MailMessage.subject.ilike(kw, escape="\\"),
-                MailMessage.sender.ilike(kw, escape="\\"),
-                MailMessage.body_text.ilike(kw, escape="\\"),
+    if sender and sender.strip():
+        sender_kw = f"%{_escape_like_pattern(sender.strip())}%"
+        filters.append(MailMessage.sender.ilike(sender_kw, escape="\\"))
+    if has_attachment is not None:
+        att_exists = exists(
+            select(Attachment.id).where(
+                Attachment.message_id == MailMessage.id,
+                Attachment.workspace_id == workspace_id,
             )
         )
+        filters.append(att_exists if has_attachment else ~att_exists)
+    if date_from is not None:
+        filters.append(MailMessage.received_at >= _normalize_utc(date_from))
+    if date_to is not None:
+        filters.append(MailMessage.received_at <= _normalize_utc(date_to))
+    if query and query.strip():
+        for term in _split_search_terms(query):
+            filters.append(_build_term_filter(term, search_scope))
 
     ai_join_cond = (AIAnalysis.message_id == MailMessage.id) & (
         AIAnalysis.workspace_id == workspace_id
     )
-    count_stmt = select(func.count(MailMessage.id)).outerjoin(
-        AIAnalysis, ai_join_cond
-    ).where(*filters)
+    count_stmt = (
+        select(func.count(MailMessage.id))
+        .outerjoin(AIAnalysis, ai_join_cond)
+        .where(*filters)
+    )
     total = int(db.scalar(count_stmt) or 0)
 
-    att_count_subq = (
-        select(
-            Attachment.message_id,
-            func.count(Attachment.id).label("att_count"),
-        )
-        .where(Attachment.workspace_id == workspace_id)
-        .group_by(Attachment.message_id)
-        .subquery()
+    order_clauses = (
+        (MailMessage.received_at.asc(), MailMessage.created_at.asc())
+        if sort_by == "received_at_asc"
+        else (MailMessage.received_at.desc(), MailMessage.created_at.desc())
     )
 
     stmt = (
-        select(
-            MailMessage,
-            func.coalesce(att_count_subq.c.att_count, 0),
-            AIAnalysis,
-        )
-        .outerjoin(att_count_subq, att_count_subq.c.message_id == MailMessage.id)
+        select(MailMessage, AIAnalysis)
         .outerjoin(AIAnalysis, ai_join_cond)
         .where(*filters)
-        .order_by(MailMessage.received_at.desc(), MailMessage.created_at.desc())
+        .order_by(*order_clauses)
         .offset((safe_page - 1) * safe_size)
         .limit(safe_size)
     )
 
     rows = db.execute(stmt).all()
+
+    # 仅对当前页命中的邮件执行一次按 workspace_id 与 message_id IN 限定的附件聚合查询，
+    # 避免在大邮件量场景下对全工作区 attachments 表做全量 GROUP BY。
+    att_counts: dict[uuid.UUID, int] = {}
+    if rows:
+        page_msg_ids = [msg.id for msg, _ in rows]
+        att_rows = db.execute(
+            select(Attachment.message_id, func.count(Attachment.id))
+            .where(
+                Attachment.workspace_id == workspace_id,
+                Attachment.message_id.in_(page_msg_ids),
+            )
+            .group_by(Attachment.message_id)
+        ).all()
+        att_counts = {msg_id: int(cnt or 0) for msg_id, cnt in att_rows}
+
     items: list[MailMessageListItemOut] = []
-    for msg, att_count, ai in rows:
+    for msg, ai in rows:
         items.append(
             MailMessageListItemOut(
                 id=msg.id,
@@ -120,10 +190,11 @@ def list_mail_messages(
                 received_at=msg.received_at,
                 is_read=msg.is_read,
                 is_starred=msg.is_starred,
-                attachment_count=int(att_count or 0),
+                attachment_count=att_counts.get(msg.id, 0),
                 ai_category=ai.category if ai is not None else None,
                 ai_summary=ai.summary if ai is not None else None,
                 ai_status=ai.status if ai is not None else None,
+                deleted_at=msg.deleted_at,
             )
         )
 
@@ -132,6 +203,169 @@ def list_mail_messages(
         total=total,
         page=safe_page,
         page_size=safe_size,
+    )
+
+
+def get_mail_stats(db: Session, *, workspace_id: uuid.UUID) -> MailStatsOut:
+    """聚合统计当前工作区的正常邮件、未读、星标、回收站、按账号与 AI 分类计数。"""
+    summary_row = db.execute(
+        select(
+            func.count(
+                case((MailMessage.deleted_at.is_(None), MailMessage.id))
+            ).label("total"),
+            func.count(
+                case(
+                    (
+                        (MailMessage.deleted_at.is_(None))
+                        & (MailMessage.is_read.is_(False)),
+                        MailMessage.id,
+                    )
+                )
+            ).label("unread"),
+            func.count(
+                case(
+                    (
+                        (MailMessage.deleted_at.is_(None))
+                        & (MailMessage.is_starred.is_(True)),
+                        MailMessage.id,
+                    )
+                )
+            ).label("starred"),
+            func.count(
+                case((MailMessage.deleted_at.is_not(None), MailMessage.id))
+            ).label("trash"),
+        ).where(MailMessage.workspace_id == workspace_id)
+    ).one()
+
+    account_rows = db.execute(
+        select(
+            EmailAccount.id,
+            func.count(MailMessage.id).label("total"),
+            func.count(
+                case((MailMessage.is_read.is_(False), MailMessage.id))
+            ).label("unread"),
+        )
+        .outerjoin(
+            MailMessage,
+            (MailMessage.account_id == EmailAccount.id)
+            & (MailMessage.workspace_id == workspace_id)
+            & (MailMessage.deleted_at.is_(None)),
+        )
+        .where(EmailAccount.workspace_id == workspace_id)
+        .group_by(EmailAccount.id)
+        .order_by(EmailAccount.created_at.asc())
+    ).all()
+
+    by_account = [
+        AccountMailStatOut(
+            account_id=acc_id,
+            total=int(acc_total or 0),
+            unread=int(acc_unread or 0),
+        )
+        for acc_id, acc_total, acc_unread in account_rows
+    ]
+
+    ai_cat_rows = db.execute(
+        select(AIAnalysis.category, func.count(MailMessage.id))
+        .join(
+            MailMessage,
+            (MailMessage.id == AIAnalysis.message_id)
+            & (MailMessage.workspace_id == workspace_id)
+            & (MailMessage.deleted_at.is_(None)),
+        )
+        .where(
+            AIAnalysis.workspace_id == workspace_id,
+            AIAnalysis.category.is_not(None),
+        )
+        .group_by(AIAnalysis.category)
+    ).all()
+    by_ai_category = {
+        str(cat): int(cnt or 0) for cat, cnt in ai_cat_rows if cat is not None
+    }
+
+    blocked_count = int(
+        db.scalar(
+            select(func.count(MailMessage.id))
+            .join(
+                AIAnalysis,
+                (AIAnalysis.message_id == MailMessage.id)
+                & (AIAnalysis.workspace_id == workspace_id),
+            )
+            .where(
+                MailMessage.workspace_id == workspace_id,
+                MailMessage.deleted_at.is_(None),
+                AIAnalysis.status == "blocked_by_rule",
+            )
+        )
+        or 0
+    )
+
+    return MailStatsOut(
+        total=int(summary_row.total or 0),
+        unread=int(summary_row.unread or 0),
+        starred=int(summary_row.starred or 0),
+        trash=int(summary_row.trash or 0),
+        blocked_count=blocked_count,
+        by_account=by_account,
+        by_ai_category=by_ai_category,
+    )
+
+
+def batch_update_mail_messages(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    payload: BatchMailActionRequest,
+) -> BatchMailActionOut:
+    """在工作区范围内执行幂等的批量邮件状态更新或软删除/恢复操作。"""
+    base_where = [
+        MailMessage.workspace_id == workspace_id,
+        MailMessage.id.in_(payload.message_ids),
+    ]
+
+    if payload.action == "mark_read":
+        stmt = (
+            update(MailMessage)
+            .where(*base_where, MailMessage.is_read.is_(False))
+            .values(is_read=True)
+        )
+    elif payload.action == "mark_unread":
+        stmt = (
+            update(MailMessage)
+            .where(*base_where, MailMessage.is_read.is_(True))
+            .values(is_read=False)
+        )
+    elif payload.action == "star":
+        stmt = (
+            update(MailMessage)
+            .where(*base_where, MailMessage.is_starred.is_(False))
+            .values(is_starred=True)
+        )
+    elif payload.action == "unstar":
+        stmt = (
+            update(MailMessage)
+            .where(*base_where, MailMessage.is_starred.is_(True))
+            .values(is_starred=False)
+        )
+    elif payload.action == "move_to_trash":
+        stmt = (
+            update(MailMessage)
+            .where(*base_where, MailMessage.deleted_at.is_(None))
+            .values(deleted_at=utc_now(), deleted_reason="user_trash")
+        )
+    else:  # restore_from_trash
+        stmt = (
+            update(MailMessage)
+            .where(*base_where, MailMessage.deleted_at.is_not(None))
+            .values(deleted_at=None, deleted_reason=None)
+        )
+
+    res = db.execute(stmt)
+    db.commit()
+    return BatchMailActionOut(
+        action=payload.action,
+        affected_count=int(res.rowcount or 0),
+        requested_count=len(payload.message_ids),
     )
 
 
@@ -193,6 +427,7 @@ def get_mail_message_detail(
             else []
         ),
         ai_model_name=ai.model_name if ai is not None else None,
+        deleted_at=msg.deleted_at,
     )
 
 

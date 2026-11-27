@@ -65,6 +65,38 @@ export interface AttachmentItem {
   created_at: string;
 }
 
+export type MailSearchScope = "all" | "subject" | "sender" | "body" | "ai";
+export type MailSortBy = "received_at_desc" | "received_at_asc";
+export type BatchMailAction =
+  | "mark_read"
+  | "mark_unread"
+  | "star"
+  | "unstar"
+  | "move_to_trash"
+  | "restore_from_trash";
+
+export interface BatchMailActionResult {
+  action: BatchMailAction;
+  affected_count: number;
+  requested_count: number;
+}
+
+export interface AccountMailStat {
+  account_id: string;
+  total: number;
+  unread: number;
+}
+
+export interface MailStats {
+  total: number;
+  unread: number;
+  starred: number;
+  trash: number;
+  blocked_count: number;
+  by_account: AccountMailStat[];
+  by_ai_category: Record<string, number>;
+}
+
 export interface MailMessageListItem {
   id: string;
   account_id: string;
@@ -80,6 +112,7 @@ export interface MailMessageListItem {
   ai_category: string | null;
   ai_summary: string | null;
   ai_status: string | null;
+  deleted_at?: string | null;
 }
 
 export interface MailMessagePage {
@@ -131,9 +164,41 @@ export interface ReplyDraftResult {
 export type ApprovalStatus =
   | "pending"
   | "approved"
+  | "needs_reconciliation"
   | "rejected"
   | "executed"
   | "failed";
+
+export type ReconcileResolution = "mark_executed" | "mark_failed";
+
+export interface ApprovalCompletedRemoteBatch {
+  account_id: string;
+  folder_remote_id: string;
+  uid_validity: number;
+  uids: number[];
+  moved_count: number;
+}
+
+export interface ApprovalExecutionInfo {
+  attempt?: number;
+  stage?:
+    | "claimed"
+    | "remote_io_started"
+    | "remote_partial"
+    | "local_cleanup"
+    | "completed"
+    | "failed"
+    | string;
+  started_at?: string;
+  completed_remote_batches?: ApprovalCompletedRemoteBatch[];
+}
+
+export interface ApprovalReconcileFields {
+  execution?: ApprovalExecutionInfo;
+  reconciled_at?: string | null;
+  reconcile_resolution?: ReconcileResolution | string | null;
+  reconcile_note?: string | null;
+}
 
 export interface SendMailApprovalPayload {
   account_id?: string;
@@ -147,12 +212,39 @@ export interface SendMailApprovalPayload {
   error_code?: string | null;
 }
 
+export interface DeleteMailApprovalMessageSummary {
+  id: string;
+  account_id?: string;
+  account_email?: string | null;
+  folder_remote_id?: string | null;
+  remote_key?: string;
+  subject?: string;
+  sender?: string;
+  received_at?: string;
+  was_in_trash?: boolean;
+}
+
+export interface DeleteMailApprovalPayload {
+  message_ids?: string[];
+  messages?: DeleteMailApprovalMessageSummary[];
+  sync_remote_trash?: boolean;
+  deleted_count?: number;
+  remote_trashed_count?: number;
+  purged_files_count?: number;
+  pending_purge_files_count?: number;
+  error_code?: string | null;
+}
+
+export type ApprovalPayload = SendMailApprovalPayload &
+  DeleteMailApprovalPayload &
+  ApprovalReconcileFields;
+
 export interface ApprovalItem {
   id: string;
   workspace_id: string;
   action_type: "send_mail" | "delete_mail" | string;
   status: ApprovalStatus | string;
-  payload: SendMailApprovalPayload;
+  payload: ApprovalPayload;
   executed_at: string | null;
   created_at: string;
   updated_at: string;
@@ -180,6 +272,7 @@ export interface MailMessageDetail {
   ai_status: string | null;
   ai_action_items?: AIActionItem[];
   ai_model_name?: string | null;
+  deleted_at?: string | null;
 }
 
 export interface SessionStore {
@@ -457,6 +550,10 @@ export function createApiClient(options?: {
       return requestJson<SyncRunItem>(`/sync/runs/${runId}`);
     },
 
+    getMailStats(): Promise<MailStats> {
+      return requestJson<MailStats>("/mail/stats");
+    },
+
     listMessages(params: {
       accountId?: string;
       isRead?: boolean;
@@ -464,6 +561,14 @@ export function createApiClient(options?: {
       aiCategory?: string;
       aiStatus?: string;
       q?: string;
+      onlyDeleted?: boolean;
+      includeDeleted?: boolean;
+      sender?: string;
+      hasAttachment?: boolean;
+      dateFrom?: string;
+      dateTo?: string;
+      searchScope?: MailSearchScope;
+      sortBy?: MailSortBy;
       page?: number;
       pageSize?: number;
     }): Promise<MailMessagePage> {
@@ -475,9 +580,34 @@ export function createApiClient(options?: {
       if (params.aiCategory) qs.set("ai_category", params.aiCategory);
       if (params.aiStatus) qs.set("ai_status", params.aiStatus);
       if (params.q && params.q.trim()) qs.set("q", params.q.trim());
+      if (params.onlyDeleted !== undefined)
+        qs.set("only_deleted", String(params.onlyDeleted));
+      if (params.includeDeleted !== undefined)
+        qs.set("include_deleted", String(params.includeDeleted));
+      if (params.sender && params.sender.trim())
+        qs.set("sender", params.sender.trim());
+      if (params.hasAttachment !== undefined)
+        qs.set("has_attachment", String(params.hasAttachment));
+      if (params.dateFrom) qs.set("date_from", params.dateFrom);
+      if (params.dateTo) qs.set("date_to", params.dateTo);
+      if (params.searchScope && params.searchScope !== "all")
+        qs.set("search_scope", params.searchScope);
+      if (params.sortBy && params.sortBy !== "received_at_desc")
+        qs.set("sort_by", params.sortBy);
       qs.set("page", String(params.page ?? 1));
       qs.set("page_size", String(params.pageSize ?? 20));
       return requestJson<MailMessagePage>(`/mail/messages?${qs.toString()}`);
+    },
+
+    batchMailAction(payload: {
+      message_ids: string[];
+      action: BatchMailAction;
+    }): Promise<BatchMailActionResult> {
+      return requestJson<BatchMailActionResult>("/mail/messages/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
     },
 
     getMessageDetail(messageId: string): Promise<MailMessageDetail> {
@@ -625,6 +755,22 @@ export function createApiClient(options?: {
       });
     },
 
+    createDeleteMailApproval(payload: {
+      idempotency_key: string;
+      message_ids: string[];
+      sync_remote_trash?: boolean;
+    }): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>("/approvals/delete-mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          idempotency_key: payload.idempotency_key,
+          message_ids: payload.message_ids,
+          sync_remote_trash: Boolean(payload.sync_remote_trash),
+        }),
+      });
+    },
+
     listApprovals(statusFilter?: string, limit = 50): Promise<ApprovalItem[]> {
       const qs = new URLSearchParams();
       if (statusFilter && statusFilter.trim()) {
@@ -647,6 +793,23 @@ export function createApiClient(options?: {
     rejectApproval(approvalId: string): Promise<ApprovalItem> {
       return requestJson<ApprovalItem>(`/approvals/${approvalId}/reject`, {
         method: "POST",
+      });
+    },
+
+    reconcileApproval(
+      approvalId: string,
+      payload: {
+        resolution: ReconcileResolution;
+        note?: string | null;
+      }
+    ): Promise<ApprovalItem> {
+      return requestJson<ApprovalItem>(`/approvals/${approvalId}/reconcile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          resolution: payload.resolution,
+          note: payload.note?.trim() || undefined,
+        }),
       });
     },
   };

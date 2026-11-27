@@ -13,13 +13,22 @@ from app.core.exceptions import AppError, ConflictError, NotFoundError
 from app.core.security import decrypt_secret
 from app.mail.parser import ParsedEmail, parse_raw_email
 from app.models.identity import AccountCredential, EmailAccount, utc_now
-from app.models.mail import Attachment, MailFolder, MailMessage, MailThread
+from app.models.mail import (
+    Attachment,
+    MailDeletionTombstone,
+    MailFolder,
+    MailMessage,
+    MailThread,
+)
 from app.models.sync import SyncRun, SyncState
-from app.providers.base import FetchedRawMessage, FolderStatus
+from app.providers.base import FetchBatchResult, FetchedRawMessage, FolderStatus
 from app.providers.factory import MailProviderBuilder
 from app.storage.base import StorageBackend
+from app.storage.dependencies import get_workspace_storage_lock
 
 logger = logging.getLogger("app.sync")
+
+MAX_MISSING_UID_RETRIES = 3
 
 _locks_guard = threading.Lock()
 _account_locks: dict[uuid.UUID, threading.Lock] = {}
@@ -45,9 +54,39 @@ class _PreparedItem:
     uid: int
     remote_key: str
     flags: tuple[str, ...]
+    raw_bytes: bytes
     parsed: ParsedEmail
     raw_storage_key: str
     attachment_storage_keys: list[str]
+
+
+def _load_known_remote_keys(
+    session_factory: sessionmaker[Session],
+    *,
+    account_id: uuid.UUID,
+    candidate_keys: list[str],
+) -> set[str]:
+    """查询账号下已入库或已永久删除（命中墓碑）的 remote_key 集合。"""
+    if not candidate_keys:
+        return set()
+    with session_factory() as db:
+        known = set(
+            db.scalars(
+                select(MailMessage.remote_key).where(
+                    MailMessage.account_id == account_id,
+                    MailMessage.remote_key.in_(candidate_keys),
+                )
+            )
+        )
+        known.update(
+            db.scalars(
+                select(MailDeletionTombstone.remote_key).where(
+                    MailDeletionTombstone.account_id == account_id,
+                    MailDeletionTombstone.remote_key.in_(candidate_keys),
+                )
+            )
+        )
+        return known
 
 
 def create_sync_run(
@@ -261,6 +300,7 @@ def execute_sync_run(
                 resume_uids: list[int] = [
                     int(u) for u in existing_resume.get("remaining_uids", [])
                 ]
+                retry_counts: dict[str, int] = {}
 
                 if (
                     not validity_changed
@@ -268,16 +308,86 @@ def execute_sync_run(
                     and resume_uids
                     and requested_mode != "initial"
                 ):
-                    saved_mode = str(existing_resume.get("mode") or "initial")
-                    folder_mode = (
-                        saved_mode
-                        if saved_mode in {"initial", "incremental", "reconcile"}
-                        else "initial"
-                    )
-                    pending_uids = resume_uids
-                    target_uid_next = int(
+                    saved_target_uid_next = int(
                         existing_resume.get("target_uid_next", folder_status.uid_next)
                     )
+                    raw_retry_counts = existing_resume.get("retry_counts")
+                    if isinstance(raw_retry_counts, dict):
+                        for raw_uid, raw_cnt in raw_retry_counts.items():
+                            try:
+                                parsed_cnt = int(raw_cnt)
+                                if parsed_cnt > 0:
+                                    retry_counts[str(int(raw_uid))] = parsed_cnt
+                            except (TypeError, ValueError):
+                                continue
+
+                    # 防队头阻塞：当存在延后重试的滞留 UID 时，仍须合并显式对账或新到达（>= saved_target_uid_next）邮件并优先拉取
+                    resume_uid_set = set(resume_uids)
+                    if requested_mode == "reconcile":
+                        folder_mode = "reconcile"
+                        recent_uids = provider.search_uids_since(
+                            target.remote_id, cutoff_date
+                        )
+                        candidate_keys = {
+                            u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
+                            for u in recent_uids
+                        }
+                        known_keys = _load_known_remote_keys(
+                            session_factory,
+                            account_id=account_id,
+                            candidate_keys=list(candidate_keys.values()),
+                        )
+                        reconcile_new_uids = sorted(
+                            (
+                                u
+                                for u, k in candidate_keys.items()
+                                if k not in known_keys and u not in resume_uid_set
+                            ),
+                            reverse=True,
+                        )
+                        pending_uids = list(
+                            dict.fromkeys([*reconcile_new_uids, *resume_uids])
+                        )
+                        target_uid_next = max(
+                            folder_status.uid_next,
+                            saved_target_uid_next,
+                            existing_uid_next or 1,
+                            (max(recent_uids) + 1) if recent_uids else 1,
+                        )
+                    else:
+                        saved_mode = str(existing_resume.get("mode") or "initial")
+                        folder_mode = (
+                            saved_mode
+                            if saved_mode in {"initial", "incremental", "reconcile"}
+                            else "initial"
+                        )
+                        if folder_status.uid_next > saved_target_uid_next:
+                            min_new_uid = max(1, saved_target_uid_next)
+                            new_arrived_uids = provider.search_uids_after(
+                                target.remote_id, min_new_uid
+                            )
+                            new_uids_desc = sorted(
+                                (
+                                    int(u)
+                                    for u in new_arrived_uids
+                                    if int(u) >= min_new_uid
+                                    and int(u) not in resume_uid_set
+                                ),
+                                reverse=True,
+                            )
+                            pending_uids = list(
+                                dict.fromkeys([*new_uids_desc, *resume_uids])
+                            )
+                            target_uid_next = max(
+                                folder_status.uid_next,
+                                saved_target_uid_next,
+                                (max(new_uids_desc) + 1)
+                                if new_uids_desc
+                                else saved_target_uid_next,
+                            )
+                        else:
+                            pending_uids = list(dict.fromkeys(resume_uids))
+                            target_uid_next = saved_target_uid_next
                 elif (
                     requested_mode == "initial"
                     or existing_validity is None
@@ -287,10 +397,22 @@ def execute_sync_run(
                     found_uids = provider.search_uids_since(
                         target.remote_id, cutoff_date
                     )
-                    pending_uids = sorted(found_uids, reverse=True)
+                    candidate_keys = {
+                        u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
+                        for u in found_uids
+                    }
+                    known_keys = _load_known_remote_keys(
+                        session_factory,
+                        account_id=account_id,
+                        candidate_keys=list(candidate_keys.values()),
+                    )
+                    pending_uids = sorted(
+                        (u for u, k in candidate_keys.items() if k not in known_keys),
+                        reverse=True,
+                    )
                     target_uid_next = max(
                         folder_status.uid_next,
-                        (max(pending_uids) + 1) if pending_uids else 1,
+                        (max(found_uids) + 1) if found_uids else 1,
                     )
                 elif requested_mode == "reconcile":
                     folder_mode = "reconcile"
@@ -301,15 +423,11 @@ def execute_sync_run(
                         u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
                         for u in recent_uids
                     }
-                    with session_factory() as db:
-                        known_keys = set(
-                            db.scalars(
-                                select(MailMessage.remote_key).where(
-                                    MailMessage.account_id == account_id,
-                                    MailMessage.remote_key.in_(candidate_keys.values()),
-                                )
-                            )
-                        )
+                    known_keys = _load_known_remote_keys(
+                        session_factory,
+                        account_id=account_id,
+                        candidate_keys=list(candidate_keys.values()),
+                    )
                     pending_uids = sorted(
                         (u for u, k in candidate_keys.items() if k not in known_keys),
                         reverse=True,
@@ -352,11 +470,22 @@ def execute_sync_run(
                         db.add(sync_state)
 
                     sync_state.uid_validity = folder_status.uid_validity
+                    if validity_changed:
+                        sync_state.uid_next = None
                     if pending_uids:
+                        if sync_state.uid_next is not None:
+                            sync_state.uid_next = min(
+                                sync_state.uid_next, min(pending_uids)
+                            )
                         sync_state.resume_state = {
                             "mode": folder_mode,
                             "remaining_uids": pending_uids,
                             "target_uid_next": target_uid_next,
+                            "retry_counts": {
+                                k: v
+                                for k, v in retry_counts.items()
+                                if int(k) in pending_uids
+                            },
                         }
                     else:
                         sync_state.uid_next = target_uid_next
@@ -372,16 +501,100 @@ def execute_sync_run(
                         }
                     db.commit()
 
-                # 分批拉取并逐批短事务落库
+                # 分批拉取并逐批短事务落库（先按已知记录与墓碑预过滤，绝不将已永久删除文件写回磁盘）
+                # 本轮出现的不完整或暂缺 UID 仅收集入 deferred_uids 留待下次触发重试，不在单次循环内热自旋
+                deferred_uids: list[int] = []
                 offset = 0
                 while offset < len(pending_uids):
                     batch_uids = pending_uids[offset : offset + safe_batch_size]
-                    fetched_batch: list[FetchedRawMessage] = (
-                        provider.fetch_messages_peek(target.remote_id, batch_uids)
+                    batch_key_map = {
+                        u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
+                        for u in batch_uids
+                    }
+                    pre_known = _load_known_remote_keys(
+                        session_factory,
+                        account_id=account_id,
+                        candidate_keys=list(batch_key_map.values()),
+                    )
+                    for u in batch_uids:
+                        if batch_key_map[u] in pre_known:
+                            retry_counts.pop(str(int(u)), None)
+                    uids_to_fetch = [
+                        u for u in batch_uids if batch_key_map[u] not in pre_known
+                    ]
+
+                    batch_result: FetchBatchResult = (
+                        provider.fetch_messages_peek_detailed(
+                            target.remote_id, uids_to_fetch
+                        )
+                        if uids_to_fetch
+                        else FetchBatchResult(messages=[])
                     )
 
+                    returned_uid_set = {int(item.uid) for item in batch_result.messages}
+                    incomplete_uid_list = list(
+                        dict.fromkeys(
+                            int(u)
+                            for u in batch_result.incomplete_uids
+                            if int(u) not in returned_uid_set
+                        )
+                    )
+                    incomplete_uid_set = set(incomplete_uid_list)
+                    missing_uid_list = list(
+                        dict.fromkeys(
+                            [
+                                *(
+                                    int(u)
+                                    for u in batch_result.missing_uids
+                                    if int(u) not in returned_uid_set
+                                    and int(u) not in incomplete_uid_set
+                                ),
+                                *(
+                                    int(u)
+                                    for u in uids_to_fetch
+                                    if int(u) not in returned_uid_set
+                                    and int(u) not in incomplete_uid_set
+                                ),
+                            ]
+                        )
+                    )
+
+                    for inc_uid in incomplete_uid_list:
+                        logger.warning(
+                            "Sync retaining incomplete fetch response account_id=%s folder=%s uid=%d",
+                            account_id,
+                            target.remote_id,
+                            inc_uid,
+                        )
+                        deferred_uids.append(inc_uid)
+
+                    for miss_uid in missing_uid_list:
+                        uid_key = str(miss_uid)
+                        attempts = retry_counts.get(uid_key, 0) + 1
+                        if attempts < MAX_MISSING_UID_RETRIES:
+                            retry_counts[uid_key] = attempts
+                            deferred_uids.append(miss_uid)
+                            logger.info(
+                                "Sync retaining missing uid=%d account_id=%s folder=%s attempt=%d/%d",
+                                miss_uid,
+                                account_id,
+                                target.remote_id,
+                                attempts,
+                                MAX_MISSING_UID_RETRIES,
+                            )
+                        else:
+                            retry_counts.pop(uid_key, None)
+                            logger.warning(
+                                "Sync dropping permanently missing uid=%d account_id=%s folder=%s after %d attempts",
+                                miss_uid,
+                                account_id,
+                                target.remote_id,
+                                attempts,
+                            )
+
                     prepared_items: list[_PreparedItem] = []
-                    for item in fetched_batch:
+                    for item in batch_result.messages:
+                        retry_counts.pop(str(int(item.uid)), None)
                         parsed = parse_raw_email(
                             item.raw_bytes, fallback_received_at=item.internal_date
                         )
@@ -389,19 +602,10 @@ def execute_sync_run(
                             f"{workspace_id}/raw/{account_id}/"
                             f"{parsed.content_hash}.eml.zst"
                         )
-                        if not storage.exists(raw_key):
-                            storage.put_bytes(raw_key, item.raw_bytes, compress=True)
-
-                        att_keys: list[str] = []
-                        for att in parsed.attachments:
-                            att_key = (
-                                f"{workspace_id}/attachments/"
-                                f"{att.checksum_sha256}.zst"
-                            )
-                            if not storage.exists(att_key):
-                                storage.put_bytes(att_key, att.payload, compress=True)
-                            att_keys.append(att_key)
-
+                        att_keys = [
+                            f"{workspace_id}/attachments/{att.checksum_sha256}.zst"
+                            for att in parsed.attachments
+                        ]
                         remote_key = (
                             f"{target.remote_id}:{folder_status.uid_validity}:{item.uid}"
                         )
@@ -410,6 +614,7 @@ def execute_sync_run(
                                 uid=item.uid,
                                 remote_key=remote_key,
                                 flags=item.flags,
+                                raw_bytes=item.raw_bytes,
                                 parsed=parsed,
                                 raw_storage_key=raw_key,
                                 attachment_storage_keys=att_keys,
@@ -417,121 +622,160 @@ def execute_sync_run(
                         )
 
                     remaining_after_batch = pending_uids[offset + len(batch_uids) :]
+                    remaining_uids_for_state = list(
+                        dict.fromkeys([*deferred_uids, *remaining_after_batch])
+                    )
 
-                    with session_factory() as db:
-                        batch_keys = [p.remote_key for p in prepared_items]
-                        existing_keys = (
-                            set(
-                                db.scalars(
-                                    select(MailMessage.remote_key).where(
-                                        MailMessage.account_id == account_id,
-                                        MailMessage.remote_key.in_(batch_keys),
+                    # 使用按工作区隔离的存储协调锁，保证共享附件写盘与 DB 引用落库相对并发删盘原子一致
+                    with get_workspace_storage_lock(workspace_id):
+                        with session_factory() as db:
+                            batch_keys = [p.remote_key for p in prepared_items]
+                            existing_keys: set[str] = set()
+                            if batch_keys:
+                                existing_keys.update(
+                                    db.scalars(
+                                        select(MailMessage.remote_key).where(
+                                            MailMessage.account_id == account_id,
+                                            MailMessage.remote_key.in_(batch_keys),
+                                        )
                                     )
                                 )
-                            )
-                            if batch_keys
-                            else set()
-                        )
-
-                        batch_saved = 0
-                        for prep in prepared_items:
-                            if prep.remote_key in existing_keys:
-                                continue
-
-                            thread = db.scalar(
-                                select(MailThread).where(
-                                    MailThread.workspace_id == workspace_id,
-                                    MailThread.account_id == account_id,
-                                    MailThread.normalized_subject
-                                    == prep.parsed.normalized_subject,
+                                existing_keys.update(
+                                    db.scalars(
+                                        select(MailDeletionTombstone.remote_key).where(
+                                            MailDeletionTombstone.account_id == account_id,
+                                            MailDeletionTombstone.remote_key.in_(batch_keys),
+                                        )
+                                    )
                                 )
-                            )
-                            if thread is None:
-                                thread = MailThread(
+
+                            batch_saved = 0
+                            for prep in prepared_items:
+                                if prep.remote_key in existing_keys:
+                                    continue
+
+                                if not storage.exists(prep.raw_storage_key):
+                                    storage.put_bytes(
+                                        prep.raw_storage_key,
+                                        prep.raw_bytes,
+                                        compress=True,
+                                    )
+                                for att_meta, att_key in zip(
+                                    prep.parsed.attachments,
+                                    prep.attachment_storage_keys,
+                                    strict=True,
+                                ):
+                                    if not storage.exists(att_key):
+                                        storage.put_bytes(
+                                            att_key,
+                                            att_meta.payload,
+                                            compress=True,
+                                        )
+
+                                thread = db.scalar(
+                                    select(MailThread).where(
+                                        MailThread.workspace_id == workspace_id,
+                                        MailThread.account_id == account_id,
+                                        MailThread.normalized_subject
+                                        == prep.parsed.normalized_subject,
+                                    )
+                                )
+                                if thread is None:
+                                    thread = MailThread(
+                                        workspace_id=workspace_id,
+                                        account_id=account_id,
+                                        normalized_subject=prep.parsed.normalized_subject,
+                                        last_message_at=prep.parsed.received_at,
+                                    )
+                                    db.add(thread)
+                                    db.flush()
+                                elif (
+                                    thread.last_message_at is None
+                                    or prep.parsed.received_at > thread.last_message_at
+                                ):
+                                    thread.last_message_at = prep.parsed.received_at
+
+                                flag_set = {f.upper() for f in prep.flags}
+                                mail_msg = MailMessage(
                                     workspace_id=workspace_id,
                                     account_id=account_id,
-                                    normalized_subject=prep.parsed.normalized_subject,
-                                    last_message_at=prep.parsed.received_at,
+                                    folder_id=target.folder_id,
+                                    thread_id=thread.id,
+                                    remote_key=prep.remote_key,
+                                    internet_message_id=prep.parsed.internet_message_id,
+                                    subject=prep.parsed.subject,
+                                    sender=prep.parsed.sender,
+                                    to_recipients=prep.parsed.to_recipients,
+                                    cc_recipients=prep.parsed.cc_recipients,
+                                    body_text=prep.parsed.body_text,
+                                    raw_mime_storage_key=prep.raw_storage_key,
+                                    received_at=prep.parsed.received_at,
+                                    is_read=("\\SEEN" in flag_set),
+                                    is_starred=("\\FLAGGED" in flag_set),
+                                    content_hash=prep.parsed.content_hash,
                                 )
-                                db.add(thread)
+                                db.add(mail_msg)
                                 db.flush()
-                            elif (
-                                thread.last_message_at is None
-                                or prep.parsed.received_at > thread.last_message_at
-                            ):
-                                thread.last_message_at = prep.parsed.received_at
 
-                            flag_set = {f.upper() for f in prep.flags}
-                            mail_msg = MailMessage(
-                                workspace_id=workspace_id,
-                                account_id=account_id,
-                                folder_id=target.folder_id,
-                                thread_id=thread.id,
-                                remote_key=prep.remote_key,
-                                internet_message_id=prep.parsed.internet_message_id,
-                                subject=prep.parsed.subject,
-                                sender=prep.parsed.sender,
-                                to_recipients=prep.parsed.to_recipients,
-                                cc_recipients=prep.parsed.cc_recipients,
-                                body_text=prep.parsed.body_text,
-                                raw_mime_storage_key=prep.raw_storage_key,
-                                received_at=prep.parsed.received_at,
-                                is_read=("\\SEEN" in flag_set),
-                                is_starred=("\\FLAGGED" in flag_set),
-                                content_hash=prep.parsed.content_hash,
-                            )
-                            db.add(mail_msg)
-                            db.flush()
-
-                            for att_meta, att_key in zip(
-                                prep.parsed.attachments,
-                                prep.attachment_storage_keys,
-                                strict=True,
-                            ):
-                                db.add(
-                                    Attachment(
-                                        workspace_id=workspace_id,
-                                        message_id=mail_msg.id,
-                                        filename=att_meta.filename,
-                                        content_type=att_meta.content_type,
-                                        size_bytes=att_meta.size_bytes,
-                                        checksum_sha256=att_meta.checksum_sha256,
-                                        storage_key=att_key,
-                                        is_inline=att_meta.is_inline,
+                                for att_meta, att_key in zip(
+                                    prep.parsed.attachments,
+                                    prep.attachment_storage_keys,
+                                    strict=True,
+                                ):
+                                    db.add(
+                                        Attachment(
+                                            workspace_id=workspace_id,
+                                            message_id=mail_msg.id,
+                                            filename=att_meta.filename,
+                                            content_type=att_meta.content_type,
+                                            size_bytes=att_meta.size_bytes,
+                                            checksum_sha256=att_meta.checksum_sha256,
+                                            storage_key=att_key,
+                                            is_inline=att_meta.is_inline,
+                                        )
                                     )
+                                existing_keys.add(prep.remote_key)
+                                newly_saved_message_ids.append(mail_msg.id)
+                                batch_saved += 1
+
+                            total_processed += len(batch_uids)
+                            total_saved += batch_saved
+
+                            sync_state = db.scalar(
+                                select(SyncState).where(
+                                    SyncState.account_id == account_id,
+                                    SyncState.folder_id == target.folder_id,
                                 )
-                            existing_keys.add(prep.remote_key)
-                            newly_saved_message_ids.append(mail_msg.id)
-                            batch_saved += 1
-
-                        total_processed += len(batch_uids)
-                        total_saved += batch_saved
-
-                        sync_state = db.scalar(
-                            select(SyncState).where(
-                                SyncState.account_id == account_id,
-                                SyncState.folder_id == target.folder_id,
                             )
-                        )
-                        if sync_state is not None:
-                            if remaining_after_batch:
-                                sync_state.resume_state = {
-                                    "mode": folder_mode,
-                                    "remaining_uids": remaining_after_batch,
-                                    "target_uid_next": target_uid_next,
-                                }
-                            else:
-                                sync_state.uid_next = target_uid_next
-                                sync_state.resume_state = {}
+                            if sync_state is not None:
+                                if remaining_uids_for_state:
+                                    if sync_state.uid_next is not None:
+                                        sync_state.uid_next = min(
+                                            sync_state.uid_next,
+                                            min(remaining_uids_for_state),
+                                        )
+                                    sync_state.resume_state = {
+                                        "mode": folder_mode,
+                                        "remaining_uids": remaining_uids_for_state,
+                                        "target_uid_next": target_uid_next,
+                                        "retry_counts": {
+                                            k: v
+                                            for k, v in retry_counts.items()
+                                            if int(k) in remaining_uids_for_state
+                                        },
+                                    }
+                                else:
+                                    sync_state.uid_next = target_uid_next
+                                    sync_state.resume_state = {}
 
-                        run = db.get(SyncRun, run_id)
-                        if run is not None:
-                            run.progress = {
-                                "total": total_planned,
-                                "processed": total_processed,
-                                "saved": total_saved,
-                            }
-                        db.commit()
+                            run = db.get(SyncRun, run_id)
+                            if run is not None:
+                                run.progress = {
+                                    "total": total_planned,
+                                    "processed": total_processed,
+                                    "saved": total_saved,
+                                }
+                            db.commit()
 
                     offset += len(batch_uids)
 

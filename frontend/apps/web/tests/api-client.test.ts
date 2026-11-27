@@ -3,12 +3,14 @@ import test from "node:test";
 
 import { createApiClient, MemorySessionStore } from "../src/lib/api-client.ts";
 import {
+  buildHighlightSegments,
   extractReplyAddress,
   formatBytes,
   isTerminalSyncStatus,
   LatestRequestGate,
   parseFilenameFromDisposition,
   splitRecipientInput,
+  splitSearchTerms,
 } from "../src/lib/format.ts";
 
 test("apiClient attaches bearer + workspace headers and refreshes on 401", async () => {
@@ -275,4 +277,203 @@ test("splitRecipientInput preserves quoted commas and extractReplyAddress picks 
     extractReplyAddress("Amazon.com, Inc. <auto@amazon.com>"),
     "auto@amazon.com"
   );
+});
+
+test("apiClient supports M4 advanced mail filters, stats, batch actions and delete approval", async () => {
+  const store = new MemorySessionStore({
+    accessToken: "token-ok",
+    workspaceId: "ws-001",
+  });
+  const requests: Array<{ url: string; method: string; body?: string }> = [];
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? init.body : undefined;
+    requests.push({ url, method, body });
+
+    if (url.includes("/mail/messages?")) {
+      return new Response(
+        JSON.stringify({ items: [], total: 0, page: 1, page_size: 20 }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/mail/stats")) {
+      return new Response(
+        JSON.stringify({
+          total: 10,
+          unread: 3,
+          starred: 2,
+          trash: 1,
+          blocked_count: 1,
+          by_account: [{ account_id: "acc-1", total: 10, unread: 3 }],
+          by_ai_category: { 工作: 4 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/mail/messages/batch")) {
+      return new Response(
+        JSON.stringify({
+          action: "move_to_trash",
+          affected_count: 2,
+          requested_count: 2,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/approvals/delete-mail")) {
+      return new Response(
+        JSON.stringify({
+          id: "del-app-1",
+          workspace_id: "ws-001",
+          action_type: "delete_mail",
+          status: "pending",
+          payload: {
+            message_ids: ["m-1"],
+            messages: [{ id: "m-1", subject: "旧邮件", sender: "a@b.com" }],
+            sync_remote_trash: true,
+          },
+          executed_at: null,
+          created_at: "2026-11-27T00:00:00Z",
+          updated_at: "2026-11-27T00:00:00Z",
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  const client = createApiClient({
+    baseUrl: "http://localhost:8000",
+    sessionStore: store,
+    fetchImpl: fakeFetch,
+  });
+
+  await client.listMessages({
+    onlyDeleted: true,
+    sender: "boss@corp.com",
+    hasAttachment: true,
+    dateFrom: "2026-11-01T00:00:00Z",
+    dateTo: "2026-11-27T23:59:59Z",
+    searchScope: "ai",
+    sortBy: "received_at_asc",
+    q: "季度 预算",
+  });
+  assert.ok(requests[0].url.includes("only_deleted=true"));
+  assert.ok(requests[0].url.includes("sender=boss%40corp.com"));
+  assert.ok(requests[0].url.includes("has_attachment=true"));
+  assert.ok(requests[0].url.includes("search_scope=ai"));
+  assert.ok(requests[0].url.includes("sort_by=received_at_asc"));
+
+  const stats = await client.getMailStats();
+  assert.equal(stats.trash, 1);
+  assert.equal(stats.unread, 3);
+
+  const batch = await client.batchMailAction({
+    message_ids: ["m-1", "m-2"],
+    action: "move_to_trash",
+  });
+  assert.equal(batch.affected_count, 2);
+
+  const delApproval = await client.createDeleteMailApproval({
+    idempotency_key: "del-idem-1",
+    message_ids: ["m-1"],
+    sync_remote_trash: true,
+  });
+  assert.equal(delApproval.action_type, "delete_mail");
+  assert.equal(delApproval.status, "pending");
+});
+
+test("splitSearchTerms and buildHighlightSegments handle regex meta chars and max terms safely", () => {
+  assert.deepEqual(
+    splitSearchTerms("  a  b   c d e f g "),
+    ["a", "b", "c", "d", "e"]
+  );
+  assert.deepEqual(splitSearchTerms("   "), []);
+
+  const segs = buildHighlightSegments(
+    "项目 [Q4+预算]? 已确认 (Test)",
+    ["[q4+预算]?", "(test)"]
+  );
+  assert.deepEqual(segs, [
+    { text: "项目 ", matched: false },
+    { text: "[Q4+预算]?", matched: true },
+    { text: " 已确认 ", matched: false },
+    { text: "(Test)", matched: true },
+  ]);
+
+  assert.deepEqual(buildHighlightSegments("纯文本内容", []), [
+    { text: "纯文本内容", matched: false },
+  ]);
+});
+
+test("apiClient supports needs_reconciliation listing and manual reconcileApproval", async () => {
+  const store = new MemorySessionStore({
+    accessToken: "token-ok",
+    workspaceId: "ws-001",
+  });
+  const requests: Array<{ url: string; method: string; body?: string }> = [];
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? init.body : undefined;
+    requests.push({ url, method, body });
+
+    if (url.endsWith("/approvals/app-stalled-1/reconcile")) {
+      return new Response(
+        JSON.stringify({
+          id: "app-stalled-1",
+          workspace_id: "ws-001",
+          action_type: "send_mail",
+          status: "executed",
+          payload: {
+            execution: {
+              attempt: 1,
+              stage: "remote_io_started",
+              started_at: "2026-11-27T07:00:00Z",
+              completed_remote_batches: [],
+            },
+            reconciled_at: "2026-11-27T07:10:00Z",
+            reconcile_resolution: "mark_executed",
+            reconcile_note: "已核对 QQ 发件箱确认已发出",
+            error_code: null,
+          },
+          executed_at: "2026-11-27T07:10:00Z",
+          created_at: "2026-11-27T07:00:00Z",
+          updated_at: "2026-11-27T07:10:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  const client = createApiClient({
+    baseUrl: "http://localhost:8000",
+    sessionStore: store,
+    fetchImpl: fakeFetch,
+  });
+
+  await client.listApprovals("needs_reconciliation");
+  assert.ok(requests[0].url.includes("status=needs_reconciliation"));
+
+  const reconciled = await client.reconcileApproval("app-stalled-1", {
+    resolution: "mark_executed",
+    note: "  已核对 QQ 发件箱确认已发出  ",
+  });
+  assert.equal(reconciled.status, "executed");
+  assert.equal(reconciled.payload.reconcile_note, "已核对 QQ 发件箱确认已发出");
+  assert.equal(requests[1].method, "POST");
+  assert.deepEqual(JSON.parse(requests[1].body || "{}"), {
+    resolution: "mark_executed",
+    note: "已核对 QQ 发件箱确认已发出",
+  });
 });

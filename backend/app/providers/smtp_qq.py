@@ -7,8 +7,10 @@
 from collections.abc import Callable, Sequence
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid, parseaddr
+import inspect
 import re
 import smtplib
+import ssl
 from typing import Any
 
 from app.core.config import get_settings
@@ -190,7 +192,7 @@ def build_mime_email(
 
 
 class QQSmtpProvider(MailSender):
-    """QQ 邮箱 SMTP_SSL 协议发送实现（默认 smtp.qq.com:465）。"""
+    """QQ 邮箱 SMTP_SSL 协议发送实现（默认 smtp.qq.com:465，强制 TLS 证书与主机名校验）。"""
 
     def __init__(
         self,
@@ -201,7 +203,9 @@ class QQSmtpProvider(MailSender):
         port: int | None = None,
         timeout_seconds: float | None = None,
         smtp_factory: Callable[..., Any] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
+        """初始化 QQ SMTP 发送器，默认构建开启证书链与主机名校验的标准 SSLContext。"""
         settings = get_settings()
         self.email_address = email_address.strip()
         self._auth_code = auth_code.strip()
@@ -213,7 +217,26 @@ class QQSmtpProvider(MailSender):
             else settings.smtp_timeout_seconds
         )
         self._smtp_factory = smtp_factory or smtplib.SMTP_SSL
+        self._ssl_context = (
+            ssl_context
+            if ssl_context is not None
+            else ssl.create_default_context()
+        )
         self._client: Any | None = None
+
+    @staticmethod
+    def _factory_accepts_ssl_context(factory: Callable[..., Any]) -> bool:
+        """判断 smtp_factory 是否支持 context 关键字参数，仅在旧版严格三参测试桩下回退。"""
+        try:
+            sig = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return True
+        if "context" in sig.parameters:
+            return True
+        return any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
 
     @staticmethod
     def _safe_close(client: Any | None) -> None:
@@ -230,16 +253,19 @@ class QQSmtpProvider(MailSender):
                     pass
 
     def connect(self) -> None:
-        """建立 SSL 连接并登录 QQ SMTP，失败时确保释放连接且绝不暴露授权码。"""
+        """建立严格校验 TLS 证书与主机名的 SSL 连接并登录 QQ SMTP，失败时确保释放连接且绝不暴露授权码。"""
         if self._client is not None:
             return
         client = None
         try:
-            client = self._smtp_factory(
-                host=self.host,
-                port=self.port,
-                timeout=self.timeout_seconds,
-            )
+            factory_kwargs: dict[str, Any] = {
+                "host": self.host,
+                "port": self.port,
+                "timeout": self.timeout_seconds,
+            }
+            if self._factory_accepts_ssl_context(self._smtp_factory):
+                factory_kwargs["context"] = self._ssl_context
+            client = self._smtp_factory(**factory_kwargs)
             client.login(self.email_address, self._auth_code)
             self._client = client
         except smtplib.SMTPAuthenticationError:
@@ -249,7 +275,7 @@ class QQSmtpProvider(MailSender):
                 code="smtp_auth_failed",
                 status_code=400,
             ) from None
-        except (smtplib.SMTPException, OSError, TimeoutError):
+        except (smtplib.SMTPException, ssl.SSLError, OSError, TimeoutError):
             self._safe_close(client)
             raise ExternalServiceError(
                 "连接 QQ 邮箱 SMTP 服务器失败或超时，请稍后重试",

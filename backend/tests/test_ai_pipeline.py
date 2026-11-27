@@ -148,7 +148,16 @@ def test_ai_rules_crud_and_import_defaults_idempotent(ai_env):
     client, _, _, _, _ = ai_env
     headers = _auth_headers(client)
 
-    # 首次导入默认规则
+    # 工作区初始化已默认灌入 4 条规则；先清空后再测试手动导入与重复导入幂等性
+    seeded = client.get("/ai/rules", headers=headers)
+    assert seeded.status_code == 200
+    assert len(seeded.json()) == 4
+    for item in seeded.json():
+        assert (
+            client.delete(f"/ai/rules/{item['id']}", headers=headers).status_code == 204
+        )
+
+    # 首次手动导入默认规则
     imp1 = client.post("/ai/rules/import-defaults", headers=headers)
     assert imp1.status_code == 200
     assert imp1.json()["created_count"] == 4
@@ -499,5 +508,378 @@ def test_analyze_pending_respects_account_ai_enabled_flag(ai_env):
     assert r_batch.status_code == 200
     assert r_batch.json()["queued_count"] == 0
     assert len(spy_llm.calls) == 0
+
+
+def test_init_owner_and_bind_account_seed_default_rules_once_without_overriding_user_clear(
+    ai_env,
+):
+    """验证新工作区初始化或首次绑定 ai_enabled=True 账号后自动灌入默认规则，且用户主动清空后不再重复补灌。"""
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from app.accounts.schemas import BindImapAccountRequest
+    from app.accounts.service import bind_qq_imap_account
+    from app.ai.service import analyze_single_message, list_filter_rules
+    from app.core.security import hash_password
+    from app.models.identity import User
+    from app.providers.base import (
+        FetchedRawMessage,
+        FolderInfo,
+        FolderStatus,
+        MailProvider,
+    )
+
+    class _StubBindProvider(MailProvider):
+        def connect(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def verify_login(self) -> None:
+            pass
+
+        def list_folders(self) -> list[FolderInfo]:
+            return [FolderInfo(remote_id="INBOX", name="INBOX")]
+
+        def get_folder_status(self, remote_folder: str) -> FolderStatus:
+            return FolderStatus(uid_validity=1, uid_next=1)
+
+        def search_uids_since(self, remote_folder: str, since_date: date) -> list[int]:
+            return []
+
+        def search_uids_after(self, remote_folder: str, min_uid: int) -> list[int]:
+            return []
+
+        def fetch_messages_peek(
+            self, remote_folder: str, uids: list[int]
+        ) -> list[FetchedRawMessage]:
+            return []
+
+    client, session_factory, spy_llm, ws_id, acc_id = ai_env
+    headers = _auth_headers(client)
+
+    # 1. init_owner 新建工作区后无需手动调用 import-defaults，默认拦截规则已就绪且标志为 True
+    with session_factory() as db:
+        ws = db.get(Workspace, ws_id)
+        assert ws is not None
+        assert ws.default_ai_rules_initialized is True
+
+    initial_rules = client.get("/ai/rules", headers=headers)
+    assert initial_rules.status_code == 200
+    assert len(initial_rules.json()) == 4
+
+    otp_msg_id = _seed_message(
+        session_factory,
+        workspace_id=ws_id,
+        account_id=acc_id,
+        sender="security@service.com",
+        subject="登录验证码通知",
+        body_text="您的验证码为 445566，5 分钟内有效。",
+        remote_key="INBOX:1:601",
+    )
+    r_otp = client.post(f"/ai/messages/{otp_msg_id}/analyze", headers=headers)
+    assert r_otp.status_code == 200
+    assert r_otp.json()["status"] == "blocked_by_rule"
+    assert len(spy_llm.calls) == 0
+
+    # 2. init_owner 针对已存在但无工作区的用户补建工作区时，同样初始化默认规则
+    with session_factory() as db:
+        orphan = User(
+            email="orphan@example.com",
+            hashed_password=hash_password("StrongPass123!"),
+            full_name="Orphan",
+            is_active=True,
+            is_superuser=False,
+        )
+        db.add(orphan)
+        db.commit()
+        _, orphan_ws, created = init_owner(
+            db, "orphan@example.com", "StrongPass123!", workspace_name="OrphanWS"
+        )
+        assert created is False
+        assert orphan_ws.default_ai_rules_initialized is True
+        assert len(list_filter_rules(db, workspace_id=orphan_ws.id)) == 4
+
+    # 3. 存量未初始化工作区：绑定 ai_enabled=False 不触发补灌，首次绑定 ai_enabled=True 自动补灌
+    with session_factory() as db:
+        legacy_ws = Workspace(name="Legacy", slug="legacy-ws")
+        db.add(legacy_ws)
+        db.commit()
+        db.refresh(legacy_ws)
+        assert legacy_ws.default_ai_rules_initialized is False
+
+        bind_qq_imap_account(
+            db,
+            workspace_id=legacy_ws.id,
+            payload=BindImapAccountRequest(
+                email_address="legacy_off@qq.com",
+                auth_code="abcdefghijkl1234",
+                ai_enabled=False,
+            ),
+            provider_builder=lambda *_: _StubBindProvider(),
+        )
+        db.refresh(legacy_ws)
+        assert legacy_ws.default_ai_rules_initialized is False
+        assert len(list_filter_rules(db, workspace_id=legacy_ws.id)) == 0
+
+        legacy_acc = bind_qq_imap_account(
+            db,
+            workspace_id=legacy_ws.id,
+            payload=BindImapAccountRequest(
+                email_address="legacy_on@qq.com",
+                auth_code="abcdefghijkl1234",
+                ai_enabled=True,
+            ),
+            provider_builder=lambda *_: _StubBindProvider(),
+        )
+        db.refresh(legacy_ws)
+        assert legacy_ws.default_ai_rules_initialized is True
+        assert len(list_filter_rules(db, workspace_id=legacy_ws.id)) == 4
+        legacy_ws_id = legacy_ws.id
+        legacy_acc_id = legacy_acc.id
+
+    legacy_otp_id = _seed_message(
+        session_factory,
+        workspace_id=legacy_ws_id,
+        account_id=legacy_acc_id,
+        sender="auth@bank.com",
+        subject="安全提示",
+        body_text="本次交易动态密码：778899",
+        remote_key="INBOX:1:602",
+    )
+    legacy_analysis = analyze_single_message(
+        session_factory,
+        workspace_id=legacy_ws_id,
+        message_id=legacy_otp_id,
+        llm_client=spy_llm,
+    )
+    assert legacy_analysis.status == "blocked_by_rule"
+    assert len(spy_llm.calls) == 0
+
+    # 4. 用户主动删除全部规则后，再次绑定 ai_enabled=True 账号或触发分析不得覆盖用户选择
+    for rule_item in initial_rules.json():
+        del_resp = client.delete(f"/ai/rules/{rule_item['id']}", headers=headers)
+        assert del_resp.status_code == 204
+    assert client.get("/ai/rules", headers=headers).json() == []
+
+    with session_factory() as db:
+        second_acc = bind_qq_imap_account(
+            db,
+            workspace_id=ws_id,
+            payload=BindImapAccountRequest(
+                email_address="second_on@qq.com",
+                auth_code="abcdefghijkl1234",
+                ai_enabled=True,
+            ),
+            provider_builder=lambda *_: _StubBindProvider(),
+        )
+        second_acc_id = second_acc.id
+        ws_after = db.scalar(select(Workspace).where(Workspace.id == ws_id))
+        assert ws_after is not None and ws_after.default_ai_rules_initialized is True
+
+    assert client.get("/ai/rules", headers=headers).json() == []
+
+    after_clear_msg_id = _seed_message(
+        session_factory,
+        workspace_id=ws_id,
+        account_id=second_acc_id,
+        sender="security@service.com",
+        subject="验证码放行验证",
+        body_text="验证码 112233（用户已清空规则）",
+        remote_key="INBOX:1:603",
+    )
+    r_after_clear = client.post(
+        f"/ai/messages/{after_clear_msg_id}/analyze", headers=headers
+    )
+    assert r_after_clear.status_code == 200
+    assert r_after_clear.json()["status"] == "completed"
+    assert len(spy_llm.calls) == 1
+    assert client.get("/ai/rules", headers=headers).json() == []
+
+
+def test_analyze_single_and_batch_block_trashed_message(ai_env):
+    """验证单封分析对回收站邮件返回 409 message_in_trash 且不调 LLM；批量入队后移入回收站的邮件静默跳过。"""
+    from sqlalchemy import select
+
+    from app.ai.service import analyze_messages_batch, list_pending_message_ids
+    from app.models.ai_approval import AIAnalysis
+    from app.models.identity import utc_now
+
+    client, session_factory, spy_llm, ws_id, acc_id = ai_env
+    headers = _auth_headers(client)
+
+    trashed_id = _seed_message(
+        session_factory,
+        workspace_id=ws_id,
+        account_id=acc_id,
+        sender="colleague@company.com",
+        subject="已删除的项目讨论",
+        body_text="这封邮件已经在回收站中。",
+        remote_key="INBOX:1:701",
+    )
+    queued_then_trashed_id = _seed_message(
+        session_factory,
+        workspace_id=ws_id,
+        account_id=acc_id,
+        sender="partner@company.com",
+        subject="入队后移入回收站的邮件",
+        body_text="入队时尚未删除，执行批处理前被移入回收站。",
+        remote_key="INBOX:1:702",
+    )
+
+    with session_factory() as db:
+        msg_trashed = db.get(MailMessage, trashed_id)
+        assert msg_trashed is not None
+        msg_trashed.deleted_at = utc_now()
+        msg_trashed.deleted_reason = "user_trash"
+        db.commit()
+
+        # 入队查询：已删除的不在待处理列表，未删除的正常入队
+        pending_ids = list_pending_message_ids(db, workspace_id=ws_id)
+        assert trashed_id not in pending_ids
+        assert queued_then_trashed_id in pending_ids
+
+        # 模拟竞态：入队后、批处理执行前，用户将该邮件移入回收站
+        msg_race = db.get(MailMessage, queued_then_trashed_id)
+        assert msg_race is not None
+        msg_race.deleted_at = utc_now()
+        msg_race.deleted_reason = "user_trash"
+        db.commit()
+
+    # 1. 直接对回收站邮件调用单封分析接口 -> 409 message_in_trash，LLM 0 次调用
+    r_single = client.post(f"/ai/messages/{trashed_id}/analyze", headers=headers)
+    assert r_single.status_code == 409
+    assert r_single.json()["error"]["code"] == "message_in_trash"
+    assert len(spy_llm.calls) == 0
+
+    # 2. 批处理执行已入队的回收站邮件 -> 静默跳过，不抛异常，LLM 0 次调用，不写分析结果
+    processed = analyze_messages_batch(
+        session_factory,
+        workspace_id=ws_id,
+        message_ids=pending_ids,
+        llm_client=spy_llm,
+    )
+    assert processed == 0
+    assert len(spy_llm.calls) == 0
+    with session_factory() as db:
+        analyses = list(
+            db.scalars(
+                select(AIAnalysis).where(
+                    AIAnalysis.message_id.in_([trashed_id, queued_then_trashed_id])
+                )
+            )
+        )
+        assert analyses == []
+
+
+def test_legacy_uninitialized_workspace_auto_seeds_on_analyze_and_preserves_custom_rules(
+    ai_env,
+):
+    """回归验证：存量 M0-M4 未初始化且无规则工作区首次分析时自动补灌默认规则；已有自定义规则的工作区仅置位标志不覆盖规则。"""
+    from app.ai.service import analyze_single_message, list_filter_rules
+    from app.models.ai_approval import AIFilterRule
+
+    _, session_factory, spy_llm, _, _ = ai_env
+
+    # 场景 A：存量已绑定 ai_enabled=True 账号但从未初始化规则（0 条规则，flag=False）
+    with session_factory() as db:
+        legacy_empty_ws = Workspace(name="LegacyEmpty", slug="legacy-empty")
+        db.add(legacy_empty_ws)
+        db.flush()
+        legacy_acc = EmailAccount(
+            workspace_id=legacy_empty_ws.id,
+            provider="imap_qq",
+            email_address="legacy_sync@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=True,
+        )
+        db.add(legacy_acc)
+        db.commit()
+        assert legacy_empty_ws.default_ai_rules_initialized is False
+        legacy_empty_ws_id = legacy_empty_ws.id
+        legacy_acc_id = legacy_acc.id
+
+    otp_msg_id = _seed_message(
+        session_factory,
+        workspace_id=legacy_empty_ws_id,
+        account_id=legacy_acc_id,
+        sender="notice@bank.com",
+        subject="交易验证码",
+        body_text="您的验证码是 334455，请勿告知他人。",
+        remote_key="INBOX:1:801",
+    )
+    res_otp = analyze_single_message(
+        session_factory,
+        workspace_id=legacy_empty_ws_id,
+        message_id=otp_msg_id,
+        llm_client=spy_llm,
+    )
+    assert res_otp.status == "blocked_by_rule"
+    assert len(spy_llm.calls) == 0
+
+    with session_factory() as db:
+        ws_reloaded = db.get(Workspace, legacy_empty_ws_id)
+        assert ws_reloaded is not None
+        assert ws_reloaded.default_ai_rules_initialized is True
+        assert len(list_filter_rules(db, workspace_id=legacy_empty_ws_id)) == 4
+
+    # 场景 B：存量工作区已有用户自定义保留的 1 条规则（例如曾删除了验证码规则，仅保留机密规则）
+    with session_factory() as db:
+        legacy_custom_ws = Workspace(name="LegacyCustom", slug="legacy-custom")
+        db.add(legacy_custom_ws)
+        db.flush()
+        custom_acc = EmailAccount(
+            workspace_id=legacy_custom_ws.id,
+            provider="imap_qq",
+            email_address="legacy_custom@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=True,
+        )
+        db.add(custom_acc)
+        db.add(
+            AIFilterRule(
+                workspace_id=legacy_custom_ws.id,
+                rule_type="keyword_block",
+                pattern="机密",
+                description="仅保留机密拦截",
+                is_enabled=True,
+            )
+        )
+        db.commit()
+        assert legacy_custom_ws.default_ai_rules_initialized is False
+        legacy_custom_ws_id = legacy_custom_ws.id
+        custom_acc_id = custom_acc.id
+
+    custom_msg_id = _seed_message(
+        session_factory,
+        workspace_id=legacy_custom_ws_id,
+        account_id=custom_acc_id,
+        sender="service@app.com",
+        subject="验证码测试",
+        body_text="验证码 990011（用户已删掉验证码默认规则）",
+        remote_key="INBOX:1:802",
+    )
+    res_custom = analyze_single_message(
+        session_factory,
+        workspace_id=legacy_custom_ws_id,
+        message_id=custom_msg_id,
+        llm_client=spy_llm,
+    )
+    assert res_custom.status == "completed"
+    assert len(spy_llm.calls) == 1
+
+    with session_factory() as db:
+        ws_custom_after = db.get(Workspace, legacy_custom_ws_id)
+        assert ws_custom_after is not None
+        assert ws_custom_after.default_ai_rules_initialized is True
+        remaining = list_filter_rules(db, workspace_id=legacy_custom_ws_id)
+        assert len(remaining) == 1
+        assert remaining[0].pattern == "机密"
+
+
 
 

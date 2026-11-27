@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from types import TracebackType
 
+from app.core.exceptions import AppError
+
 
 @dataclass(frozen=True)
 class FolderInfo:
@@ -29,6 +31,15 @@ class FetchedRawMessage:
     raw_bytes: bytes
     flags: tuple[str, ...] = ()
     internal_date: datetime | None = None
+
+
+@dataclass(frozen=True)
+class FetchBatchResult:
+    """单批次只读拉取邮件的详细结果，区分完整邮件、缺正文的不完整响应与远端缺失 UID。"""
+
+    messages: list[FetchedRawMessage]
+    incomplete_uids: tuple[int, ...] = ()
+    missing_uids: tuple[int, ...] = ()
 
 
 class MailProvider(ABC):
@@ -79,6 +90,35 @@ class MailProvider(ABC):
         self, remote_folder: str, uids: list[int]
     ) -> list[FetchedRawMessage]:
         """以只读不改状态方式（BODY.PEEK[]）批量拉取指定 UID 的原始邮件。"""
+
+    def fetch_messages_peek_detailed(
+        self, remote_folder: str, uids: list[int]
+    ) -> FetchBatchResult:
+        """以只读方式批量拉取原始邮件，并区分不完整响应与远端缺失 UID。
+
+        默认实现调用 fetch_messages_peek 并将未返回的 UID 归入 missing_uids，
+        确保所有既有 MailProvider 子类与测试桩无需修改即可保持 100% 兼容。
+        """
+        msgs = self.fetch_messages_peek(remote_folder, uids)
+        returned_uids = {int(m.uid) for m in msgs}
+        return FetchBatchResult(
+            messages=msgs,
+            incomplete_uids=(),
+            missing_uids=tuple(
+                dict.fromkeys(int(u) for u in uids if int(u) not in returned_uids)
+            ),
+        )
+
+    def move_to_trash(self, remote_folder: str, uids: list[int]) -> int:
+        """将指定 UID 邮件移入远端垃圾箱（仅在人工二次确认删信审批后显式调用）。
+
+        默认抛出不支持错误以保持所有既有 MailProvider 子类向后兼容。
+        """
+        raise AppError(
+            "当前邮箱服务商暂不支持远端移入垃圾箱",
+            code="remote_trash_not_supported",
+            status_code=400,
+        )
 
 
 @dataclass(frozen=True)
