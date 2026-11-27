@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import logging
 import uuid
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -148,14 +148,23 @@ def _seed_missing_default_rules(
 def ensure_default_filter_rules_initialized(
     db: Session, *, workspace_id: uuid.UUID, commit: bool = True
 ) -> int:
-    """一次性初始化工作区默认敏感拦截规则；若已初始化或已存在规则记录则跳过补灌，不覆盖用户配置。"""
-    workspace = db.get(Workspace, workspace_id)
-    if workspace is None or workspace.default_ai_rules_initialized:
+    """一次性原子初始化工作区默认敏感拦截规则；若已初始化或已存在规则记录则跳过补灌，不覆盖用户配置。
+
+    使用条件 UPDATE（CAS）抢占初始化权，在 PostgreSQL 并发首次请求下避免重复灌入默认规则。
+    """
+    res = db.execute(
+        update(Workspace)
+        .where(
+            Workspace.id == workspace_id,
+            Workspace.default_ai_rules_initialized.is_(False),
+        )
+        .values(default_ai_rules_initialized=True)
+    )
+    if (res.rowcount or 0) == 0:
         return 0
 
     existing_rules = list_filter_rules(db, workspace_id=workspace_id)
     if existing_rules:
-        workspace.default_ai_rules_initialized = True
         if commit:
             db.commit()
         else:
@@ -163,7 +172,6 @@ def ensure_default_filter_rules_initialized(
         return 0
 
     created_count, _ = _seed_missing_default_rules(db, workspace_id=workspace_id)
-    workspace.default_ai_rules_initialized = True
     if commit:
         db.commit()
     else:

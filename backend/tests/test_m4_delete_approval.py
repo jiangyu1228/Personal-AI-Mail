@@ -998,12 +998,21 @@ def test_delete_approval_reports_actual_purged_and_queues_failed_disk_deletes(
                 )
             )
         )
-        assert len(tasks) == 1
-        assert tasks[0].approval_id == approval_uuid
-        assert tasks[0].storage_key == keys["unique_att"]
-        assert tasks[0].status == "pending"
-        assert tasks[0].attempts == 1
-        assert tasks[0].last_error == "OSError"
+        assert len(tasks) == 2
+        tasks_by_key = {t.storage_key: t for t in tasks}
+        assert set(tasks_by_key.keys()) == {keys["raw1"], keys["unique_att"]}
+
+        raw_task = tasks_by_key[keys["raw1"]]
+        assert raw_task.approval_id == approval_uuid
+        assert raw_task.status == "completed"
+        assert raw_task.attempts == 1
+        assert raw_task.last_error is None
+
+        att_task = tasks_by_key[keys["unique_att"]]
+        assert att_task.approval_id == approval_uuid
+        assert att_task.status == "pending"
+        assert att_task.attempts == 1
+        assert att_task.last_error == "OSError"
 
     # 故障尚未恢复时重试：仍保持 pending 且递增 attempts
     still_fail = retry_pending_storage_cleanups(
@@ -1012,7 +1021,11 @@ def test_delete_approval_reports_actual_purged_and_queues_failed_disk_deletes(
     assert still_fail == {"completed": 0, "skipped_referenced": 0, "failed": 1}
     assert storage.exists(keys["unique_att"])
     with sf() as db:
-        t = db.scalar(select(StorageCleanupTask))
+        t = db.scalar(
+            select(StorageCleanupTask).where(
+                StorageCleanupTask.storage_key == keys["unique_att"]
+            )
+        )
         assert t is not None
         assert t.status == "pending"
         assert t.attempts == 2
@@ -1027,7 +1040,11 @@ def test_delete_approval_reports_actual_purged_and_queues_failed_disk_deletes(
     assert not storage.exists(keys["unique_att"])
 
     with sf() as db:
-        t = db.scalar(select(StorageCleanupTask))
+        t = db.scalar(
+            select(StorageCleanupTask).where(
+                StorageCleanupTask.storage_key == keys["unique_att"]
+            )
+        )
         assert t is not None
         assert t.status == "completed"
         assert t.attempts == 3
@@ -1175,6 +1192,144 @@ def test_scheduler_poll_triggers_pending_storage_cleanup_retry(
         assert task.status == "completed"
         assert task.attempts == 2
         assert task.last_error is None
+
+
+def test_delete_approval_outbox_preinserted_on_stage3_and_self_heals_on_receipt_failure(
+    delete_approval_env,
+) -> None:
+    """验证阶段 3 提交即原子预写 StorageCleanupTask Outbox，且 receipt_db 崩溃/失败后可自愈对账。"""
+    from app.approvals.service import retry_pending_storage_cleanups
+    from app.models.mail import StorageCleanupTask
+
+    client, sf, storage, _spy, ws_id, msg_ids, keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    created = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-outbox-atomic-self-heal-1",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+    approval_uuid = uuid.UUID(created["id"])
+
+    observed_pre_delete: list[dict[str, Any]] = []
+    fail_next_receipt_session = {"enabled": False}
+
+    class _ObservingFlakyStorage(_FlakyDeleteStorage):
+        def delete(self, key: str) -> None:
+            if not observed_pre_delete:
+                with sf() as check_db:
+                    pre_tasks = list(
+                        check_db.scalars(
+                            select(StorageCleanupTask).where(
+                                StorageCleanupTask.workspace_id == ws_id,
+                                StorageCleanupTask.approval_id == approval_uuid,
+                            )
+                        )
+                    )
+                    rec_mid = check_db.get(Approval, approval_uuid)
+                    assert rec_mid is not None
+                    observed_pre_delete.append(
+                        {
+                            "approval_status": rec_mid.status,
+                            "purged": rec_mid.payload["purged_files_count"],
+                            "pending": rec_mid.payload["pending_purge_files_count"],
+                            "tasks": {
+                                t.storage_key: (t.status, t.attempts, t.last_error)
+                                for t in pre_tasks
+                            },
+                        }
+                    )
+                # 触发即将执行的 receipt_db 短事务异常，模拟阶段 3 提交后、回执落库前进程故障
+                fail_next_receipt_session["enabled"] = True
+            super().delete(key)
+
+    observing_storage = _ObservingFlakyStorage(
+        storage, fail_keys={keys["unique_att"]}
+    )
+
+    def flaky_session_factory() -> Session:
+        if fail_next_receipt_session["enabled"]:
+            fail_next_receipt_session["enabled"] = False
+            raise RuntimeError("simulated crash before receipt_db commit")
+        return sf()
+
+    app.dependency_overrides[get_storage] = lambda: observing_storage
+    app.dependency_overrides[get_approvals_session_factory] = (
+        lambda: flaky_session_factory
+    )
+
+    res = client.post(f"/approvals/{created['id']}/approve", headers=headers)
+    assert res.status_code == 200
+    body = res.json()
+
+    # 1) 验证在首次删盘与 receipt_db 之前，阶段 3 事务提交后 Outbox 行已原子落库
+    assert len(observed_pre_delete) == 1
+    snap = observed_pre_delete[0]
+    assert snap["approval_status"] == "executed"
+    assert snap["purged"] == 0
+    assert snap["pending"] == 2
+    assert snap["tasks"] == {
+        keys["raw1"]: ("pending", 0, None),
+        keys["unique_att"]: ("pending", 0, None),
+    }
+
+    # 2) 因 receipt_db 异常中断，审批回执仍停留在 pending=2，且两条 Outbox 仍保持 pending 等待自愈
+    assert body["status"] == "executed"
+    assert body["payload"]["purged_files_count"] == 0
+    assert body["payload"]["pending_purge_files_count"] == 2
+    assert not storage.exists(keys["raw1"])
+    assert storage.exists(keys["unique_att"])
+    assert storage.exists(keys["shared_att"])
+
+    with sf() as db:
+        pending_rows = list(
+            db.scalars(
+                select(StorageCleanupTask).where(
+                    StorageCleanupTask.workspace_id == ws_id,
+                    StorageCleanupTask.approval_id == approval_uuid,
+                )
+            )
+        )
+        assert {r.storage_key: (r.status, r.attempts) for r in pending_rows} == {
+            keys["raw1"]: ("pending", 0),
+            keys["unique_att"]: ("pending", 0),
+        }
+
+    # 3) 故障恢复后由后台重试队列自愈：补删残余文件并把审批计数对账为 purged=2 / pending=0
+    observing_storage.fail_keys.clear()
+    summary = retry_pending_storage_cleanups(
+        sf, storage=observing_storage, workspace_id=ws_id
+    )
+    assert summary == {"completed": 2, "skipped_referenced": 0, "failed": 0}
+    assert not storage.exists(keys["raw1"])
+    assert not storage.exists(keys["unique_att"])
+    assert storage.exists(keys["shared_att"])
+
+    with sf() as db:
+        reconciled_rows = list(
+            db.scalars(
+                select(StorageCleanupTask).where(
+                    StorageCleanupTask.workspace_id == ws_id,
+                    StorageCleanupTask.approval_id == approval_uuid,
+                )
+            )
+        )
+        assert {
+            r.storage_key: (r.status, r.attempts, r.last_error)
+            for r in reconciled_rows
+        } == {
+            keys["raw1"]: ("completed", 1, None),
+            keys["unique_att"]: ("completed", 1, None),
+        }
+        rec_final = db.get(Approval, approval_uuid)
+        assert rec_final is not None
+        assert rec_final.payload["purged_files_count"] == 2
+        assert rec_final.payload["pending_purge_files_count"] == 0
+        assert rec_final.payload["execution"]["stage"] == "completed"
 
 
 

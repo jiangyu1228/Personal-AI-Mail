@@ -1307,8 +1307,9 @@ def _execute_delete_mail_approval(
             )
         stage_db.commit()
 
-    # 阶段 3 & 4（按工作区加存储协调锁）：校验所有权 -> 原子写墓碑 -> 删库 -> 零引用筛选 -> CAS 提交 -> 删盘
+    # 阶段 3 & 4（按工作区加存储协调锁）：校验所有权 -> 原子写墓碑 -> 删库 -> 零引用筛选 -> Outbox 预写与 CAS 提交 -> 删盘
     safe_delete_keys: list[str] = []
+    created_task_ids: dict[str, uuid.UUID] = {}
     with get_workspace_storage_lock(workspace_id):
         try:
             with session_factory() as db:
@@ -1444,6 +1445,7 @@ def _execute_delete_mail_approval(
                 ):
                     db.rollback()
                     safe_delete_keys.clear()
+                    created_task_ids.clear()
                     logger.warning(
                         "Rollback delete_mail stage 3 because status changed before commit approval_id=%s",
                         approval_id,
@@ -1453,6 +1455,24 @@ def _execute_delete_mail_approval(
                         code="approval_state_changed",
                     )
 
+                if storage is not None and safe_delete_keys:
+                    for key in safe_delete_keys:
+                        task_id = uuid.uuid4()
+                        db.add(
+                            StorageCleanupTask(
+                                id=task_id,
+                                workspace_id=workspace_id,
+                                approval_id=approval_id,
+                                storage_key=key,
+                                status="pending",
+                                attempts=0,
+                                last_error=None,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                        created_task_ids[key] = task_id
+
                 db.commit()
                 db.expire_all()
                 final_rec = _get_approval_detail_raw(
@@ -1460,6 +1480,7 @@ def _execute_delete_mail_approval(
                 )
         except AppError as exc:
             safe_delete_keys.clear()
+            created_task_ids.clear()
             _mark_approval_failed(
                 session_factory,
                 workspace_id=workspace_id,
@@ -1469,6 +1490,7 @@ def _execute_delete_mail_approval(
             raise
         except Exception as exc:
             safe_delete_keys.clear()
+            created_task_ids.clear()
             logger.warning(
                 "Approval delete_mail local cleanup unexpected error approval_id=%s err=%s",
                 approval_id,
@@ -1485,17 +1507,17 @@ def _execute_delete_mail_approval(
                 code="local_cleanup_failed",
             ) from exc
 
-        # 事务提交后仍在工作区存储锁内逐个删盘，并开启短事务如实回写删盘回执与失败重试队列
-        actually_purged = 0
-        failed_entries: list[tuple[str, str]] = []
+        # 事务提交后仍在工作区存储锁内逐个删盘，并开启短事务更新预写 Outbox 任务状态与回执计数
+        succeeded_keys: list[str] = []
+        failed_errors: dict[str, str] = {}
         if storage is not None and safe_delete_keys:
             for key in safe_delete_keys:
                 try:
                     storage.delete(key)
-                    actually_purged += 1
+                    succeeded_keys.append(key)
                 except Exception as exc:
                     err_name = type(exc).__name__[:255]
-                    failed_entries.append((key, err_name))
+                    failed_errors[key] = err_name
                     logger.warning(
                         "Post-delete disk cleanup failed approval_id=%s err=%s",
                         approval_id,
@@ -1507,25 +1529,39 @@ def _execute_delete_mail_approval(
                     rec_receipt = _get_approval_detail_raw(
                         receipt_db, workspace_id=workspace_id, approval_id=approval_id
                     )
+                    receipt_now = _next_monotonic_utc(rec_receipt.updated_at)
                     rec_receipt.payload = {
                         **dict(rec_receipt.payload or {}),
-                        "purged_files_count": actually_purged,
-                        "pending_purge_files_count": len(failed_entries),
+                        "purged_files_count": len(succeeded_keys),
+                        "pending_purge_files_count": len(failed_errors),
                     }
-                    rec_receipt.updated_at = _next_monotonic_utc(
-                        rec_receipt.updated_at
-                    )
-                    for failed_key, err_name in failed_entries:
-                        receipt_db.add(
-                            StorageCleanupTask(
-                                workspace_id=workspace_id,
-                                approval_id=approval_id,
-                                storage_key=failed_key,
-                                status="pending",
-                                attempts=1,
-                                last_error=err_name,
+                    rec_receipt.updated_at = receipt_now
+
+                    task_ids = list(created_task_ids.values())
+                    tasks_by_id = {
+                        row.id: row
+                        for row in receipt_db.scalars(
+                            select(StorageCleanupTask).where(
+                                StorageCleanupTask.workspace_id == workspace_id,
+                                StorageCleanupTask.id.in_(task_ids),
                             )
                         )
+                    }
+                    for key in succeeded_keys:
+                        task_row = tasks_by_id.get(created_task_ids[key])
+                        if task_row is not None:
+                            task_row.status = "completed"
+                            task_row.attempts = 1
+                            task_row.last_error = None
+                            task_row.updated_at = receipt_now
+                    for key, err_name in failed_errors.items():
+                        task_row = tasks_by_id.get(created_task_ids[key])
+                        if task_row is not None:
+                            task_row.status = "pending"
+                            task_row.attempts = 1
+                            task_row.last_error = err_name[:255]
+                            task_row.updated_at = receipt_now
+
                     receipt_db.commit()
                     receipt_db.refresh(rec_receipt)
                     final_rec = rec_receipt
@@ -1541,8 +1577,8 @@ def _execute_delete_mail_approval(
         approval_id,
         final_rec.payload.get("deleted_count", 0),
         remote_trashed_count,
-        actually_purged,
-        len(failed_entries),
+        final_rec.payload.get("purged_files_count", 0),
+        final_rec.payload.get("pending_purge_files_count", 0),
     )
     return final_rec
 

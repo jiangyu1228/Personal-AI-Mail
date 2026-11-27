@@ -2,7 +2,6 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime
 import re
 from typing import Any
-from unittest.mock import NonCallableMock
 
 import imapclient
 from imapclient import imap_utf7
@@ -49,7 +48,7 @@ def _decode_flag(flag: str | bytes) -> str:
 def _client_has_capability(client: Any, cap_name: str) -> bool:
     """探测 IMAP 客户端是否声明支持指定扩展能力（大小写不敏感，兼容 bytes/str 与测试桩）。
 
-    约束：若传入未显式配置返回值的 Mock 对象，不得将自动生成的子 Mock 误判为具备该能力。
+    约束：仅接受 has_capability 返回明确的 bool，避免未配置的占位对象被误判为具备该能力。
     """
     normalized = cap_name.strip().upper()
     if not normalized:
@@ -58,14 +57,12 @@ def _client_has_capability(client: Any, cap_name: str) -> bool:
     has_cap_fn = getattr(client, "has_capability", None)
     if callable(has_cap_fn):
         res = has_cap_fn(normalized)
-        if isinstance(res, NonCallableMock):
+        if not isinstance(res, bool):
             return False
-        if bool(res):
+        if res:
             return True
         res_bytes = has_cap_fn(normalized.encode("ascii"))
-        if isinstance(res_bytes, NonCallableMock):
-            return False
-        return bool(res_bytes)
+        return isinstance(res_bytes, bool) and res_bytes
 
     caps_attr = getattr(client, "capabilities", None)
     raw_caps = caps_attr() if callable(caps_attr) else caps_attr
