@@ -7,6 +7,8 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
+    Integer,
     JSON,
     String,
     Text,
@@ -159,3 +161,32 @@ class Attachment(Base):
     )
 
     message: Mapped["MailMessage"] = relationship(back_populates="attachments")
+
+
+class StorageCleanupTask(Base):
+    """磁盘文件延迟重试清理队列，用于持久化删盘失败的零引用对象并在重试前二次校验零引用。"""
+
+    __tablename__ = "storage_cleanup_tasks"
+    __table_args__ = (
+        Index("ix_storage_cleanup_tasks_status_created_at", "status", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("workspaces.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("approvals.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), default="pending", index=True, nullable=False
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )

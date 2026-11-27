@@ -927,4 +927,255 @@ def test_zombie_delete_worker_aborts_stage2_and_stage3_when_reconciled(
     assert storage.exists(keys["raw1"])
 
 
+class _FlakyDeleteStorage(LocalDiskStorage):
+    """测试用存储包装器：可对指定 storage_key 在 delete 时注入 OSError。"""
+
+    def __init__(self, inner: LocalDiskStorage, fail_keys: set[str]) -> None:
+        self._inner = inner
+        self.fail_keys = set(fail_keys)
+
+    def put_bytes(self, key: str, data: bytes, compress: bool = True):
+        return self._inner.put_bytes(key, data, compress=compress)
+
+    def get_bytes(self, key: str, decompress: bool = True) -> bytes:
+        return self._inner.get_bytes(key, decompress=decompress)
+
+    def delete(self, key: str) -> None:
+        if key in self.fail_keys:
+            raise OSError(f"simulated disk lock on {key}")
+        self._inner.delete(key)
+
+    def exists(self, key: str) -> bool:
+        return self._inner.exists(key)
+
+    def verify_checksum(
+        self, key: str, expected_sha256: str, decompress: bool = True
+    ) -> bool:
+        return self._inner.verify_checksum(key, expected_sha256, decompress=decompress)
+
+
+def test_delete_approval_reports_actual_purged_and_queues_failed_disk_deletes(
+    delete_approval_env,
+) -> None:
+    """验证删盘部分失败时回执如实区分已清理与待重试数，并持久化队列且故障恢复后重试成功。"""
+    from app.approvals.service import retry_pending_storage_cleanups
+    from app.models.mail import StorageCleanupTask
+
+    client, sf, storage, _spy, ws_id, msg_ids, keys = delete_approval_env
+    flaky_storage = _FlakyDeleteStorage(storage, fail_keys={keys["unique_att"]})
+    app.dependency_overrides[get_storage] = lambda: flaky_storage
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 删除 m1：raw1 成功删盘，unique_att 抛 OSError 入队，shared_att 仍被 m2 引用不入删盘列表
+    created = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-disk-partial-fail-1",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+    res = client.post(f"/approvals/{created['id']}/approve", headers=headers)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "executed"
+    assert body["payload"]["deleted_count"] == 1
+    assert body["payload"]["purged_files_count"] == 1
+    assert body["payload"]["pending_purge_files_count"] == 1
+    assert body["payload"]["execution"]["stage"] == "completed"
+
+    assert not storage.exists(keys["raw1"])
+    assert storage.exists(keys["unique_att"])
+    assert storage.exists(keys["shared_att"])
+
+    approval_uuid = uuid.UUID(created["id"])
+    with sf() as db:
+        tasks = list(
+            db.scalars(
+                select(StorageCleanupTask).where(
+                    StorageCleanupTask.workspace_id == ws_id
+                )
+            )
+        )
+        assert len(tasks) == 1
+        assert tasks[0].approval_id == approval_uuid
+        assert tasks[0].storage_key == keys["unique_att"]
+        assert tasks[0].status == "pending"
+        assert tasks[0].attempts == 1
+        assert tasks[0].last_error == "OSError"
+
+    # 故障尚未恢复时重试：仍保持 pending 且递增 attempts
+    still_fail = retry_pending_storage_cleanups(
+        sf, storage=flaky_storage, workspace_id=ws_id
+    )
+    assert still_fail == {"completed": 0, "skipped_referenced": 0, "failed": 1}
+    assert storage.exists(keys["unique_att"])
+    with sf() as db:
+        t = db.scalar(select(StorageCleanupTask))
+        assert t is not None
+        assert t.status == "pending"
+        assert t.attempts == 2
+        assert t.last_error == "OSError"
+
+    # 故障解除后重试：成功删盘、任务标记 completed、审批回执计数同步更新
+    flaky_storage.fail_keys.clear()
+    recovered = retry_pending_storage_cleanups(
+        sf, storage=flaky_storage, workspace_id=ws_id
+    )
+    assert recovered == {"completed": 1, "skipped_referenced": 0, "failed": 0}
+    assert not storage.exists(keys["unique_att"])
+
+    with sf() as db:
+        t = db.scalar(select(StorageCleanupTask))
+        assert t is not None
+        assert t.status == "completed"
+        assert t.attempts == 3
+        assert t.last_error is None
+        rec = db.get(Approval, approval_uuid)
+        assert rec is not None
+        assert rec.payload["purged_files_count"] == 2
+        assert rec.payload["pending_purge_files_count"] == 0
+        assert rec.payload["execution"]["stage"] == "completed"
+
+
+def test_retry_cleanup_skips_key_re_referenced_by_new_message(
+    delete_approval_env,
+) -> None:
+    """验证待清理共享附件键在重试前若被新邮件再次引用，重试标记 skipped_referenced 且绝不删盘。"""
+    from app.approvals.service import retry_pending_storage_cleanups
+    from app.models.mail import StorageCleanupTask
+
+    client, sf, storage, _spy, ws_id, msg_ids, keys = delete_approval_env
+    flaky_storage = _FlakyDeleteStorage(storage, fail_keys={keys["shared_att"]})
+    app.dependency_overrides[get_storage] = lambda: flaky_storage
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 同时删除 m1 和 m2：raw1/raw2/unique_att 成功删盘，shared_att 归零引用但删盘抛 OSError 入队
+    created = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-shared-re-ref-1",
+            "message_ids": [str(msg_ids[0]), str(msg_ids[1])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+    res = client.post(f"/approvals/{created['id']}/approve", headers=headers)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["payload"]["deleted_count"] == 2
+    assert body["payload"]["purged_files_count"] == 3
+    assert body["payload"]["pending_purge_files_count"] == 1
+    assert storage.exists(keys["shared_att"])
+
+    # 在重试执行前，一封新同步的邮件再次引用相同的 shared_att storage_key
+    with sf() as db:
+        acc = db.scalar(select(EmailAccount).where(EmailAccount.workspace_id == ws_id))
+        folder = db.scalar(select(MailFolder).where(MailFolder.workspace_id == ws_id))
+        assert acc is not None and folder is not None
+        m3 = MailMessage(
+            workspace_id=ws_id,
+            account_id=acc.id,
+            folder_id=folder.id,
+            remote_key="INBOX:100:99",
+            internet_message_id="<m3-re-ref@qq.com>",
+            subject="新到达含相同附件邮件",
+            sender="new@example.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="新正文",
+            raw_mime_storage_key=f"{ws_id}/raw/{acc.id}/m3.eml.zst",
+            received_at=datetime(2026, 11, 27, 9, 0, tzinfo=UTC),
+            content_hash="9" * 64,
+        )
+        db.add(m3)
+        db.flush()
+        shared_bytes = b"shared-pdf-content"
+        db.add(
+            Attachment(
+                workspace_id=ws_id,
+                message_id=m3.id,
+                filename="shared-again.pdf",
+                content_type="application/pdf",
+                size_bytes=len(shared_bytes),
+                checksum_sha256=hashlib.sha256(shared_bytes).hexdigest(),
+                storage_key=keys["shared_att"],
+            )
+        )
+        db.commit()
+
+    # 解除磁盘故障后重试：因仍被新邮件附件引用，必须跳过删盘并标 skipped_referenced
+    flaky_storage.fail_keys.clear()
+    summary = retry_pending_storage_cleanups(
+        sf, storage=flaky_storage, workspace_id=ws_id
+    )
+    assert summary == {"completed": 0, "skipped_referenced": 1, "failed": 0}
+    assert storage.exists(keys["shared_att"])
+    assert storage.get_bytes(keys["shared_att"]) == b"shared-pdf-content"
+
+    with sf() as db:
+        task = db.scalar(
+            select(StorageCleanupTask).where(
+                StorageCleanupTask.storage_key == keys["shared_att"]
+            )
+        )
+        assert task is not None
+        assert task.status == "skipped_referenced"
+        assert task.attempts == 2
+        rec = db.get(Approval, uuid.UUID(created["id"]))
+        assert rec is not None
+        assert rec.payload["purged_files_count"] == 3
+        assert rec.payload["pending_purge_files_count"] == 0
+
+
+def test_scheduler_poll_triggers_pending_storage_cleanup_retry(
+    delete_approval_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证定时同步调度轮询时会自动触发待清理磁盘队列重试。"""
+    import app.sync.scheduler as scheduler_mod
+    from app.models.mail import StorageCleanupTask
+
+    _client, sf, storage, _spy, ws_id, _msg_ids, keys = delete_approval_env
+    orphan_key = f"{ws_id}/attachments/orphan-retry-file.zst"
+    storage.put_bytes(orphan_key, b"orphan-data", compress=True)
+    assert storage.exists(orphan_key)
+
+    with sf() as db:
+        # 将账号设为 disconnected，仅验证 poll_connected_accounts 也会执行待清理重试
+        acc = db.scalar(select(EmailAccount).where(EmailAccount.workspace_id == ws_id))
+        assert acc is not None
+        acc.connection_status = "disconnected"
+        db.add(
+            StorageCleanupTask(
+                workspace_id=ws_id,
+                approval_id=None,
+                storage_key=orphan_key,
+                status="pending",
+                attempts=1,
+                last_error="OSError",
+            )
+        )
+        db.commit()
+
+    monkeypatch.setattr(scheduler_mod, "get_session_factory", lambda: sf)
+    monkeypatch.setattr(scheduler_mod, "get_storage", lambda: storage)
+
+    manager = scheduler_mod.SyncSchedulerManager()
+    manager.poll_connected_accounts()
+
+    assert not storage.exists(orphan_key)
+    with sf() as db:
+        task = db.scalar(
+            select(StorageCleanupTask).where(
+                StorageCleanupTask.storage_key == orphan_key
+            )
+        )
+        assert task is not None
+        assert task.status == "completed"
+        assert task.attempts == 2
+        assert task.last_error is None
+
+
+
 

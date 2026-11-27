@@ -41,6 +41,7 @@ from app.models.mail import (
     MailDeletionTombstone,
     MailFolder,
     MailMessage,
+    StorageCleanupTask,
 )
 from app.providers.base import OutboundEmailMessage
 from app.providers.factory import MailProviderBuilder, MailSenderBuilder
@@ -1417,15 +1418,16 @@ def _execute_delete_mail_approval(
                             sorted(candidate_att_keys - still_used_att)
                         )
 
+                safe_delete_keys = list(dict.fromkeys(safe_delete_keys))
+                pending_initial = len(safe_delete_keys) if storage is not None else 0
                 done_payload = _merge_execution_stage(
                     rec.payload,
                     stage="completed",
                     extra_payload={
                         "deleted_count": deleted_count,
                         "remote_trashed_count": remote_trashed_count,
-                        "purged_files_count": (
-                            len(safe_delete_keys) if storage is not None else 0
-                        ),
+                        "purged_files_count": 0,
+                        "pending_purge_files_count": pending_initial,
                         "error_code": None,
                     },
                 )
@@ -1483,26 +1485,222 @@ def _execute_delete_mail_approval(
                 code="local_cleanup_failed",
             ) from exc
 
-        # 事务提交后仍在工作区存储锁内快速清理零引用本地磁盘文件，防止与并发同步发生竞态
+        # 事务提交后仍在工作区存储锁内逐个删盘，并开启短事务如实回写删盘回执与失败重试队列
+        actually_purged = 0
+        failed_entries: list[tuple[str, str]] = []
         if storage is not None and safe_delete_keys:
             for key in safe_delete_keys:
                 try:
                     storage.delete(key)
+                    actually_purged += 1
                 except Exception as exc:
+                    err_name = type(exc).__name__[:255]
+                    failed_entries.append((key, err_name))
                     logger.warning(
                         "Post-delete disk cleanup failed approval_id=%s err=%s",
                         approval_id,
-                        type(exc).__name__,
+                        err_name,
                     )
 
+            try:
+                with session_factory() as receipt_db:
+                    rec_receipt = _get_approval_detail_raw(
+                        receipt_db, workspace_id=workspace_id, approval_id=approval_id
+                    )
+                    rec_receipt.payload = {
+                        **dict(rec_receipt.payload or {}),
+                        "purged_files_count": actually_purged,
+                        "pending_purge_files_count": len(failed_entries),
+                    }
+                    rec_receipt.updated_at = _next_monotonic_utc(
+                        rec_receipt.updated_at
+                    )
+                    for failed_key, err_name in failed_entries:
+                        receipt_db.add(
+                            StorageCleanupTask(
+                                workspace_id=workspace_id,
+                                approval_id=approval_id,
+                                storage_key=failed_key,
+                                status="pending",
+                                attempts=1,
+                                last_error=err_name,
+                            )
+                        )
+                    receipt_db.commit()
+                    receipt_db.refresh(rec_receipt)
+                    final_rec = rec_receipt
+            except Exception as exc:
+                logger.warning(
+                    "Post-delete receipt update failed approval_id=%s err=%s",
+                    approval_id,
+                    type(exc).__name__,
+                )
+
     logger.info(
-        "Approval delete_mail executed approval_id=%s deleted=%d remote_trashed=%d purged_files=%d",
+        "Approval delete_mail executed approval_id=%s deleted=%d remote_trashed=%d purged_files=%d pending_purge_files=%d",
         approval_id,
         final_rec.payload.get("deleted_count", 0),
         remote_trashed_count,
-        len(safe_delete_keys),
+        actually_purged,
+        len(failed_entries),
     )
     return final_rec
+
+
+def retry_pending_storage_cleanups(
+    session_factory: sessionmaker[Session],
+    *,
+    storage: StorageBackend,
+    workspace_id: uuid.UUID | None = None,
+    limit: int = 100,
+) -> dict[str, int]:
+    """按工作区加存储协调锁重试待清理磁盘对象；删盘前必须重新核对零引用以防误删新邮件共享文件。
+
+    若对象已被新同步邮件的原始 MIME 或附件重新引用，则直接标记为 skipped_referenced 绝不删盘；
+    删盘成功时同步回写对应审批单的 purged_files_count 与 pending_purge_files_count。
+    """
+    safe_limit = max(1, min(limit, 500))
+    with session_factory() as db:
+        stmt = select(StorageCleanupTask.id, StorageCleanupTask.workspace_id).where(
+            StorageCleanupTask.status == "pending"
+        )
+        if workspace_id is not None:
+            stmt = stmt.where(StorageCleanupTask.workspace_id == workspace_id)
+        stmt = stmt.order_by(StorageCleanupTask.created_at.asc()).limit(safe_limit)
+        rows = list(db.execute(stmt).all())
+
+    if not rows:
+        return {"completed": 0, "skipped_referenced": 0, "failed": 0}
+
+    ws_task_ids: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
+    for task_id, ws_id in rows:
+        ws_task_ids[ws_id].append(task_id)
+
+    completed = 0
+    skipped_referenced = 0
+    failed = 0
+
+    for ws_id, task_ids in ws_task_ids.items():
+        with get_workspace_storage_lock(ws_id):
+            with session_factory() as db:
+                pending_tasks = list(
+                    db.scalars(
+                        select(StorageCleanupTask)
+                        .where(
+                            StorageCleanupTask.workspace_id == ws_id,
+                            StorageCleanupTask.id.in_(task_ids),
+                            StorageCleanupTask.status == "pending",
+                        )
+                        .order_by(StorageCleanupTask.created_at.asc())
+                    )
+                )
+                if not pending_tasks:
+                    continue
+
+                candidate_keys = list({t.storage_key for t in pending_tasks})
+                used_raw = set(
+                    db.scalars(
+                        select(MailMessage.raw_mime_storage_key).where(
+                            MailMessage.raw_mime_storage_key.in_(candidate_keys)
+                        )
+                    )
+                )
+                used_att = set(
+                    db.scalars(
+                        select(Attachment.storage_key).where(
+                            Attachment.storage_key.in_(candidate_keys)
+                        )
+                    )
+                )
+                still_referenced = used_raw | used_att
+                work_items = [
+                    (t.id, t.approval_id, t.storage_key) for t in pending_tasks
+                ]
+
+            outcomes: list[tuple[uuid.UUID, uuid.UUID | None, str, str | None]] = []
+            for task_id, approval_id, storage_key in work_items:
+                if storage_key in still_referenced:
+                    outcomes.append((task_id, approval_id, "skipped_referenced", None))
+                    continue
+                try:
+                    storage.delete(storage_key)
+                except Exception as exc:
+                    err_name = type(exc).__name__[:255]
+                    logger.warning(
+                        "Retry storage cleanup failed task_id=%s workspace_id=%s err=%s",
+                        task_id,
+                        ws_id,
+                        err_name,
+                    )
+                    outcomes.append((task_id, approval_id, "failed", err_name))
+                else:
+                    outcomes.append((task_id, approval_id, "completed", None))
+
+            with session_factory() as db:
+                approval_purged_delta: dict[uuid.UUID, int] = defaultdict(int)
+                approval_resolved_delta: dict[uuid.UUID, int] = defaultdict(int)
+                for task_id, approval_id, outcome, err_name in outcomes:
+                    task_row = db.scalar(
+                        select(StorageCleanupTask).where(
+                            StorageCleanupTask.id == task_id,
+                            StorageCleanupTask.workspace_id == ws_id,
+                            StorageCleanupTask.status == "pending",
+                        )
+                    )
+                    if task_row is None:
+                        continue
+                    task_row.attempts = int(task_row.attempts or 0) + 1
+                    task_row.updated_at = _next_monotonic_utc(task_row.updated_at)
+                    if outcome == "completed":
+                        task_row.status = "completed"
+                        task_row.last_error = None
+                        completed += 1
+                        if approval_id is not None:
+                            approval_purged_delta[approval_id] += 1
+                            approval_resolved_delta[approval_id] += 1
+                    elif outcome == "skipped_referenced":
+                        task_row.status = "skipped_referenced"
+                        task_row.last_error = None
+                        skipped_referenced += 1
+                        if approval_id is not None:
+                            approval_resolved_delta[approval_id] += 1
+                    else:
+                        task_row.status = "pending"
+                        task_row.last_error = err_name
+                        failed += 1
+
+                for app_id, resolved_cnt in approval_resolved_delta.items():
+                    app_rec = db.scalar(
+                        select(Approval).where(
+                            Approval.id == app_id,
+                            Approval.workspace_id == ws_id,
+                        )
+                    )
+                    if app_rec is None:
+                        continue
+                    cur_payload = dict(app_rec.payload or {})
+                    prev_purged = int(cur_payload.get("purged_files_count") or 0)
+                    prev_pending = int(
+                        cur_payload.get("pending_purge_files_count") or 0
+                    )
+                    app_rec.payload = {
+                        **cur_payload,
+                        "purged_files_count": (
+                            prev_purged + approval_purged_delta[app_id]
+                        ),
+                        "pending_purge_files_count": max(
+                            0, prev_pending - resolved_cnt
+                        ),
+                    }
+                    app_rec.updated_at = _next_monotonic_utc(app_rec.updated_at)
+
+                db.commit()
+
+    return {
+        "completed": completed,
+        "skipped_referenced": skipped_referenced,
+        "failed": failed,
+    }
 
 
 def approve_and_execute(

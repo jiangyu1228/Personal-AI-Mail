@@ -378,10 +378,18 @@ export default function ApprovalsAuditPage() {
                                     : "仅清理本地"}
                                 </Badge>
                                 {item.status === "executed" && (
-                                  <span>
-                                    已清除 {p.deleted_count ?? 0} 封记录，清理无引用文件{" "}
-                                    {p.purged_files_count ?? 0} 个
-                                  </span>
+                                  <>
+                                    <span>
+                                      已清除 {p.deleted_count ?? 0} 封记录，清理无引用文件{" "}
+                                      {p.purged_files_count ?? 0} 个
+                                    </span>
+                                    {(p.pending_purge_files_count ?? 0) > 0 && (
+                                      <Badge variant="warning" className="gap-1">
+                                        <AlertTriangle className="h-3 w-3" />
+                                        待重试清理 {p.pending_purge_files_count} 个
+                                      </Badge>
+                                    )}
+                                  </>
                                 )}
                               </div>
                               {delMsgs.length > 0 && (

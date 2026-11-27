@@ -231,6 +231,7 @@ export interface DeleteMailApprovalPayload {
   deleted_count?: number;
   remote_trashed_count?: number;
   purged_files_count?: number;
+  pending_purge_files_count?: number;
   error_code?: string | null;
 }
 
