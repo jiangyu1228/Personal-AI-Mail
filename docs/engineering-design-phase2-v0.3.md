@@ -3,8 +3,8 @@
 > **基线引用（只读）**：[`docs/engineering-design-v0.2.md`](./engineering-design-v0.2.md) ｜ **工程约束**：[`docs/architecture-constraints.md`](./architecture-constraints.md) ｜ **进度跟踪**：[`docs/development-progress.md`](./development-progress.md)
 >
 > **版本**：v0.3（Phase 2 / M4~M6）  
-> **日期**：2026-11-26  
-> **定位**：在一阶段（M0~M3：QQ 邮箱同步、云端 AI 整理与敏感拦截、SMTP 审批发信）闭环基础上，演进为**高效邮件管理与检索 + 多账户统一收件箱 + Gmail 接入**的二阶段完整架构。
+> **日期**：2026-11-27（追加准实时收信方案 1）  
+> **定位**：在一阶段（M0~M3：QQ 邮箱同步、云端 AI 整理与敏感拦截、SMTP 审批发信）闭环基础上，演进为**高效邮件管理与检索 + 多账户统一收件箱与准实时收信 + Gmail 接入**的二阶段完整架构。
 
 ---
 
@@ -12,19 +12,20 @@
 
 ### 1. 业务目标
 1. **高效邮件管理、快速查询与安全删除（M4）**：升级中英文联合检索性能与筛选能力，补齐批量管理、本地回收站（软删除防同步复活）以及符合安全红线的永久删除审批闭环（`delete_mail`）。
-2. **多账户统一管理与多用户登录扩展（M5）**：以**单工作区绑定多邮箱账号（多 QQ + 多 Gmail 聚合收件箱）**为核心完善多账号体验，同时兼容扩展**多系统用户注册/登录与工作区切换**能力。
+2. **多账户统一管理、准实时收信与多用户登录扩展（M5）**：以**单工作区绑定多邮箱账号（多 QQ + 多 Gmail 聚合收件箱）**为核心完善多账号体验；同步落地**准实时收信（1 分钟高频增量轮询 + 前端 SSE 实时推送）**；兼容扩展**多系统用户注册/登录与工作区切换**能力。
 3. **谷歌邮箱（Gmail）接入与协议层演进（M6）**：在不破坏现有 QQ 邮箱协议与数据契约的前提下，演进 `MailProvider` / `MailSender` 与凭据体系，采用**渐进双轨架构**（优先落地 Gmail App Password IMAP/SMTP，同时完整预留 Google OAuth 2.0 + Gmail REST API 与出站代理支持）。
 
 ### 2. 非目标（二阶段暂不做）
 - 不引入独立外部搜索引擎（Elasticsearch / Meilisearch）或向量检索（pgvector），避免增加运维复杂度与破坏 `workspace_id` 事务一致性。
 - 不改变一阶段安全红线：敏感邮件本地前置拦截、发信与永久删信人工二次确认、附件二进制不自动上传云端 LLM。
-- 暂不做 HTML 富文本邮件清洗渲染与桌面/移动端原生客户端（保持响应式 Next.js Web）。
+- 暂不做 HTML 富文本邮件清洗渲染、IMAP IDLE 长连接与 Gmail Pub/Sub 公网 Webhook，以及桌面/移动端原生客户端（保持响应式 Next.js Web）。
 
 ### 3. 架构默认策略（开工前可按需微调）
 
 | 决策项 | 本设计默认推荐策略 | 可切换/扩展项 |
 | :--- | :--- | :--- |
 | **多账户语义（M5）** | **优先 M5.1 单用户多邮箱聚合**（同一工作区绑定多个 QQ/Gmail 账号并统一收发）；**同步预留 M5.2 多用户注册与切换**（受 `AUTH_ALLOW_SELF_REGISTER` 开关控制，默认关闭防公网滥用） | 若需开放多人使用，仅需开启配置并启用 M5.2 路由与前端入口 |
+| **收信实时性（M5，已定案）** | **方案 1：后端 1 分钟轻量增量轮询 + 前端 SSE 实时推送 + 标签页切回自动刷新**（新邮件入库与 AI 整理完成即推前端自动刷新，不挑 QQ/Gmail 且无需公网回调） | 后续若有秒级验证码收信强诉求，可在协议层按需追加 IMAP IDLE |
 | **Gmail 接入路线（M6）** | **双轨渐进（先 M6.1 后 M6.2）**：M6.1 复用 IMAP/SMTP + 16 位应用专用密码快速落地；M6.2 按需启用 Google OAuth 2.0 + Gmail REST API（支持 HTTP 代理与 `historyId` 增量） | 若已备好 Google Cloud OAuth 凭据且需走 HTTP 代理，可直接实施 M6.2 |
 | **删除远端联动（M4）** | **软删除仅本地回收站**（写 `deleted_at`，绝不动远端）；**永久删除走 `approvals` 二次确认**，默认彻底清理本地记录与无引用磁盘文件，支持在审批单中显式勾选 `sync_remote_trash=true` 联动移入远端垃圾箱 | 如坚持绝对只读远端，可保持默认 `sync_remote_trash=false` |
 
@@ -44,15 +45,17 @@
   }
 }}%%
 flowchart LR
-    Web["Next.js Web（多账号聚合 / 回收站 / Ctrl+K 检索 / 审批确认）"] -->|HTTPS + Bearer JWT + X-Workspace-Id| API["FastAPI 模块化单体"]
+    Web["Next.js Web（多账号聚合 / 回收站 / Ctrl+K 检索 / SSE 实时刷新 / 审批确认）"] -->|HTTPS + Bearer JWT + X-Workspace-Id| API["FastAPI 模块化单体"]
+    Events -.->|"SSE 事件流（仅推送元数据，无正文）"| Web
 
     subgraph Core["FastAPI 业务域（backend/app/）"]
         Auth["auth（JWT / 多用户可选扩展 / 工作区校验）"]
         Accounts["accounts（多邮箱绑定 / 别名色标 / 凭据封装）"]
         Mail["mail（pg_trgm 快速检索 / 批量管理 / 回收站 / 统计）"]
         Approvals["approvals（send_mail & delete_mail CAS 审批机）"]
-        Sync["sync（多账号调度 / 墓碑防复活 / 断点续传）"]
+        Sync["sync（1 分钟高频轮询 / 墓碑防复活 / 断点续传）"]
         AI["ai（本地敏感拦截 / 云端 LLM / 拟稿）"]
+        Events["events（按 workspace_id 隔离的 SSE 事件广播）"]
         Providers["providers（MailProvider & MailSender 抽象工厂）"]
     end
 
@@ -62,6 +65,9 @@ flowchart LR
     API --> Approvals
     API --> Sync
     API --> AI
+    API --> Events
+    Sync --> Events
+    AI --> Events
     Accounts --> Providers
     Sync --> Providers
     Approvals --> Providers
@@ -229,6 +235,48 @@ flowchart TD
   - `apiClient` 支持读取并持久化当前选中的 `workspaceId`，所有请求自动附带 `X-Workspace-Id`（后端 `get_current_workspace` 已完整支持 fail-closed 校验）；
   - 顶栏用户菜单展示当前用户邮箱、工作区切换器（若用户属于多个工作区）、修改密码弹窗与退出登录。
 
+#### 3. M5.3 准实时收信与前端事件推送（方案 1：高频轮询 + SSE，已定案）
+为解决当前“后端 5 分钟轮询 + 前端无自动推送”导致的收信延迟问题，采用低运维、跨服务商（QQ 邮箱 / Gmail 通用）且稳定性最高的**方案 1**：
+
+```mermaid
+%%{init: {
+  "flowchart": {
+    "nodeSpacing": 14,
+    "rankSpacing": 18,
+    "padding": 5,
+    "curve": "basis"
+  }
+}}%%
+flowchart LR
+    Sched["APScheduler（每 1 分钟轻量增量探测）"] -->|"无新邮件：仅查 UIDNEXT/historyId 即返回"| SyncSvc["sync/service.py"]
+    SyncSvc -->|"有新邮件：落盘入库后广播 mail.synced"| Bus["WorkspaceEventBus（按 workspace_id 隔离）"]
+    AISvc["ai/service.py（分析完成后广播 ai.analyzed）"] --> Bus
+    Bus -->|"SSE 文本流 + 25s 心跳"| SSE["GET /events/stream（无 DB 事务）"]
+    SSE -->|"fetch ReadableStream（带 Bearer JWT + X-Workspace-Id）"| Web["Next.js 收件箱（500ms 防抖静默刷新 + 新邮件轻提示）"]
+    Vis["标签页切回 visibilitychange"] -->|">30s 自动兜底刷新"| Web
+```
+
+- **后端高频轻量增量轮询（`core/config.py` & `sync/scheduler.py`）**：
+  - 将 [`compose.yaml`](../compose.yaml) 与 [`.env.example`](../.env.example) 的默认轮询间隔调整为 `SYNC_INTERVAL_MINUTES=1`（同时支持可选配置 `SYNC_INTERVAL_SECONDS: int | None = None`，最小不低于 30 秒，防止过于频繁触发 QQ/Gmail 限流）；保留 `SYNC_SCHEDULER_ENABLED` 代码级默认 `False`（单元测试安全）与 Compose/生产默认 `true`。
+  - 调度任务保持 `max_instances=1`、`coalesce=True` 与按 `account_id` 独立同步锁；无新邮件时仅执行轻量的 `UIDNEXT` / `historyId` 探测即迅速释放连接，避免资源浪费。
+- **后端工作区隔离事件总线与 SSE 接口（`core/events.py` + `events` 路由）**：
+  - **接口**：`GET /events/stream`（`text/event-stream`，需经过标准 `get_current_workspace` 鉴权）。
+  - **关键鉴权安全设计**：浏览器原生 `EventSource` 不支持自定义 `Authorization` 请求头，**严禁将 JWT `access_token` 拼接到 URL 查询参数中**（防代理/访问日志泄露）。前端统一通过 `fetch` + `ReadableStream` 携带 `Authorization: Bearer <token>` 与 `X-Workspace-Id` 读取 SSE 流，无缝复用现有 `apiClient` 的 `401` 自动刷新令牌逻辑。
+  - **严格生命周期与短事务约束**：
+    - `get_current_workspace` 鉴权通过后，在进入长连接 `StreamingResponse` 异步生成器前**立即释放数据库会话**，SSE 挂起期间绝不占用任何数据库连接池槽位。
+    - 每个客户端连接在内存中注册到 `workspace_id` 对应的有界 `asyncio.Queue`（如 `maxsize=64`，满队丢弃旧事件防慢消费者撑爆内存）；连接断开或取消时在 `finally` 中必然反注册清理。
+    - 每 25 秒输出一次 SSE 心跳注释 `: ping\n\n`，防止浏览器或反向代理切断空闲长连接（响应头附带 `Cache-Control: no-cache`、`X-Accel-Buffering: no`）。
+  - **事件契约（仅传元数据，零敏感内容）**：
+    - `mail.synced`：`{"account_id": "...", "run_id": "...", "saved_count": 2, "timestamp": "..."}`
+    - `ai.analyzed`：`{"message_id": "...", "status": "completed|blocked_by_rule|failed", "category": "工作", "timestamp": "..."}`
+    - `sync.status`：`{"account_id": "...", "run_id": "...", "status": "running|completed|failed", "progress": {...}, "timestamp": "..."}`
+    - 严禁在事件载荷中携带邮件正文、发件人敏感片段、主题敏感片段、授权码或 Token。
+- **前端准实时接收与容错（`frontend/apps/web`）**：
+  - 封装统一 `subscribeWorkspaceEvents` 客户端（基于 `fetch` 流式解析 SSE `event:` / `data:` 帧），支持 `AbortController` 页面卸载即断连、遇 `401` 刷新令牌后重连、网络异常按指数退避重连（`1s -> 2s -> 5s -> 最大 30s`）。
+  - 收到 `mail.synced`（`saved_count > 0`）时，以 500ms 防抖静默刷新邮件列表与 `GET /mail/stats` 未读计数，并在顶部展示可关闭轻提示（如“刚刚收到 2 封新邮件”），**不打断用户当前正在阅读的详情或写信草稿**。
+  - 收到 `ai.analyzed` 时局部刷新列表与详情中对应邮件的 AI 分类/摘要/待办。
+  - 监听 `document.visibilitychange`：当用户切回标签页且距离上次刷新超过 30 秒时自动静默刷新一次，兜底电脑休眠唤醒或短时断网场景。
+
 ---
 
 ### 模块 M6：Gmail 接入与多服务商协议层演进
@@ -279,7 +327,8 @@ flowchart TD
 | `app/approvals/service.py`、`router.py` | M3 发信弹窗、审批页、M3 审批单测 | 保留 `POST /approvals/send-mail` 与 `approve/reject` 既有契约；按 `action_type` 内部派发，不改 `send_mail` 执行路径 |
 | `app/providers/smtp_qq.py`、`imap_qq.py`、`factory.py` | `accounts`、`sync`、`approvals`、M1/M3 单测 | 抽基类后保留 `QQImapProvider`、`QQSmtpProvider`、`build_mime_email` 原名与构造签名；`factory` 默认兼容原有 3 参数调用 |
 | `app/accounts/router.py`、`schemas.py` | 前端账号页、M1 账号单测 | `BindImapAccountRequest.provider` 默认 `"imap_qq"`，不传时行为与一阶段完全一致 |
-| `app/sync/service.py` | APScheduler、手动同步、M1/M2 单测 | 新增墓碑过滤为纯增量逻辑；现有 `remote_key` 去重与 `resume_state` 断点续传格式保持不变 |
+| `app/sync/service.py`、`scheduler.py` | APScheduler、手动同步、M1/M2 单测 | 新增墓碑过滤与事件广播为纯增量逻辑；现有 `remote_key` 去重与 `resume_state` 断点续传格式保持不变；事件发布失败绝不中断同步主流程 |
+| `app/core/events.py`（新增） | `sync`、`ai`、SSE 路由 | 独立轻量模块，无订阅者时 `publish` 为 O(1) 空操作，不引入第三方 MQ 依赖（预留后续切 Redis Pub/Sub 接口） |
 | `app/storage/base.py`、`local_disk.py` | `sync`、`mail`、M0 存储单测 | 新增 `delete(key)` 方法并做好路径穿越校验与文件不存在幂等返回 |
 
 ---
@@ -296,12 +345,13 @@ flowchart TD
 | **永久删除审批** | 实现 `POST /approvals/delete-mail`、`approve` 派发与磁盘零引用安全清理；补充 `StorageBackend.delete` | 未确认绝不物理删库或删盘；重复 `approve` 幂等；共享 SHA-256 附件不被误删 |
 | **Web 管理与搜索 UI** | 列表多选工具栏、回收站视图、高级筛选条、`Ctrl+K` 快捷检索、搜索词高亮、永久删除二次确认弹窗 | `npm test`、`typecheck`、`next build` 通过，移动端与暗夜模式显示正常 |
 
-### 节点 M5：多账户体验完善与多用户登录扩展（预计 2~3 天）
+### 节点 M5：多账户体验、准实时收信与多用户扩展（预计 3~4 天）
 
 | 模块 | 开发任务 | 验收标准 |
 | :--- | :--- | :--- |
 | **多邮箱元数据** | 编写 `0003` 迁移；实现 `PATCH /accounts/{id}` 与 `POST /sync/trigger-all` | 账号别名/色标/默认发件人持久化正确；全部同步跳过运行中账号且不互锁 |
 | **Web 聚合收件箱** | 侧边栏多账号分组与未读计数、列表账号色标徽章、发信/回复智能选号、一键全部同步 | 多邮箱切换与聚合展示无竞态错乱，发信审批明确展示所选发件账号 |
+| **准实时收信（方案 1）** | 调整默认增量轮询为 1 分钟（可选秒级下限 30s）；实现 `WorkspaceEventBus` 与 `GET /events/stream`（无 DB 连接占用 + 25s 心跳）；前端接入 `fetch` SSE 流、防抖刷新、断线退避重连与 `visibilitychange` 兜底 | 新邮件入库与 AI 整理完成后前端自动刷新并提示；跨工作区事件严格隔离；断连清理订阅无泄漏 |
 | **多用户扩展（可选）** | 实现 `GET /auth/capabilities`、`POST /auth/register`（开关控制）、`POST /auth/change-password`、CLI `create-user` 与前端切换器 | 关闭开关时注册返回 `403`；开启后不同用户工作区数据 100% 隔离 |
 
 ### 节点 M6：Gmail 接入与协议层演进（M6.1 预计 2~3 天；M6.2 预计 3~4 天）
@@ -309,7 +359,7 @@ flowchart TD
 | 模块 | 开发任务 | 验收标准 |
 | :--- | :--- | :--- |
 | **协议层重构** | 抽出 `GenericImapProvider` / `GenericSmtpProvider` 与 `CredentialEnvelope`；编写 `0004` 迁移 | 原有 QQ IMAP/SMTP 及全部 M1~M3 回归测试 100% 通过 |
-| **M6.1 Gmail IMAP/SMTP** | 实现 `GmailImapProvider` / `GmailSmtpProvider`，扩展 `POST /accounts/imap` 支持 `imap_gmail`，处理 `[Gmail]/All Mail` 防重与 `\Trash` 映射 | Mock Gmail IMAP/SMTP 绑定、同步、发信与选定删信单测全通过；前端可按服务商引导绑定 |
+| **M6.1 Gmail IMAP/SMTP** | 实现 `GmailImapProvider` / `GmailSmtpProvider`，扩展 `POST /accounts/imap` 支持 `imap_gmail` 与 `[Gmail]/All Mail` 防重规则，前端支持分服务商引导绑定 | Mock Gmail IMAP/SMTP 绑定、同步、发信与选定删信单测全通过；前端可按服务商引导绑定 |
 | **M6.2 Gmail OAuth2（按需）** | 实现 OAuth PKCE/state 授权回调、加密令牌自动刷新、`OUTBOUND_HTTP_PROXY` 代理支持、`GmailApiProvider` / `GmailApiSender` 与 `reauth_required` 状态 | Mock Google OAuth/Gmail REST API 完整覆盖授权、刷新、7 天失效降级与 `historyId` 增量同步 |
 
 ---
@@ -318,9 +368,9 @@ flowchart TD
 
 1. **禁止依赖真实外网**：所有新增 `pytest` 单元测试与集成测试必须对 IMAP、SMTP、Google OAuth Token Endpoint、Gmail REST API 与 LLM 进行本地 Mock。
 2. **安全回归必测项**：
-   - 跨工作区批量操作、查询统计、提交/审批 `delete_mail`、修改他人账号元数据必须返回 `403`/`404`（fail-closed）。
-   - 任何错误响应与日志均不得回显 QQ 授权码、Gmail 应用专用密码、OAuth `access_token`/`refresh_token` 或 `client_secret`。
-   - 外部网络调用（远端 `move_to_trash`、OAuth 换票/刷新、Gmail API 拉信）期间不得持有数据库事务。
+   - 跨工作区批量操作、查询统计、提交/审批 `delete_mail`、修改他人账号元数据及 SSE 事件订阅必须严格隔离（`403`/`404` 或不接收其他工作区事件，fail-closed）。
+   - 任何错误响应、SSE 事件载荷与日志均不得回显邮件敏感正文、QQ 授权码、Gmail 应用专用密码、OAuth `access_token`/`refresh_token` 或 `client_secret`；禁止通过 URL Query 传递 JWT。
+   - 外部网络调用（远端 `move_to_trash`、OAuth 换票/刷新、Gmail API 拉信）与 SSE 长连接挂起期间不得持有数据库事务或连接。
 3. **每次里程碑交付必跑检查**：
    - 后端：`backend\.venv\Scripts\pytest.exe -v`
    - 迁移静态 SQL 检查：`backend\.venv\Scripts\alembic.exe upgrade head --sql`
