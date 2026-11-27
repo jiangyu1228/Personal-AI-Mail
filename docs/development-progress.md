@@ -72,6 +72,7 @@
 ---
 
 ## 更新记录
+- **2026-11-27**：完成 [M0–M4 工程审计报告](./engineering-audit-m0-m4-2026-11-27.md) 二次源码复核并追加 7 项延伸风险与整改边界约束（含 Redis 端口收口、`UIDPLUS` 前置探测、默认规则一次性初始化语义、防拉信死循环、崩溃审批单严禁自动重发、`handleReanalyze` 同类前端闭包竞态等），同步制定分阶段整改计划 [M0–M4 审计整改实施计划](./superpowers/plans/2026-11-27-m0-m4-audit-remediation.md)（Phase A 覆盖 P0+P1 作为 M5 准入门槛，Phase B 覆盖 P2 体验与性能优化）。
 - **2026-11-27**：新增 [M0–M4 工程审计报告](./engineering-audit-m0-m4-2026-11-27.md)，记录 1 项发布阻塞、7 项高优先级问题和 3 项优化。已核对离线迁移 SQL 与相关依赖行为，后续按报告补齐修复与验收。
 - **2026-11-27**：完成二阶段 **M4 高效查询、批量管理与永久删除审批闭环** 全部前后端开发、独立代码审查及 7 项审查加固（含同步写盘前墓碑/已存在预过滤防敏感文件磁盘复活、并发删信 `ON CONFLICT DO NOTHING` 墓碑幂等、工作区级存储引用协调锁防共享附件删盘竞态、`sync_remote_trash` 远端 `UIDVALIDITY` 校验、`/ai/analyze-pending` 排除回收站邮件、前端回收站预览不误标已读与切视图同步清空勾选；后端 `pytest` 54/54 通过、前端 `npm test` 8/8、`typecheck`、`next build` 通过，`alembic upgrade head --sql` 与 `docker compose config --quiet` 通过）。
 - **2026-11-27**：在 [`docs/engineering-design-phase2-v0.3.md`](./engineering-design-phase2-v0.3.md) 中追加二阶段准实时收信方案 1（M5.3：后端 1 分钟轻量增量轮询 + 按 `workspace_id` 隔离的 `GET /events/stream` SSE 推送 + 前端 `fetch` 流式鉴权接入、防抖静默刷新与 `visibilitychange` 兜底），并同步更新 M5 里程碑检查表。
