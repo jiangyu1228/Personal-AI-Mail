@@ -210,7 +210,7 @@ def test_sync_skips_soft_deleted_and_tombstoned_messages_on_reconcile_and_initia
         storage=storage,
     )
 
-    # 将 uid=1 软删除，将 uid=2 物理删除并写入墓碑
+    # 将 uid=1 软删除，将 uid=2 物理删除、清理磁盘原文并写入墓碑
     with SF() as db:
         msg1 = db.scalar(
             select(MailMessage).where(MailMessage.remote_key == "INBOX:7777:1")
@@ -219,6 +219,7 @@ def test_sync_skips_soft_deleted_and_tombstoned_messages_on_reconcile_and_initia
             select(MailMessage).where(MailMessage.remote_key == "INBOX:7777:2")
         )
         assert msg1 is not None and msg2 is not None
+        msg2_raw_key = msg2.raw_mime_storage_key
         msg1.deleted_at = utc_now()
         msg1.deleted_reason = "user_trash"
         db.add(
@@ -232,6 +233,9 @@ def test_sync_skips_soft_deleted_and_tombstoned_messages_on_reconcile_and_initia
         )
         db.delete(msg2)
         db.commit()
+
+    storage.delete(msg2_raw_key)
+    assert not storage.exists(msg2_raw_key)
 
     # 1) reconcile 同步不得重新拉取或复活 uid=1 / uid=2
     provider.fetched_uids.clear()
@@ -248,8 +252,10 @@ def test_sync_skips_soft_deleted_and_tombstoned_messages_on_reconcile_and_initia
         storage=storage,
     )
     assert provider.fetched_uids == []
+    assert not storage.exists(msg2_raw_key)
 
-    # 2) 强制 initial 全量重跑也不得复活 uid=2 或覆盖 uid=1 的软删除状态
+    # 2) 强制 initial 全量重跑也不得拉取 uid=2、不得把已永久删除的 .eml.zst 重新写回磁盘
+    provider.fetched_uids.clear()
     with SF() as db:
         run3 = create_sync_run(
             db, workspace_id=ws_id, account_id=acc_id, requested_mode="initial"
@@ -262,6 +268,8 @@ def test_sync_skips_soft_deleted_and_tombstoned_messages_on_reconcile_and_initia
         provider_builder=lambda _p, _e, _s: provider,
         storage=storage,
     )
+    assert 2 not in provider.fetched_uids
+    assert not storage.exists(msg2_raw_key)
 
     with SF() as db:
         all_msgs = list(

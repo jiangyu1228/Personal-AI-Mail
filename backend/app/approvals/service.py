@@ -16,6 +16,8 @@ from typing import Any
 import uuid
 
 from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -42,6 +44,7 @@ from app.providers.base import OutboundEmailMessage
 from app.providers.factory import MailProviderBuilder, MailSenderBuilder
 from app.providers.smtp_qq import build_mime_email
 from app.storage.base import StorageBackend
+from app.storage.dependencies import get_workspace_storage_lock
 
 logger = logging.getLogger("app.approvals")
 
@@ -57,19 +60,64 @@ def _compute_payload_fingerprint(canonical: dict[str, Any]) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _parse_remote_key(remote_key: str) -> tuple[str, int] | None:
-    """从 `{folder}:{uid_validity}:{uid}` 解析远端文件夹与整数 UID。"""
+def _parse_remote_key(remote_key: str) -> tuple[str, int, int] | None:
+    """从 `{folder}:{uid_validity}:{uid}` 解析远端文件夹、UIDVALIDITY 与整数 UID。"""
     parts = (remote_key or "").rsplit(":", 2)
     if len(parts) != 3:
         return None
-    folder_remote_id, _validity, raw_uid = parts
+    folder_remote_id, raw_validity, raw_uid = parts
     try:
+        uid_validity = int(raw_validity)
         uid = int(raw_uid)
     except ValueError:
         return None
-    if not folder_remote_id or uid <= 0:
+    if not folder_remote_id or uid_validity < 0 or uid <= 0:
         return None
-    return folder_remote_id, uid
+    return folder_remote_id, uid_validity, uid
+
+
+def _insert_tombstone_idempotent(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    account_id: uuid.UUID,
+    remote_key: str,
+    internet_message_id: str | None,
+    deleted_at: Any,
+) -> None:
+    """并发安全地写入永久删除墓碑（PostgreSQL / SQLite 均使用 ON CONFLICT DO NOTHING）。"""
+    values = {
+        "id": uuid.uuid4(),
+        "workspace_id": workspace_id,
+        "account_id": account_id,
+        "remote_key": remote_key,
+        "internet_message_id": internet_message_id,
+        "deleted_at": deleted_at,
+    }
+    dialect_name = db.get_bind().dialect.name
+    if dialect_name == "postgresql":
+        stmt = (
+            pg_insert(MailDeletionTombstone)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["account_id", "remote_key"])
+        )
+        db.execute(stmt)
+        return
+    if dialect_name == "sqlite":
+        stmt = (
+            sqlite_insert(MailDeletionTombstone)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["account_id", "remote_key"])
+        )
+        db.execute(stmt)
+        return
+
+    try:
+        with db.begin_nested():
+            db.add(MailDeletionTombstone(**values))
+            db.flush()
+    except IntegrityError:
+        pass
 
 
 def _save_idempotent_approval(
@@ -555,8 +603,10 @@ def _execute_delete_mail_approval(
     ]
     sync_remote_trash = bool(payload_snapshot.get("sync_remote_trash", False))
 
-    # 阶段 1（仅在 sync_remote_trash=True 时）：短事务准备远端凭据与按账号/文件夹分组的 UID
-    remote_plan: list[tuple[uuid.UUID, str, str, str, dict[str, list[int]]]] = []
+    # 阶段 1（仅在 sync_remote_trash=True 时）：短事务准备远端凭据与按账号/文件夹/UIDVALIDITY 分组的 UID
+    remote_plan: list[
+        tuple[uuid.UUID, str, str, str, dict[tuple[str, int], list[int]]]
+    ] = []
     if sync_remote_trash:
         if provider_builder is None:
             _mark_approval_failed(
@@ -580,14 +630,16 @@ def _execute_delete_mail_approval(
                     )
                 )
             )
-            grouped_uids: dict[uuid.UUID, dict[str, list[int]]] = defaultdict(
+            grouped_uids: dict[uuid.UUID, dict[tuple[str, int], list[int]]] = defaultdict(
                 lambda: defaultdict(list)
             )
             for msg in existing_msgs:
                 parsed_rk = _parse_remote_key(msg.remote_key)
                 if parsed_rk is not None:
-                    folder_remote_id, uid = parsed_rk
-                    grouped_uids[msg.account_id][folder_remote_id].append(uid)
+                    folder_remote_id, expected_validity, uid = parsed_rk
+                    grouped_uids[msg.account_id][(folder_remote_id, expected_validity)].append(
+                        uid
+                    )
 
             for acc_id, folder_map in grouped_uids.items():
                 account = db.scalar(
@@ -654,14 +706,29 @@ def _execute_delete_mail_approval(
                     )
                 )
 
-    # 阶段 2（无数据库事务）：执行远端移入垃圾箱；任何失败直接标 failed，绝不删本地
+    # 阶段 2（无数据库事务）：校验远端 UIDVALIDITY 并执行移入垃圾箱；任何失败直接标 failed，绝不删本地
     remote_trashed_count = 0
     if sync_remote_trash and remote_plan and provider_builder is not None:
         try:
-            for acc_id, prov_type, acc_email, secret, folder_map in remote_plan:
+            for _acc_id, prov_type, acc_email, secret, folder_map in remote_plan:
                 provider = provider_builder(prov_type, acc_email, secret)
                 with provider:
-                    for folder_remote_id, uids in folder_map.items():
+                    folder_status_cache: dict[str, int] = {}
+                    for (folder_remote_id, expected_validity), uids in folder_map.items():
+                        if folder_remote_id not in folder_status_cache:
+                            status_info = provider.get_folder_status(folder_remote_id)
+                            folder_status_cache[folder_remote_id] = (
+                                status_info.uid_validity
+                            )
+                        actual_validity = folder_status_cache[folder_remote_id]
+                        if (
+                            expected_validity > 0
+                            and actual_validity != expected_validity
+                        ):
+                            raise ConflictError(
+                                "远端邮箱文件夹 UIDVALIDITY 已变更，为防误删其他邮件已中止远端移入垃圾箱",
+                                code="imap_uid_validity_mismatch",
+                            )
                         remote_trashed_count += provider.move_to_trash(
                             folder_remote_id, uids
                         )
@@ -694,139 +761,122 @@ def _execute_delete_mail_approval(
                 code="remote_trash_unexpected_error",
             ) from exc
 
-    # 阶段 3（短事务）：写墓碑 -> 删库 -> 筛选零引用磁盘键 -> 标记 executed
+    # 阶段 3 & 4（按工作区加存储协调锁）：原子写墓碑 -> 删库 -> 筛选零引用磁盘键 -> 提交 -> 删盘
     safe_delete_keys: list[str] = []
-    with session_factory() as db:
-        now = utc_now()
-        msgs = list(
-            db.scalars(
-                select(MailMessage).where(
-                    MailMessage.workspace_id == workspace_id,
-                    MailMessage.id.in_(target_ids),
+    with get_workspace_storage_lock(workspace_id):
+        with session_factory() as db:
+            now = utc_now()
+            msgs = list(
+                db.scalars(
+                    select(MailMessage).where(
+                        MailMessage.workspace_id == workspace_id,
+                        MailMessage.id.in_(target_ids),
+                    )
                 )
             )
-        )
-        existing_ids = [m.id for m in msgs]
-        deleted_count = len(msgs)
+            existing_ids = [m.id for m in msgs]
+            deleted_count = len(msgs)
 
-        candidate_raw_keys: set[str] = set()
-        candidate_att_keys: set[str] = set()
+            candidate_raw_keys: set[str] = set()
+            candidate_att_keys: set[str] = set()
 
-        if existing_ids:
-            # 1) 幂等写入墓碑（按 (account_id, remote_key) 查重，兼容 PostgreSQL 与 SQLite）
-            by_account_keys: dict[uuid.UUID, set[str]] = defaultdict(set)
-            for msg in msgs:
-                by_account_keys[msg.account_id].add(msg.remote_key)
-
-            existing_tombstones: set[tuple[uuid.UUID, str]] = set()
-            for acc_id, rkeys in by_account_keys.items():
-                found_rkeys = db.scalars(
-                    select(MailDeletionTombstone.remote_key).where(
-                        MailDeletionTombstone.account_id == acc_id,
-                        MailDeletionTombstone.remote_key.in_(list(rkeys)),
+            if existing_ids:
+                # 1) 原子幂等写入墓碑（ON CONFLICT DO NOTHING，杜绝并发删信触发 IntegrityError）
+                for msg in msgs:
+                    _insert_tombstone_idempotent(
+                        db,
+                        workspace_id=workspace_id,
+                        account_id=msg.account_id,
+                        remote_key=msg.remote_key,
+                        internet_message_id=msg.internet_message_id,
+                        deleted_at=now,
                     )
-                )
-                for rk in found_rkeys:
-                    existing_tombstones.add((acc_id, rk))
+                    if msg.raw_mime_storage_key:
+                        candidate_raw_keys.add(msg.raw_mime_storage_key)
 
-            for msg in msgs:
-                if (msg.account_id, msg.remote_key) not in existing_tombstones:
-                    db.add(
-                        MailDeletionTombstone(
-                            workspace_id=workspace_id,
-                            account_id=msg.account_id,
-                            remote_key=msg.remote_key,
-                            internet_message_id=msg.internet_message_id,
-                            deleted_at=now,
+                # 2) 收集待删附件磁盘键并显式清理子表（确保 SQLite/PostgreSQL 行为一致）
+                att_rows = list(
+                    db.scalars(
+                        select(Attachment).where(
+                            Attachment.workspace_id == workspace_id,
+                            Attachment.message_id.in_(existing_ids),
                         )
                     )
-                    existing_tombstones.add((msg.account_id, msg.remote_key))
-                if msg.raw_mime_storage_key:
-                    candidate_raw_keys.add(msg.raw_mime_storage_key)
+                )
+                for att in att_rows:
+                    if att.storage_key:
+                        candidate_att_keys.add(att.storage_key)
 
-            # 2) 收集待删附件磁盘键并显式清理子表（确保 SQLite/PostgreSQL 行为一致）
-            att_rows = list(
-                db.scalars(
-                    select(Attachment).where(
+                db.execute(
+                    delete(AIAnalysis).where(
+                        AIAnalysis.workspace_id == workspace_id,
+                        AIAnalysis.message_id.in_(existing_ids),
+                    )
+                )
+                db.execute(
+                    delete(Attachment).where(
                         Attachment.workspace_id == workspace_id,
                         Attachment.message_id.in_(existing_ids),
                     )
                 )
-            )
-            for att in att_rows:
-                if att.storage_key:
-                    candidate_att_keys.add(att.storage_key)
+                db.execute(
+                    delete(MailMessage).where(
+                        MailMessage.workspace_id == workspace_id,
+                        MailMessage.id.in_(existing_ids),
+                    )
+                )
+                db.flush()
 
-            db.execute(
-                delete(AIAnalysis).where(
-                    AIAnalysis.workspace_id == workspace_id,
-                    AIAnalysis.message_id.in_(existing_ids),
-                )
-            )
-            db.execute(
-                delete(Attachment).where(
-                    Attachment.workspace_id == workspace_id,
-                    Attachment.message_id.in_(existing_ids),
-                )
-            )
-            db.execute(
-                delete(MailMessage).where(
-                    MailMessage.workspace_id == workspace_id,
-                    MailMessage.id.in_(existing_ids),
-                )
-            )
-            db.flush()
-
-            # 3) 仅筛选零引用磁盘键，防止误删被其他邮件共享的 SHA-256 附件或同哈希原文
-            if candidate_raw_keys:
-                still_used_raw = set(
-                    db.scalars(
-                        select(MailMessage.raw_mime_storage_key).where(
-                            MailMessage.raw_mime_storage_key.in_(
-                                list(candidate_raw_keys)
+                # 3) 仅筛选零引用磁盘键，防止误删被其他邮件共享的 SHA-256 附件或同哈希原文
+                if candidate_raw_keys:
+                    still_used_raw = set(
+                        db.scalars(
+                            select(MailMessage.raw_mime_storage_key).where(
+                                MailMessage.raw_mime_storage_key.in_(
+                                    list(candidate_raw_keys)
+                                )
                             )
                         )
                     )
-                )
-                safe_delete_keys.extend(sorted(candidate_raw_keys - still_used_raw))
+                    safe_delete_keys.extend(sorted(candidate_raw_keys - still_used_raw))
 
-            if candidate_att_keys:
-                still_used_att = set(
-                    db.scalars(
-                        select(Attachment.storage_key).where(
-                            Attachment.storage_key.in_(list(candidate_att_keys))
+                if candidate_att_keys:
+                    still_used_att = set(
+                        db.scalars(
+                            select(Attachment.storage_key).where(
+                                Attachment.storage_key.in_(list(candidate_att_keys))
+                            )
                         )
                     )
-                )
-                safe_delete_keys.extend(sorted(candidate_att_keys - still_used_att))
+                    safe_delete_keys.extend(sorted(candidate_att_keys - still_used_att))
 
-        rec = get_approval_detail(
-            db, workspace_id=workspace_id, approval_id=approval_id
-        )
-        rec.status = "executed"
-        rec.executed_at = now
-        rec.updated_at = now
-        rec.payload = {
-            **dict(rec.payload or {}),
-            "deleted_count": deleted_count,
-            "remote_trashed_count": remote_trashed_count,
-            "purged_files_count": len(safe_delete_keys),
-            "error_code": None,
-        }
-        db.commit()
-        db.refresh(rec)
+            rec = get_approval_detail(
+                db, workspace_id=workspace_id, approval_id=approval_id
+            )
+            rec.status = "executed"
+            rec.executed_at = now
+            rec.updated_at = now
+            rec.payload = {
+                **dict(rec.payload or {}),
+                "deleted_count": deleted_count,
+                "remote_trashed_count": remote_trashed_count,
+                "purged_files_count": len(safe_delete_keys) if storage is not None else 0,
+                "error_code": None,
+            }
+            db.commit()
+            db.refresh(rec)
 
-    # 阶段 4（事务提交后）：安全删除零引用磁盘文件（单文件异常记日志不回滚）
-    if storage is not None and safe_delete_keys:
-        for key in safe_delete_keys:
-            try:
-                storage.delete(key)
-            except Exception as exc:
-                logger.warning(
-                    "Post-delete disk cleanup failed approval_id=%s err=%s",
-                    approval_id,
-                    type(exc).__name__,
-                )
+        # 事务提交后仍在工作区存储锁内快速清理零引用本地磁盘文件，防止与并发同步发生竞态
+        if storage is not None and safe_delete_keys:
+            for key in safe_delete_keys:
+                try:
+                    storage.delete(key)
+                except Exception as exc:
+                    logger.warning(
+                        "Post-delete disk cleanup failed approval_id=%s err=%s",
+                        approval_id,
+                        type(exc).__name__,
+                    )
 
     logger.info(
         "Approval delete_mail executed approval_id=%s deleted=%d remote_trashed=%d purged_files=%d",

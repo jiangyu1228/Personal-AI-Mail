@@ -67,6 +67,7 @@ class SpyTrashMailProvider(MailProvider):
     def __init__(self) -> None:
         self.moved_calls: list[tuple[str, list[int]]] = []
         self.fail_next = False
+        self.uid_validity = 100
 
     def connect(self) -> None:
         pass
@@ -84,7 +85,7 @@ class SpyTrashMailProvider(MailProvider):
         ]
 
     def get_folder_status(self, remote_folder: str) -> FolderStatus:
-        return FolderStatus(uid_validity=100, uid_next=10)
+        return FolderStatus(uid_validity=self.uid_validity, uid_next=10)
 
     def search_uids_since(self, remote_folder: str, since_date: date) -> list[int]:
         return []
@@ -527,3 +528,84 @@ def test_qq_imap_provider_move_to_trash() -> None:
     assert moved == 2
     assert ("select", ("INBOX", False)) in calls
     assert ("move", ([11, 12], "Deleted Messages")) in calls
+
+
+def test_sync_remote_trash_aborts_on_uid_validity_mismatch(
+    delete_approval_env,
+) -> None:
+    client, sf, storage, spy_provider, _ws_id, msg_ids, keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 模拟远端文件夹重建导致 UIDVALIDITY 变更（100 -> 999）
+    spy_provider.uid_validity = 999
+    approval = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-uid-validity-mismatch",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": True,
+        },
+        headers=headers,
+    ).json()
+
+    resp = client.post(f"/approvals/{approval['id']}/approve", headers=headers)
+    assert resp.status_code == 409
+    assert resp.json()["error"]["code"] == "imap_uid_validity_mismatch"
+    assert spy_provider.moved_calls == []
+
+    # 审批单标 failed，且本地邮件与磁盘原文完好保留
+    with sf() as db:
+        rec = db.get(Approval, uuid.UUID(approval["id"]))
+        assert rec is not None and rec.status == "failed"
+        assert db.get(MailMessage, msg_ids[0]) is not None
+    assert storage.exists(keys["raw1"])
+
+
+def test_duplicate_delete_approvals_and_preexisting_tombstone_do_not_fail(
+    delete_approval_env,
+) -> None:
+    client, sf, _storage, _spy, ws_id, msg_ids, _keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 创建两张包含同一邮件的独立 pending 审批单
+    a1 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "dup-del-1",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+    a2 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "dup-del-2",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+
+    # 模拟极端并发下墓碑已被提前写入，再执行审批不得触发 IntegrityError
+    with sf() as db:
+        m1 = db.get(MailMessage, msg_ids[0])
+        assert m1 is not None
+        db.add(
+            MailDeletionTombstone(
+                workspace_id=ws_id,
+                account_id=m1.account_id,
+                remote_key=m1.remote_key,
+                deleted_at=utc_now(),
+            )
+        )
+        db.commit()
+
+    r1 = client.post(f"/approvals/{a1['id']}/approve", headers=headers)
+    assert r1.status_code == 200
+    assert r1.json()["status"] == "executed"
+
+    r2 = client.post(f"/approvals/{a2['id']}/approve", headers=headers)
+    assert r2.status_code == 200
+    assert r2.json()["status"] == "executed"
+    assert r2.json()["payload"]["deleted_count"] == 0

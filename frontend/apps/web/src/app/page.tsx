@@ -175,6 +175,8 @@ export default function InboxHomePage() {
     const ticket = listGateRef.current.next();
     setLoadingList(true);
     setBannerError(null);
+    // 切换视图、筛选或页码时同步清空勾选，防止异步加载窗口期内批量按钮误操作上一视图邮件
+    setSelectedIds([]);
     const isTrashView = quickFilter === "trash";
     const dateFromIso = advancedFilters.dateFrom
       ? new Date(`${advancedFilters.dateFrom}T00:00:00`).toISOString()
@@ -303,7 +305,7 @@ export default function InboxHomePage() {
     setLoadingDetail(true);
     try {
       let full = await apiClient.getMessageDetail(item.id);
-      if (!full.is_read) {
+      if (!full.is_read && !full.deleted_at && detailGateRef.current.isLatest(ticket)) {
         full = await apiClient.updateMessageFlags(item.id, { is_read: true });
         setMessages((prev) =>
           prev.map((m) => (m.id === item.id ? { ...m, is_read: true } : m))

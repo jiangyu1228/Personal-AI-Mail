@@ -415,3 +415,61 @@ def test_batch_and_stats_strict_workspace_isolation(
     with sf() as db:
         m0 = db.get(MailMessage, msg_ids[0])
         assert m0 is not None and m0.deleted_at is None
+
+
+def test_ai_analyze_pending_skips_soft_deleted_messages(
+    mail_m4_env: tuple[
+        TestClient, sessionmaker[Session], uuid.UUID, uuid.UUID, list[uuid.UUID]
+    ],
+) -> None:
+    from app.ai.service import list_pending_message_ids
+
+    client, sf, ws_id, acc_id, _msg_ids = mail_m4_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 新增两封尚未做 AI 分析的邮件：一封保留在收件箱，一封移入回收站
+    now = utc_now()
+    with sf() as db:
+        active_pending = MailMessage(
+            workspace_id=ws_id,
+            account_id=acc_id,
+            remote_key="INBOX:100:901",
+            subject="正常待分析邮件",
+            sender="new@example.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="hello active",
+            raw_mime_storage_key="ws/raw/901.eml.zst",
+            received_at=now,
+            content_hash="9" * 64,
+        )
+        trashed_pending = MailMessage(
+            workspace_id=ws_id,
+            account_id=acc_id,
+            remote_key="INBOX:100:902",
+            subject="回收站待分析邮件",
+            sender="trash@example.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="hello trash",
+            raw_mime_storage_key="ws/raw/902.eml.zst",
+            received_at=now,
+            content_hash="8" * 64,
+        )
+        db.add_all([active_pending, trashed_pending])
+        db.commit()
+        active_id = active_pending.id
+        trashed_id = trashed_pending.id
+
+    client.post(
+        "/mail/messages/batch",
+        json={"message_ids": [str(trashed_id)], "action": "move_to_trash"},
+        headers=headers,
+    )
+
+    with sf() as db:
+        pending_ids = list_pending_message_ids(
+            db, workspace_id=ws_id, include_failed=True, limit=50
+        )
+    assert active_id in pending_ids
+    assert trashed_id not in pending_ids

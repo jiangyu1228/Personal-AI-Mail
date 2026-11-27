@@ -24,6 +24,7 @@ from app.models.sync import SyncRun, SyncState
 from app.providers.base import FetchedRawMessage, FolderStatus
 from app.providers.factory import MailProviderBuilder
 from app.storage.base import StorageBackend
+from app.storage.dependencies import get_workspace_storage_lock
 
 logger = logging.getLogger("app.sync")
 
@@ -51,9 +52,39 @@ class _PreparedItem:
     uid: int
     remote_key: str
     flags: tuple[str, ...]
+    raw_bytes: bytes
     parsed: ParsedEmail
     raw_storage_key: str
     attachment_storage_keys: list[str]
+
+
+def _load_known_remote_keys(
+    session_factory: sessionmaker[Session],
+    *,
+    account_id: uuid.UUID,
+    candidate_keys: list[str],
+) -> set[str]:
+    """查询账号下已入库或已永久删除（命中墓碑）的 remote_key 集合。"""
+    if not candidate_keys:
+        return set()
+    with session_factory() as db:
+        known = set(
+            db.scalars(
+                select(MailMessage.remote_key).where(
+                    MailMessage.account_id == account_id,
+                    MailMessage.remote_key.in_(candidate_keys),
+                )
+            )
+        )
+        known.update(
+            db.scalars(
+                select(MailDeletionTombstone.remote_key).where(
+                    MailDeletionTombstone.account_id == account_id,
+                    MailDeletionTombstone.remote_key.in_(candidate_keys),
+                )
+            )
+        )
+        return known
 
 
 def create_sync_run(
@@ -293,10 +324,22 @@ def execute_sync_run(
                     found_uids = provider.search_uids_since(
                         target.remote_id, cutoff_date
                     )
-                    pending_uids = sorted(found_uids, reverse=True)
+                    candidate_keys = {
+                        u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
+                        for u in found_uids
+                    }
+                    known_keys = _load_known_remote_keys(
+                        session_factory,
+                        account_id=account_id,
+                        candidate_keys=list(candidate_keys.values()),
+                    )
+                    pending_uids = sorted(
+                        (u for u, k in candidate_keys.items() if k not in known_keys),
+                        reverse=True,
+                    )
                     target_uid_next = max(
                         folder_status.uid_next,
-                        (max(pending_uids) + 1) if pending_uids else 1,
+                        (max(found_uids) + 1) if found_uids else 1,
                     )
                 elif requested_mode == "reconcile":
                     folder_mode = "reconcile"
@@ -307,27 +350,11 @@ def execute_sync_run(
                         u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
                         for u in recent_uids
                     }
-                    with session_factory() as db:
-                        candidate_values = list(candidate_keys.values())
-                        known_keys = set(
-                            db.scalars(
-                                select(MailMessage.remote_key).where(
-                                    MailMessage.account_id == account_id,
-                                    MailMessage.remote_key.in_(candidate_values),
-                                )
-                            )
-                        )
-                        if candidate_values:
-                            known_keys.update(
-                                db.scalars(
-                                    select(MailDeletionTombstone.remote_key).where(
-                                        MailDeletionTombstone.account_id == account_id,
-                                        MailDeletionTombstone.remote_key.in_(
-                                            candidate_values
-                                        ),
-                                    )
-                                )
-                            )
+                    known_keys = _load_known_remote_keys(
+                        session_factory,
+                        account_id=account_id,
+                        candidate_keys=list(candidate_keys.values()),
+                    )
                     pending_uids = sorted(
                         (u for u, k in candidate_keys.items() if k not in known_keys),
                         reverse=True,
@@ -390,12 +417,27 @@ def execute_sync_run(
                         }
                     db.commit()
 
-                # 分批拉取并逐批短事务落库
+                # 分批拉取并逐批短事务落库（先按已知记录与墓碑预过滤，绝不将已永久删除文件写回磁盘）
                 offset = 0
                 while offset < len(pending_uids):
                     batch_uids = pending_uids[offset : offset + safe_batch_size]
+                    batch_key_map = {
+                        u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
+                        for u in batch_uids
+                    }
+                    pre_known = _load_known_remote_keys(
+                        session_factory,
+                        account_id=account_id,
+                        candidate_keys=list(batch_key_map.values()),
+                    )
+                    uids_to_fetch = [
+                        u for u in batch_uids if batch_key_map[u] not in pre_known
+                    ]
+
                     fetched_batch: list[FetchedRawMessage] = (
-                        provider.fetch_messages_peek(target.remote_id, batch_uids)
+                        provider.fetch_messages_peek(target.remote_id, uids_to_fetch)
+                        if uids_to_fetch
+                        else []
                     )
 
                     prepared_items: list[_PreparedItem] = []
@@ -407,19 +449,10 @@ def execute_sync_run(
                             f"{workspace_id}/raw/{account_id}/"
                             f"{parsed.content_hash}.eml.zst"
                         )
-                        if not storage.exists(raw_key):
-                            storage.put_bytes(raw_key, item.raw_bytes, compress=True)
-
-                        att_keys: list[str] = []
-                        for att in parsed.attachments:
-                            att_key = (
-                                f"{workspace_id}/attachments/"
-                                f"{att.checksum_sha256}.zst"
-                            )
-                            if not storage.exists(att_key):
-                                storage.put_bytes(att_key, att.payload, compress=True)
-                            att_keys.append(att_key)
-
+                        att_keys = [
+                            f"{workspace_id}/attachments/{att.checksum_sha256}.zst"
+                            for att in parsed.attachments
+                        ]
                         remote_key = (
                             f"{target.remote_id}:{folder_status.uid_validity}:{item.uid}"
                         )
@@ -428,6 +461,7 @@ def execute_sync_run(
                                 uid=item.uid,
                                 remote_key=remote_key,
                                 flags=item.flags,
+                                raw_bytes=item.raw_bytes,
                                 parsed=parsed,
                                 raw_storage_key=raw_key,
                                 attachment_storage_keys=att_keys,
@@ -436,126 +470,146 @@ def execute_sync_run(
 
                     remaining_after_batch = pending_uids[offset + len(batch_uids) :]
 
-                    with session_factory() as db:
-                        batch_keys = [p.remote_key for p in prepared_items]
-                        existing_keys: set[str] = set()
-                        if batch_keys:
-                            existing_keys.update(
-                                db.scalars(
-                                    select(MailMessage.remote_key).where(
-                                        MailMessage.account_id == account_id,
-                                        MailMessage.remote_key.in_(batch_keys),
+                    # 使用按工作区隔离的存储协调锁，保证共享附件写盘与 DB 引用落库相对并发删盘原子一致
+                    with get_workspace_storage_lock(workspace_id):
+                        with session_factory() as db:
+                            batch_keys = [p.remote_key for p in prepared_items]
+                            existing_keys: set[str] = set()
+                            if batch_keys:
+                                existing_keys.update(
+                                    db.scalars(
+                                        select(MailMessage.remote_key).where(
+                                            MailMessage.account_id == account_id,
+                                            MailMessage.remote_key.in_(batch_keys),
+                                        )
                                     )
                                 )
-                            )
-                            existing_keys.update(
-                                db.scalars(
-                                    select(MailDeletionTombstone.remote_key).where(
-                                        MailDeletionTombstone.account_id == account_id,
-                                        MailDeletionTombstone.remote_key.in_(batch_keys),
+                                existing_keys.update(
+                                    db.scalars(
+                                        select(MailDeletionTombstone.remote_key).where(
+                                            MailDeletionTombstone.account_id == account_id,
+                                            MailDeletionTombstone.remote_key.in_(batch_keys),
+                                        )
                                     )
                                 )
-                            )
 
-                        batch_saved = 0
-                        for prep in prepared_items:
-                            if prep.remote_key in existing_keys:
-                                continue
+                            batch_saved = 0
+                            for prep in prepared_items:
+                                if prep.remote_key in existing_keys:
+                                    continue
 
-                            thread = db.scalar(
-                                select(MailThread).where(
-                                    MailThread.workspace_id == workspace_id,
-                                    MailThread.account_id == account_id,
-                                    MailThread.normalized_subject
-                                    == prep.parsed.normalized_subject,
+                                if not storage.exists(prep.raw_storage_key):
+                                    storage.put_bytes(
+                                        prep.raw_storage_key,
+                                        prep.raw_bytes,
+                                        compress=True,
+                                    )
+                                for att_meta, att_key in zip(
+                                    prep.parsed.attachments,
+                                    prep.attachment_storage_keys,
+                                    strict=True,
+                                ):
+                                    if not storage.exists(att_key):
+                                        storage.put_bytes(
+                                            att_key,
+                                            att_meta.payload,
+                                            compress=True,
+                                        )
+
+                                thread = db.scalar(
+                                    select(MailThread).where(
+                                        MailThread.workspace_id == workspace_id,
+                                        MailThread.account_id == account_id,
+                                        MailThread.normalized_subject
+                                        == prep.parsed.normalized_subject,
+                                    )
                                 )
-                            )
-                            if thread is None:
-                                thread = MailThread(
+                                if thread is None:
+                                    thread = MailThread(
+                                        workspace_id=workspace_id,
+                                        account_id=account_id,
+                                        normalized_subject=prep.parsed.normalized_subject,
+                                        last_message_at=prep.parsed.received_at,
+                                    )
+                                    db.add(thread)
+                                    db.flush()
+                                elif (
+                                    thread.last_message_at is None
+                                    or prep.parsed.received_at > thread.last_message_at
+                                ):
+                                    thread.last_message_at = prep.parsed.received_at
+
+                                flag_set = {f.upper() for f in prep.flags}
+                                mail_msg = MailMessage(
                                     workspace_id=workspace_id,
                                     account_id=account_id,
-                                    normalized_subject=prep.parsed.normalized_subject,
-                                    last_message_at=prep.parsed.received_at,
+                                    folder_id=target.folder_id,
+                                    thread_id=thread.id,
+                                    remote_key=prep.remote_key,
+                                    internet_message_id=prep.parsed.internet_message_id,
+                                    subject=prep.parsed.subject,
+                                    sender=prep.parsed.sender,
+                                    to_recipients=prep.parsed.to_recipients,
+                                    cc_recipients=prep.parsed.cc_recipients,
+                                    body_text=prep.parsed.body_text,
+                                    raw_mime_storage_key=prep.raw_storage_key,
+                                    received_at=prep.parsed.received_at,
+                                    is_read=("\\SEEN" in flag_set),
+                                    is_starred=("\\FLAGGED" in flag_set),
+                                    content_hash=prep.parsed.content_hash,
                                 )
-                                db.add(thread)
+                                db.add(mail_msg)
                                 db.flush()
-                            elif (
-                                thread.last_message_at is None
-                                or prep.parsed.received_at > thread.last_message_at
-                            ):
-                                thread.last_message_at = prep.parsed.received_at
 
-                            flag_set = {f.upper() for f in prep.flags}
-                            mail_msg = MailMessage(
-                                workspace_id=workspace_id,
-                                account_id=account_id,
-                                folder_id=target.folder_id,
-                                thread_id=thread.id,
-                                remote_key=prep.remote_key,
-                                internet_message_id=prep.parsed.internet_message_id,
-                                subject=prep.parsed.subject,
-                                sender=prep.parsed.sender,
-                                to_recipients=prep.parsed.to_recipients,
-                                cc_recipients=prep.parsed.cc_recipients,
-                                body_text=prep.parsed.body_text,
-                                raw_mime_storage_key=prep.raw_storage_key,
-                                received_at=prep.parsed.received_at,
-                                is_read=("\\SEEN" in flag_set),
-                                is_starred=("\\FLAGGED" in flag_set),
-                                content_hash=prep.parsed.content_hash,
-                            )
-                            db.add(mail_msg)
-                            db.flush()
-
-                            for att_meta, att_key in zip(
-                                prep.parsed.attachments,
-                                prep.attachment_storage_keys,
-                                strict=True,
-                            ):
-                                db.add(
-                                    Attachment(
-                                        workspace_id=workspace_id,
-                                        message_id=mail_msg.id,
-                                        filename=att_meta.filename,
-                                        content_type=att_meta.content_type,
-                                        size_bytes=att_meta.size_bytes,
-                                        checksum_sha256=att_meta.checksum_sha256,
-                                        storage_key=att_key,
-                                        is_inline=att_meta.is_inline,
+                                for att_meta, att_key in zip(
+                                    prep.parsed.attachments,
+                                    prep.attachment_storage_keys,
+                                    strict=True,
+                                ):
+                                    db.add(
+                                        Attachment(
+                                            workspace_id=workspace_id,
+                                            message_id=mail_msg.id,
+                                            filename=att_meta.filename,
+                                            content_type=att_meta.content_type,
+                                            size_bytes=att_meta.size_bytes,
+                                            checksum_sha256=att_meta.checksum_sha256,
+                                            storage_key=att_key,
+                                            is_inline=att_meta.is_inline,
+                                        )
                                     )
+                                existing_keys.add(prep.remote_key)
+                                newly_saved_message_ids.append(mail_msg.id)
+                                batch_saved += 1
+
+                            total_processed += len(batch_uids)
+                            total_saved += batch_saved
+
+                            sync_state = db.scalar(
+                                select(SyncState).where(
+                                    SyncState.account_id == account_id,
+                                    SyncState.folder_id == target.folder_id,
                                 )
-                            existing_keys.add(prep.remote_key)
-                            newly_saved_message_ids.append(mail_msg.id)
-                            batch_saved += 1
-
-                        total_processed += len(batch_uids)
-                        total_saved += batch_saved
-
-                        sync_state = db.scalar(
-                            select(SyncState).where(
-                                SyncState.account_id == account_id,
-                                SyncState.folder_id == target.folder_id,
                             )
-                        )
-                        if sync_state is not None:
-                            if remaining_after_batch:
-                                sync_state.resume_state = {
-                                    "mode": folder_mode,
-                                    "remaining_uids": remaining_after_batch,
-                                    "target_uid_next": target_uid_next,
-                                }
-                            else:
-                                sync_state.uid_next = target_uid_next
-                                sync_state.resume_state = {}
+                            if sync_state is not None:
+                                if remaining_after_batch:
+                                    sync_state.resume_state = {
+                                        "mode": folder_mode,
+                                        "remaining_uids": remaining_after_batch,
+                                        "target_uid_next": target_uid_next,
+                                    }
+                                else:
+                                    sync_state.uid_next = target_uid_next
+                                    sync_state.resume_state = {}
 
-                        run = db.get(SyncRun, run_id)
-                        if run is not None:
-                            run.progress = {
-                                "total": total_planned,
-                                "processed": total_processed,
-                                "saved": total_saved,
-                            }
-                        db.commit()
+                            run = db.get(SyncRun, run_id)
+                            if run is not None:
+                                run.progress = {
+                                    "total": total_planned,
+                                    "processed": total_processed,
+                                    "saved": total_saved,
+                                }
+                            db.commit()
 
                     offset += len(batch_uids)
 
