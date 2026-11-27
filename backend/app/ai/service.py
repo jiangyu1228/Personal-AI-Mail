@@ -20,7 +20,7 @@ from app.ai.rules.matcher import RuleCandidate, evaluate_filter_rules
 from app.ai.schemas import AIFilterRuleCreate, AIFilterRuleUpdate
 from app.core.exceptions import AppError, NotFoundError
 from app.models.ai_approval import AIAnalysis, AIFilterRule
-from app.models.identity import EmailAccount, utc_now
+from app.models.identity import EmailAccount, Workspace, utc_now
 from app.models.mail import MailMessage
 from app.shared.constants import DEFAULT_AI_FILTER_RULES
 
@@ -116,10 +116,10 @@ def delete_filter_rule(
     db.commit()
 
 
-def import_default_filter_rules(
+def _seed_missing_default_rules(
     db: Session, *, workspace_id: uuid.UUID
 ) -> tuple[int, int]:
-    """幂等导入推荐的默认敏感拦截规则（按 rule_type + 小写 pattern 去重）。"""
+    """向工作区补充缺失的推荐默认敏感拦截规则（仅暂存至当前会话，不自动提交事务）。"""
     existing_rules = list_filter_rules(db, workspace_id=workspace_id)
     existing_keys = {
         (r.rule_type, r.pattern.strip().lower()) for r in existing_rules
@@ -142,10 +142,43 @@ def import_default_filter_rules(
         existing_keys.add(key)
         created_count += 1
 
-    if created_count > 0:
+    return created_count, len(existing_keys)
+
+
+def ensure_default_filter_rules_initialized(
+    db: Session, *, workspace_id: uuid.UUID, commit: bool = True
+) -> int:
+    """一次性初始化工作区默认敏感拦截规则；若已完成初始化则跳过，不覆盖用户主动清空的选择。"""
+    workspace = db.get(Workspace, workspace_id)
+    if workspace is None or workspace.default_ai_rules_initialized:
+        return 0
+
+    created_count, _ = _seed_missing_default_rules(db, workspace_id=workspace_id)
+    workspace.default_ai_rules_initialized = True
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return created_count
+
+
+def import_default_filter_rules(
+    db: Session, *, workspace_id: uuid.UUID
+) -> tuple[int, int]:
+    """幂等导入推荐的默认敏感拦截规则（按 rule_type + 小写 pattern 去重），并标记工作区已初始化。"""
+    created_count, total_count = _seed_missing_default_rules(
+        db, workspace_id=workspace_id
+    )
+    workspace = db.get(Workspace, workspace_id)
+    flag_updated = False
+    if workspace is not None and not workspace.default_ai_rules_initialized:
+        workspace.default_ai_rules_initialized = True
+        flag_updated = True
+
+    if created_count > 0 or flag_updated:
         db.commit()
 
-    return created_count, len(existing_keys)
+    return created_count, total_count
 
 
 def list_pending_message_ids(
@@ -270,6 +303,12 @@ def analyze_single_message(
         )
         if msg is None:
             raise NotFoundError("邮件不存在")
+        if msg.deleted_at is not None:
+            raise AppError(
+                "回收站邮件不可进行云端 AI 分析或拟稿，请先恢复后再操作",
+                code="message_in_trash",
+                status_code=409,
+            )
 
         account = db.scalar(
             select(EmailAccount).where(
@@ -404,7 +443,7 @@ def analyze_messages_batch(
     message_ids: Sequence[uuid.UUID],
     llm_client: LLMClient | None,
 ) -> int:
-    """批量顺序分析多封邮件，单封异常隔离不中断整批任务。"""
+    """批量顺序分析多封邮件，单封异常隔离不中断整批任务，回收站邮件静默跳过。"""
     processed = 0
     for msg_id in message_ids:
         try:
@@ -417,6 +456,14 @@ def analyze_messages_batch(
             processed += 1
         except NotFoundError:
             continue
+        except AppError as exc:
+            if exc.code == "message_in_trash":
+                continue
+            logger.warning(
+                "Unexpected error in batch AI analysis message_id=%s error_code=%s",
+                msg_id,
+                exc.code,
+            )
         except Exception:
             logger.warning(
                 "Unexpected error in batch AI analysis message_id=%s", msg_id
@@ -442,6 +489,12 @@ def generate_message_reply_draft(
         )
         if msg is None:
             raise NotFoundError("邮件不存在")
+        if msg.deleted_at is not None:
+            raise AppError(
+                "回收站邮件不可进行云端 AI 分析或拟稿，请先恢复后再操作",
+                code="message_in_trash",
+                status_code=409,
+            )
 
         account = db.scalar(
             select(EmailAccount).where(

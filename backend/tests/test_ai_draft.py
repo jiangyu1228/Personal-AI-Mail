@@ -280,3 +280,43 @@ def test_draft_reply_endpoint_respects_local_filter_gate_and_missing_key(draft_e
     assert r_disabled.status_code == 403
     assert r_disabled.json()["error"]["code"] == "account_ai_disabled"
     assert len(spy_llm.draft_calls) == 1
+
+
+def test_draft_reply_rejects_trashed_message(draft_env):
+    """安全红线：对回收站邮件调用回复拟稿接口必须返回 409 message_in_trash 且不调用云端 LLM。"""
+    client, SF, spy_llm, ws_id, acc_id = draft_env
+    tok = client.post(
+        "/auth/token",
+        data={"username": "owner@example.com", "password": "StrongPass123!"},
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    with SF() as db:
+        trashed_msg = MailMessage(
+            workspace_id=ws_id,
+            account_id=acc_id,
+            remote_key="INBOX:1:599",
+            subject="回收站中的合作咨询",
+            sender="client@company.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="请问下周方便沟通合作细节吗？",
+            raw_mime_storage_key="raw/599.eml.zst",
+            received_at=datetime(2026, 11, 26, 10, 0, tzinfo=UTC),
+            deleted_at=datetime(2026, 11, 26, 10, 30, tzinfo=UTC),
+            deleted_reason="user_trash",
+            content_hash=uuid.uuid4().hex,
+        )
+        db.add(trashed_msg)
+        db.commit()
+        trashed_id = trashed_msg.id
+
+    resp = client.post(
+        f"/ai/messages/{trashed_id}/draft-reply",
+        headers=headers,
+        json={"instruction": "礼貌回复"},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["error"]["code"] == "message_in_trash"
+    assert len(spy_llm.draft_calls) == 0
+
