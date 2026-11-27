@@ -60,10 +60,13 @@ import {
   type UserProfile,
 } from "@/lib/api-client";
 import {
+  buildMailViewSignature,
   formatBytes,
   formatMailDate,
   isTerminalSyncStatus,
+  isViewUnchanged,
   LatestRequestGate,
+  pruneSelectedIds,
   splitSearchTerms,
 } from "@/lib/format";
 
@@ -154,13 +157,38 @@ export default function InboxHomePage() {
   const [composeInitial, setComposeInitial] =
     useState<ComposeInitialValues | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [listRefreshNonce, setListRefreshNonce] = useState(0);
   const listGateRef = useRef(new LatestRequestGate());
   const detailGateRef = useRef(new LatestRequestGate());
-  const selectedMessageIdRef = useRef<string | null>(null);
+
+  const currentViewSignature = buildMailViewSignature({
+    accountId: selectedAccountId,
+    quickFilter,
+    aiFilter,
+    appliedQuery,
+    sender: advancedFilters.sender,
+    hasAttachment: advancedFilters.hasAttachment,
+    dateFrom: advancedFilters.dateFrom,
+    dateTo: advancedFilters.dateTo,
+    searchScope: advancedFilters.searchScope,
+    sortBy: advancedFilters.sortBy,
+    page,
+  });
+  const viewSignatureRef = useRef(currentViewSignature);
+  viewSignatureRef.current = currentViewSignature;
+  const aiFilterRef = useRef<AIFilterKey>(aiFilter);
+  aiFilterRef.current = aiFilter;
+  const selectedMessageIdRef = useRef<string | null>(selectedMessageId);
+  selectedMessageIdRef.current = selectedMessageId;
+
+  const requestLatestListRefresh = useCallback(() => {
+    setListRefreshNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
-    selectedMessageIdRef.current = selectedMessageId;
-  }, [selectedMessageId]);
+    // 切换视图、筛选或页码时同步清空勾选，防止异步加载窗口期内批量按钮误操作上一视图邮件
+    setSelectedIds([]);
+  }, [currentViewSignature]);
 
   const loadStats = useCallback(async () => {
     try {
@@ -172,11 +200,10 @@ export default function InboxHomePage() {
   }, []);
 
   const loadMessages = useCallback(async () => {
+    const expectedSignature = currentViewSignature;
     const ticket = listGateRef.current.next();
     setLoadingList(true);
     setBannerError(null);
-    // 切换视图、筛选或页码时同步清空勾选，防止异步加载窗口期内批量按钮误操作上一视图邮件
-    setSelectedIds([]);
     const isTrashView = quickFilter === "trash";
     const dateFromIso = advancedFilters.dateFrom
       ? new Date(`${advancedFilters.dateFrom}T00:00:00`).toISOString()
@@ -207,23 +234,46 @@ export default function InboxHomePage() {
         page,
         pageSize,
       });
-      if (listGateRef.current.isLatest(ticket)) {
+      if (
+        listGateRef.current.isLatestForView(
+          ticket,
+          expectedSignature,
+          viewSignatureRef.current
+        )
+      ) {
         setMessages(res.items);
         setTotal(res.total);
-        setSelectedIds([]);
+        const visibleIds = new Set(res.items.map((item) => item.id));
+        setSelectedIds((prev) => {
+          const next = pruneSelectedIds(prev, visibleIds);
+          return next.length === prev.length ? prev : next;
+        });
       }
     } catch (err) {
-      if (listGateRef.current.isLatest(ticket)) {
+      if (
+        listGateRef.current.isLatestForView(
+          ticket,
+          expectedSignature,
+          viewSignatureRef.current
+        )
+      ) {
         setBannerError(
           err instanceof Error ? err.message : "加载邮件列表失败"
         );
       }
     } finally {
-      if (listGateRef.current.isLatest(ticket)) {
+      if (
+        listGateRef.current.isLatestForView(
+          ticket,
+          expectedSignature,
+          viewSignatureRef.current
+        )
+      ) {
         setLoadingList(false);
       }
     }
   }, [
+    currentViewSignature,
     selectedAccountId,
     quickFilter,
     aiFilter,
@@ -256,7 +306,7 @@ export default function InboxHomePage() {
   useEffect(() => {
     if (!apiClient.session.getAccessToken()) return;
     void loadMessages();
-  }, [loadMessages]);
+  }, [loadMessages, listRefreshNonce]);
 
   const activeRunId = activeRun?.id ?? null;
   const activeRunIsRunning =
@@ -273,7 +323,7 @@ export default function InboxHomePage() {
         setActiveRun(updated);
         if (isTerminalSyncStatus(updated.status)) {
           window.clearInterval(timer);
-          void loadMessages();
+          requestLatestListRefresh();
           void loadStats();
           const accs = await apiClient.listAccounts();
           setAccounts(accs);
@@ -282,7 +332,7 @@ export default function InboxHomePage() {
             (updated.progress?.saved ?? 0) > 0
           ) {
             postAiRefreshTimer = window.setTimeout(() => {
-              void loadMessages();
+              requestLatestListRefresh();
               void loadStats();
             }, 2500);
           }
@@ -297,7 +347,7 @@ export default function InboxHomePage() {
         window.clearTimeout(postAiRefreshTimer);
       }
     };
-  }, [activeRunId, activeRunIsRunning, loadMessages, loadStats]);
+  }, [activeRunId, activeRunIsRunning, requestLatestListRefresh, loadStats]);
 
   async function handleSelectMessage(item: MailMessageListItem) {
     const ticket = detailGateRef.current.next();
@@ -354,6 +404,7 @@ export default function InboxHomePage() {
     action: BatchMailAction
   ) {
     if (targetIds.length === 0 || batchBusy) return;
+    const startedSignature = viewSignatureRef.current;
     setBatchBusy(true);
     setBannerError(null);
     setBannerSuccess(null);
@@ -373,16 +424,19 @@ export default function InboxHomePage() {
       setBannerSuccess(
         `已完成「${actionLabels[action]}」（生效 ${res.affected_count} 封）`
       );
-      setSelectedIds([]);
+      if (isViewUnchanged(startedSignature, viewSignatureRef.current)) {
+        setSelectedIds([]);
+      }
       if (
         (action === "move_to_trash" || action === "restore_from_trash") &&
-        selectedMessageId &&
-        targetIds.includes(selectedMessageId)
+        selectedMessageIdRef.current &&
+        targetIds.includes(selectedMessageIdRef.current)
       ) {
         setSelectedMessageId(null);
         setDetail(null);
       }
-      await Promise.all([loadMessages(), loadStats()]);
+      requestLatestListRefresh();
+      void loadStats();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "批量操作失败");
     } finally {
@@ -478,8 +532,8 @@ export default function InboxHomePage() {
             : m
         )
       );
-      if (aiFilter !== "all") {
-        void loadMessages();
+      if (aiFilterRef.current !== "all") {
+        requestLatestListRefresh();
       }
     } catch (err) {
       if (selectedMessageIdRef.current === targetId) {
@@ -1599,22 +1653,26 @@ export default function InboxHomePage() {
         onClose={(statusMutated) => {
           setDeleteTargets(null);
           if (statusMutated) {
-            void loadMessages();
+            requestLatestListRefresh();
             void loadStats();
           }
         }}
         onDeleted={(executed) => {
           const deletedIds = new Set(executed.payload.message_ids || []);
           setDeleteTargets(null);
-          setSelectedIds([]);
-          if (selectedMessageId && deletedIds.has(selectedMessageId)) {
+          setSelectedIds((prev) => prev.filter((id) => !deletedIds.has(id)));
+          if (
+            selectedMessageIdRef.current &&
+            deletedIds.has(selectedMessageIdRef.current)
+          ) {
             setSelectedMessageId(null);
             setDetail(null);
           }
           setBannerSuccess(
             `已通过人工二次确认永久删除 ${executed.payload.deleted_count ?? deletedIds.size} 封邮件并写入防复活墓碑。`
           );
-          void Promise.all([loadMessages(), loadStats()]);
+          requestLatestListRefresh();
+          void loadStats();
         }}
         onRejected={() => {
           setDeleteTargets(null);

@@ -52,8 +52,64 @@ export function isTerminalSyncStatus(status: string | null | undefined): boolean
   return status === "completed" || status === "failed";
 }
 
+export interface MailViewSignatureParams {
+  accountId: string;
+  quickFilter: string;
+  aiFilter: string;
+  appliedQuery: string;
+  sender: string;
+  hasAttachment: string;
+  dateFrom: string;
+  dateTo: string;
+  searchScope: string;
+  sortBy: string;
+  page: number;
+}
+
 /**
- * 最新异步请求序号门控，防止连续点击切换邮件详情时旧响应覆盖新响应。
+ * 基于当前邮箱筛选条件与分页状态构造确定性视图签名，用于识别异步回调返回时视图是否已切换。
+ */
+export function buildMailViewSignature(params: MailViewSignatureParams): string {
+  return JSON.stringify([
+    params.accountId || "",
+    params.quickFilter || "all",
+    params.aiFilter || "all",
+    params.appliedQuery || "",
+    params.sender.trim(),
+    params.hasAttachment || "any",
+    params.dateFrom || "",
+    params.dateTo || "",
+    params.searchScope || "all",
+    params.sortBy || "received_at_desc",
+    params.page,
+  ]);
+}
+
+/**
+ * 判断异步操作返回时的当前视图签名是否仍与发起操作时一致。
+ */
+export function isViewUnchanged(
+  startedSignature: string,
+  currentSignature: string
+): boolean {
+  return startedSignature === currentSignature;
+}
+
+/**
+ * 仅保留仍存在于最新列表结果中的已选邮件 ID，防止同视图后台刷新误清空用户当前勾选。
+ */
+export function pruneSelectedIds(
+  selectedIds: readonly string[],
+  visibleIds: Iterable<string>
+): string[] {
+  if (selectedIds.length === 0) return [];
+  const visibleSet =
+    visibleIds instanceof Set ? visibleIds : new Set(visibleIds);
+  return selectedIds.filter((id) => visibleSet.has(id));
+}
+
+/**
+ * 最新异步请求序号门控，防止连续点击切换邮件详情或视图时旧响应覆盖新响应。
  */
 export class LatestRequestGate {
   private seq = 0;
@@ -65,6 +121,20 @@ export class LatestRequestGate {
 
   isLatest(ticket: number): boolean {
     return ticket === this.seq;
+  }
+
+  /**
+   * 校验请求序号为最新且当前视图签名仍与发起请求时一致，避免旧视图或过时响应覆盖当前列表。
+   */
+  isLatestForView(
+    ticket: number,
+    expectedSignature: string,
+    currentSignature: string
+  ): boolean {
+    return (
+      this.isLatest(ticket) &&
+      isViewUnchanged(expectedSignature, currentSignature)
+    );
   }
 }
 
