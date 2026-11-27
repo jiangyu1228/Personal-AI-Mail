@@ -715,3 +715,216 @@ def test_delete_approval_records_partial_remote_progress_on_second_folder_failur
     assert storage.exists(keys["raw1"])
     assert storage.exists(raw3_key)
 
+
+def test_delete_approval_persists_local_cleanup_stage_and_handles_stage3_db_failure(
+    delete_approval_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证进入本地清理前持久化 stage=local_cleanup，且阶段 3 数据库异常时安全回滚并标记 failed。"""
+    import app.approvals.service as approval_service
+
+    client, sf, storage, spy_provider, ws_id, msg_ids, keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 1) 拦截 get_workspace_storage_lock，验证进入阶段 3 前数据库已提交 stage == "local_cleanup"
+    observed_stages: list[str] = []
+    orig_lock = approval_service.get_workspace_storage_lock
+
+    a1 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-local-cleanup-stage-1",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+    a1_id = uuid.UUID(a1["id"])
+
+    def spy_lock(target_ws_id: uuid.UUID):
+        with sf() as check_db:
+            snap = check_db.get(Approval, a1_id)
+            if snap is not None and isinstance(snap.payload.get("execution"), dict):
+                observed_stages.append(str(snap.payload["execution"].get("stage")))
+        return orig_lock(target_ws_id)
+
+    monkeypatch.setattr(approval_service, "get_workspace_storage_lock", spy_lock)
+    r1 = client.post(f"/approvals/{a1['id']}/approve", headers=headers)
+    assert r1.status_code == 200
+    assert observed_stages == ["local_cleanup"]
+    assert r1.json()["payload"]["execution"]["stage"] == "completed"
+    monkeypatch.setattr(approval_service, "get_workspace_storage_lock", orig_lock)
+
+    # 2) 模拟阶段 3 写墓碑时突发数据库异常：本地邮件/磁盘不丢失，审批单标记 failed 并保留远端批次与失败阶段
+    a2 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-stage3-db-err-2",
+            "message_ids": [str(msg_ids[1])],
+            "sync_remote_trash": True,
+        },
+        headers=headers,
+    ).json()
+    a2_id = uuid.UUID(a2["id"])
+
+    def boom_tombstone(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("simulated stage 3 db write failure")
+
+    monkeypatch.setattr(approval_service, "_insert_tombstone_idempotent", boom_tombstone)
+    r2 = client.post(f"/approvals/{a2['id']}/approve", headers=headers)
+    assert r2.status_code == 502
+    assert r2.json()["error"]["code"] == "local_cleanup_failed"
+
+    with sf() as db:
+        rec2 = db.get(Approval, a2_id)
+        assert rec2 is not None
+        assert rec2.status == "failed"
+        assert rec2.payload["error_code"] == "local_cleanup_failed"
+        assert rec2.payload["execution"]["stage"] == "failed"
+        assert rec2.payload["execution"]["failed_at_stage"] == "local_cleanup"
+        assert len(rec2.payload["execution"]["completed_remote_batches"]) == 1
+        assert db.get(MailMessage, msg_ids[1]) is not None
+    assert storage.exists(keys["raw2"])
+
+
+def test_zombie_delete_worker_aborts_stage2_and_stage3_when_reconciled(
+    delete_approval_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证慢速删信任务被恢复并人工结案后，僵尸工作线程立即中止远端后续批次且绝不物理删除本地邮件。"""
+    import app.approvals.service as approval_service
+    from app.approvals.service import recover_stalled_approvals
+
+    client, sf, storage, spy_provider, ws_id, msg_ids, keys = delete_approval_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    with sf() as db:
+        m1 = db.get(MailMessage, msg_ids[0])
+        assert m1 is not None
+        acc_id = m1.account_id
+        archive_folder = MailFolder(
+            workspace_id=ws_id,
+            account_id=acc_id,
+            remote_id="Archive",
+            name="归档",
+            is_sync_enabled=True,
+        )
+        db.add(archive_folder)
+        db.flush()
+        raw3_key = f"{ws_id}/raw/{acc_id}/m3-zombie.eml.zst"
+        storage.put_bytes(raw3_key, b"raw-email-3-zombie", compress=True)
+        m3 = MailMessage(
+            workspace_id=ws_id,
+            account_id=acc_id,
+            folder_id=archive_folder.id,
+            remote_key="Archive:200:39",
+            internet_message_id="<m3-zombie@qq.com>",
+            subject="归档邮件防僵尸误删",
+            sender="sender3@example.com",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="正文 3",
+            raw_mime_storage_key=raw3_key,
+            received_at=datetime(2026, 11, 26, 10, 0, tzinfo=UTC),
+            deleted_at=utc_now(),
+            deleted_reason="user_trash",
+            content_hash="9" * 64,
+        )
+        db.add(m3)
+        db.commit()
+        m3_id = m3.id
+
+    def get_status_per_folder(remote_folder: str) -> FolderStatus:
+        if remote_folder == "Archive":
+            return FolderStatus(uid_validity=200, uid_next=50)
+        return FolderStatus(uid_validity=100, uid_next=20)
+
+    approval = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-zombie-guard-1",
+            "message_ids": [str(msg_ids[0]), str(m3_id)],
+            "sync_remote_trash": True,
+        },
+        headers=headers,
+    ).json()
+    app_id = uuid.UUID(approval["id"])
+
+    def slow_move_first_then_reconciled(remote_folder: str, uids: list[int]) -> int:
+        spy_provider.moved_calls.append((remote_folder, list(uids)))
+        # 模拟第一批远端耗时超过阈值，期间审批单被恢复为 needs_reconciliation 并由人工结案为 failed
+        recover_stalled_approvals(sf, stale_after_seconds=0, workspace_id=ws_id)
+        r_rec = client.post(
+            f"/approvals/{app_id}/reconcile",
+            headers=headers,
+            json={"resolution": "mark_failed", "note": "远端超时人工中止结案"},
+        )
+        assert r_rec.status_code == 200
+        return len(uids)
+
+    spy_provider.get_folder_status = get_status_per_folder  # type: ignore[method-assign]
+    spy_provider.move_to_trash = slow_move_first_then_reconciled  # type: ignore[method-assign]
+
+    resp = client.post(f"/approvals/{app_id}/approve", headers=headers)
+    assert resp.status_code == 409
+    assert resp.json()["error"]["code"] == "approval_state_changed"
+    # 第二批文件夹 Archive 绝不被调用，本地两封邮件及磁盘原文全部完好保留，人工结案状态不被覆盖
+    assert spy_provider.moved_calls == [("INBOX", [11])]
+
+    with sf() as db:
+        rec = db.get(Approval, app_id)
+        assert rec is not None
+        assert rec.status == "failed"
+        assert rec.payload["reconcile_resolution"] == "mark_failed"
+        assert rec.payload["reconcile_note"] == "远端超时人工中止结案"
+        assert db.get(MailMessage, msg_ids[0]) is not None
+        assert db.get(MailMessage, m3_id) is not None
+    assert storage.exists(keys["raw1"])
+    assert storage.exists(raw3_key)
+
+    # 2) 验证进入阶段 3 本地事务前夕才被恢复并结案时，阶段 3 同样拒绝写墓碑或删除本地邮件/磁盘
+    approval_s3 = client.post(
+        "/approvals/delete-mail",
+        json={
+            "idempotency_key": "del-zombie-stage3-guard-2",
+            "message_ids": [str(msg_ids[0])],
+            "sync_remote_trash": False,
+        },
+        headers=headers,
+    ).json()
+    app_s3_id = uuid.UUID(approval_s3["id"])
+    orig_lock = approval_service.get_workspace_storage_lock
+
+    def reconcile_right_before_stage3(target_ws_id: uuid.UUID):
+        recover_stalled_approvals(sf, stale_after_seconds=0, workspace_id=ws_id)
+        r_s3_rec = client.post(
+            f"/approvals/{app_s3_id}/reconcile",
+            headers=headers,
+            json={"resolution": "mark_failed", "note": "进入阶段 3 前人工中止结案"},
+        )
+        assert r_s3_rec.status_code == 200
+        return orig_lock(target_ws_id)
+
+    monkeypatch.setattr(
+        approval_service, "get_workspace_storage_lock", reconcile_right_before_stage3
+    )
+    resp_s3 = client.post(f"/approvals/{app_s3_id}/approve", headers=headers)
+    assert resp_s3.status_code == 409
+    assert resp_s3.json()["error"]["code"] == "approval_state_changed"
+
+    with sf() as db:
+        rec_s3 = db.get(Approval, app_s3_id)
+        assert rec_s3 is not None
+        assert rec_s3.status == "failed"
+        assert rec_s3.payload["reconcile_note"] == "进入阶段 3 前人工中止结案"
+        assert db.get(MailMessage, msg_ids[0]) is not None
+        assert (
+            db.scalar(
+                select(MailDeletionTombstone).where(
+                    MailDeletionTombstone.remote_key == "INBOX:100:11"
+                )
+            )
+            is None
+        )
+    assert storage.exists(keys["raw1"])
+
+
+

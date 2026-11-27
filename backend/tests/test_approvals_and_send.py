@@ -490,3 +490,211 @@ def test_stalled_send_approval_recovers_to_needs_reconciliation_and_never_resend
     assert fail_body["payload"]["reconcile_note"] == "核对发件箱确认未发出"
     assert len(spy_sender.sent_messages) == 0
 
+
+def test_active_approved_not_recovered_and_optimistic_cas_prevents_lost_update(
+    approval_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证未超时的 approved 记录不会被误恢复，且并发进度更新时乐观锁防止覆盖最新批次数据。"""
+    import app.approvals.service as approval_service
+    from app.approvals.service import recover_stalled_approvals
+
+    client, SF, _spy_sender, ws_id, acc_id, _ = approval_env
+    h1 = _login_headers(client, "owner@example.com")
+
+    created = client.post(
+        "/approvals/send-mail",
+        headers=h1,
+        json={
+            "idempotency_key": "idem-active-optimistic-1",
+            "account_id": str(acc_id),
+            "to_recipients": ["active@example.com"],
+            "cc_recipients": [],
+            "subject": "正在执行中的审批",
+            "body_text": "正文",
+        },
+    )
+    app_id = uuid.UUID(created.json()["id"])
+    recent_time = datetime.now(UTC) - timedelta(seconds=30)
+
+    with SF() as db:
+        rec = db.get(Approval, app_id)
+        assert rec is not None
+        rec.status = "approved"
+        rec.updated_at = recent_time
+        rec.payload = {
+            **dict(rec.payload or {}),
+            "execution": {
+                "attempt": 1,
+                "stage": "remote_io_started",
+                "started_at": recent_time.isoformat(),
+                "completed_remote_batches": [],
+            },
+        }
+        db.commit()
+
+    # 1) 未满 300s 的活跃 approved 记录不得被恢复，列表与详情均保持原状
+    assert recover_stalled_approvals(SF, stale_after_seconds=300, workspace_id=ws_id) == 0
+    r_list = client.get("/approvals?status=needs_reconciliation", headers=h1)
+    assert r_list.status_code == 200
+    assert r_list.json() == []
+    assert client.get(f"/approvals/{app_id}", headers=h1).json()["status"] == "approved"
+
+    # 2) 模拟 SELECT 读出陈旧超时记录后、UPDATE 执行前，工作线程刚好提交新批次进度
+    stale_time = datetime.now(UTC) - timedelta(seconds=360)
+    with SF() as db:
+        rec = db.get(Approval, app_id)
+        assert rec is not None
+        rec.updated_at = stale_time
+        db.commit()
+
+    orig_normalize = approval_service._normalize_utc
+    injected = False
+
+    def race_normalize(dt: datetime | None) -> datetime | None:
+        nonlocal injected
+        res = orig_normalize(dt)
+        if not injected:
+            injected = True
+            with SF() as writer_db:
+                live_rec = writer_db.get(Approval, app_id)
+                assert live_rec is not None
+                live_rec.payload = {
+                    **dict(live_rec.payload or {}),
+                    "remote_trashed_count": 2,
+                    "execution": {
+                        "attempt": 1,
+                        "stage": "remote_partial",
+                        "started_at": stale_time.isoformat(),
+                        "completed_remote_batches": [
+                            {
+                                "account_id": str(acc_id),
+                                "folder_remote_id": "INBOX",
+                                "uid_validity": 100,
+                                "uids": [11, 12],
+                                "moved_count": 2,
+                            }
+                        ],
+                    },
+                }
+                live_rec.updated_at = datetime.now(UTC)
+                writer_db.commit()
+        return res
+
+    monkeypatch.setattr(approval_service, "_normalize_utc", race_normalize)
+    recovered = recover_stalled_approvals(SF, stale_after_seconds=300, workspace_id=ws_id)
+    assert recovered == 0
+
+    with SF() as db:
+        after = db.get(Approval, app_id)
+        assert after is not None
+        assert after.status == "approved"
+        assert after.payload["execution"]["stage"] == "remote_partial"
+        assert len(after.payload["execution"]["completed_remote_batches"]) == 1
+
+
+def test_lazy_recovery_on_list_and_zombie_send_worker_never_overwrites_reconciled_state(
+    approval_env,
+) -> None:
+    """验证无调度器时 GET /approvals 惰性恢复超时记录，且僵尸发信协程不得覆盖已结案状态。"""
+    from app.approvals.service import _mark_approval_failed, recover_stalled_approvals
+
+    client, SF, spy_sender, ws_id, acc_id, _ = approval_env
+    h1 = _login_headers(client, "owner@example.com")
+
+    # 1) 模拟 SYNC_SCHEDULER_ENABLED=false 场景：记录卡在 approved 超过 300s，直接打开列表筛选待人工核对
+    c_lazy = client.post(
+        "/approvals/send-mail",
+        headers=h1,
+        json={
+            "idempotency_key": "idem-lazy-list-1",
+            "account_id": str(acc_id),
+            "to_recipients": ["lazy@example.com"],
+            "cc_recipients": [],
+            "subject": "列表惰性恢复测试",
+            "body_text": "正文",
+        },
+    )
+    lazy_id = uuid.UUID(c_lazy.json()["id"])
+    stale_ts = datetime.now(UTC) - timedelta(seconds=360)
+    with SF() as db:
+        rec = db.get(Approval, lazy_id)
+        assert rec is not None
+        rec.status = "approved"
+        rec.updated_at = stale_ts
+        rec.payload = {
+            **dict(rec.payload or {}),
+            "execution": {
+                "attempt": 1,
+                "stage": "remote_io_started",
+                "started_at": stale_ts.isoformat(),
+                "completed_remote_batches": [],
+            },
+        }
+        db.commit()
+
+    r_list = client.get("/approvals?status=needs_reconciliation", headers=h1)
+    assert r_list.status_code == 200
+    items = r_list.json()
+    assert [item["id"] for item in items] == [str(lazy_id)]
+    assert items[0]["status"] == "needs_reconciliation"
+
+    # 人工核实已发出并结案为 executed 后，迟到的僵尸异常处理器调用 _mark_approval_failed 不得将其篡改回 failed
+    r_rec = client.post(
+        f"/approvals/{lazy_id}/reconcile",
+        headers=h1,
+        json={"resolution": "mark_executed", "note": "已查发件箱确认发出"},
+    )
+    assert r_rec.status_code == 200
+    assert r_rec.json()["status"] == "executed"
+
+    _mark_approval_failed(
+        SF,
+        workspace_id=ws_id,
+        approval_id=lazy_id,
+        error_code="smtp_late_timeout",
+    )
+    with SF() as db:
+        after_fail_attempt = db.get(Approval, lazy_id)
+        assert after_fail_attempt is not None
+        assert after_fail_attempt.status == "executed"
+        assert after_fail_attempt.payload["error_code"] is None
+        assert after_fail_attempt.payload["reconcile_resolution"] == "mark_executed"
+
+    # 2) 模拟慢速 SMTP 返回成功前已被恢复并人工标记为 failed，迟到的成功写库不得覆盖 failed
+    c_zombie = client.post(
+        "/approvals/send-mail",
+        headers=h1,
+        json={
+            "idempotency_key": "idem-zombie-send-2",
+            "account_id": str(acc_id),
+            "to_recipients": ["zombie@example.com"],
+            "cc_recipients": [],
+            "subject": "慢速僵尸发信",
+            "body_text": "正文",
+        },
+    )
+    zombie_id = uuid.UUID(c_zombie.json()["id"])
+    orig_send = spy_sender.send_message
+
+    def slow_send_after_reconciled(message: OutboundEmailMessage) -> SentMailReceipt:
+        recover_stalled_approvals(SF, stale_after_seconds=0, workspace_id=ws_id)
+        res_reconcile = client.post(
+            f"/approvals/{zombie_id}/reconcile",
+            headers=h1,
+            json={"resolution": "mark_failed", "note": "超时人工结案为失败"},
+        )
+        assert res_reconcile.status_code == 200
+        return orig_send(message)
+
+    spy_sender.send_message = slow_send_after_reconciled  # type: ignore[method-assign]
+    r_zombie = client.post(f"/approvals/{zombie_id}/approve", headers=h1)
+    assert r_zombie.status_code == 409
+    assert r_zombie.json()["error"]["code"] == "approval_state_changed"
+
+    with SF() as db:
+        final_rec = db.get(Approval, zombie_id)
+        assert final_rec is not None
+        assert final_rec.status == "failed"
+        assert final_rec.payload["reconcile_resolution"] == "mark_failed"
+
+
