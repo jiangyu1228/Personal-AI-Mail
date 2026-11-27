@@ -80,3 +80,20 @@ IMAP 返回某个 UID 却缺少可用正文时，Provider 会跳过该邮件。�
 - 在本机以占位数据库地址调用 `alembic.command.upgrade(..., sql=True)`，成功生成 PostgreSQL 离线 SQL，确认版本列宽和实际写入值的长度冲突。
 - 查阅了本机安装的 `IMAPClient.expunge` 接口说明，并在本机 Python 3.13 中检查 `SMTP_SSL` 默认上下文，得到 `check_hostname=False` 和 `verify_mode=CERT_NONE`。镜像使用的 CPython 3.12 行为由标准库源码核对。
 - 未执行真实 PostgreSQL 迁移、完整测试套件、容器内 TLS 握手、浏览器交互或 QQ/LLM 联调。报告中涉及部署环境与外部服务的行为仍需按各项验收条件验证。
+
+## 复核补充与整改注意事项（2026-11-27）
+
+对以上 11 项审计发现逐一对照当前源码、`alembic upgrade head --sql` 实际输出及本机依赖源码（`smtplib`、`ssl`、`imapclient`）二次复核，**全部 11 项事实成立、无误报**（另确认 `imapclient.tls.wrap_socket` 缺省已启用 `ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)`，仅 SMTP 通道缺失服务器身份校验）。整改实施时需同步关注以下延伸风险与边界约束：
+
+1. **第 2 项行号修正**：[启动说明](../README.md#L60-L71) 中容器启动与数据库迁移命令位于 L60–L71（L59 为空行），结论不变。
+2. **第 3 项延伸范围（Redis 宿主机端口暴露）**：[Compose 配置](../compose.yaml#L24-L25) 中 Redis 同样无口令保护且默认映射宿主机 `0.0.0.0:6379`。收口 PostgreSQL 端口时，应将 Redis 一并调整为仅容器内网访问（或开发覆写中显式绑定 `127.0.0.1`）。
+3. **第 4 项执行顺序约束（`UIDPLUS` 能力前置探测）**：远端删信回退改用 `IMAPClient.uid_expunge`（RFC 4315 `UIDPLUS`）时，必须在执行 `COPY` 与 `STORE \Deleted` **之前**探测服务端 `UIDPLUS` 能力；若服务端既不支持 `MOVE` 也不支持 `UIDPLUS`，应提前中止并返回明确错误，避免在远端垃圾箱留下重复副本或在原文件夹残留 `\Deleted` 标记。
+4. **第 6 项初始化语义约束（不覆盖用户主动清空规则）**：核实 [`BindImapAccountRequest.ai_enabled`](../backend/app/accounts/schemas.py#L12) 默认值为 `True`，且 `init-owner` 与账号绑定均未导入默认规则，新工作区首次绑定同步即会命中空窗。修复时应通过一次性初始化标记（工作区创建或首次启用云端 AI 时触发一次）导入默认规则，不得在每次检测到规则表为空时自动补灌，以免覆盖用户主动清空规则的意图。
+5. **第 7 项重试边界（防止远端已删邮件死循环）**：同步引擎应区分“服务端返回了该 UID 但缺少可用 `BODY[]`（不完整响应）”与“响应中完全缺失该 UID（可能在 `SEARCH` 与 `FETCH` 之间已被远端删除）”；对后者必须结合存在性复查或有限重试次数上限处理，防止长期滞留 `resume_state` 导致 `uid_next` 永久无法推进。
+6. **第 8 项安全红线（严禁自动重发崩溃审批单）**：进程崩溃或重启遗留的 `approved` 发信审批单**绝不可自动重置为 `pending` 并重发**（SMTP 可能已在写回前完成投递）。必须转入独立的人工核对状态（`needs_reconciliation`），由用户核实已发箱或远端垃圾箱后再人工结案或重新发起。
+7. **第 10 项同类前端闭包竞态**：[邮件主页](../frontend/apps/web/src/app/page.tsx#L481-L483) 中 `handleReanalyze` 在 `aiFilter !== "all"` 分支内异步调用 `loadMessages()` 存在相同的旧闭包覆盖当前视图风险，应与 `handleBatchAction` 一并收敛为按当前查询状态刷新。
+
+## 后续修复计划
+
+- 分阶段整改实施计划（含 TDD 测试用例、接口契约与真实 PostgreSQL 17 验收项）已制定于：[M0–M4 审计整改实施计划](./superpowers/plans/2026-11-27-m0-m4-audit-remediation.md)。
+- 建议以 **Phase A（P0 + P1，Task 1–7）全部完成并通过真实 PostgreSQL 17 迁移验收** 作为进入 M5 开发的准入门槛；**Phase B（P2，Task 8–10）** 紧随其后或在 M5 前置窗口完成。
