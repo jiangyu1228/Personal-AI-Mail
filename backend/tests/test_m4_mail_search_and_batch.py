@@ -1,0 +1,417 @@
+from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.cli import init_owner
+from app.core.database import Base, get_db
+from app.core.security import hash_password
+from app.main import app
+from app.models.ai_approval import AIAnalysis
+from app.models.identity import (
+    EmailAccount,
+    User,
+    Workspace,
+    WorkspaceMember,
+    utc_now,
+)
+from app.models.mail import Attachment, MailFolder, MailMessage
+
+
+@pytest.fixture
+def mail_m4_env() -> Generator[
+    tuple[TestClient, sessionmaker[Session], uuid.UUID, uuid.UUID, list[uuid.UUID]],
+    None,
+    None,
+]:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    SF = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    def override_get_db() -> Generator[Session, None, None]:
+        db = SF()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    base_time = datetime(2026, 11, 20, 8, 0, 0, tzinfo=UTC)
+    with SF() as db:
+        init_owner(db, "owner@example.com", "StrongPass123!")
+        ws = db.scalar(select(Workspace))
+        assert ws is not None
+        acc = EmailAccount(
+            workspace_id=ws.id,
+            provider="imap_qq",
+            email_address="owner@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=True,
+        )
+        db.add(acc)
+        db.flush()
+        folder = MailFolder(
+            workspace_id=ws.id,
+            account_id=acc.id,
+            remote_id="INBOX",
+            name="INBOX",
+            is_sync_enabled=True,
+        )
+        db.add(folder)
+        db.flush()
+
+        m1 = MailMessage(
+            workspace_id=ws.id,
+            account_id=acc.id,
+            folder_id=folder.id,
+            remote_key="INBOX:100:1",
+            subject="季度项目周报 100%_确认",
+            sender="Alice Zhang <alice@corp.com>",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="本周推进 A 模块研发并完成预算核对。",
+            raw_mime_storage_key="ws/raw/1.eml.zst",
+            received_at=base_time,
+            is_read=False,
+            is_starred=False,
+            content_hash="1" * 64,
+        )
+        m2 = MailMessage(
+            workspace_id=ws.id,
+            account_id=acc.id,
+            folder_id=folder.id,
+            remote_key="INBOX:100:2",
+            subject="云服务账单通知",
+            sender="Billing <billing@cloud.io>",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="请查收本月 PDF 电子发票与明细。",
+            raw_mime_storage_key="ws/raw/2.eml.zst",
+            received_at=base_time + timedelta(days=2),
+            is_read=True,
+            is_starred=True,
+            content_hash="2" * 64,
+        )
+        m3 = MailMessage(
+            workspace_id=ws.id,
+            account_id=acc.id,
+            folder_id=folder.id,
+            remote_key="INBOX:100:3",
+            subject="安全登录提醒",
+            sender="Security <noreply@bank.com>",
+            to_recipients=["owner@qq.com"],
+            cc_recipients=[],
+            body_text="您的账号在新设备登录，验证码 654321。",
+            raw_mime_storage_key="ws/raw/3.eml.zst",
+            received_at=base_time + timedelta(days=4),
+            is_read=False,
+            is_starred=False,
+            content_hash="3" * 64,
+        )
+        db.add_all([m1, m2, m3])
+        db.flush()
+
+        db.add(
+            Attachment(
+                workspace_id=ws.id,
+                message_id=m2.id,
+                filename="invoice_2026_11.pdf",
+                content_type="application/pdf",
+                size_bytes=1234,
+                checksum_sha256="a" * 64,
+                storage_key="ws/attachments/aaa.zst",
+                is_inline=False,
+            )
+        )
+        db.add_all(
+            [
+                AIAnalysis(
+                    workspace_id=ws.id,
+                    message_id=m1.id,
+                    category="工作",
+                    summary="需要确认Q4研发里程碑与交付排期",
+                    action_items=[],
+                    model_name="mock-llm",
+                    status="completed",
+                ),
+                AIAnalysis(
+                    workspace_id=ws.id,
+                    message_id=m2.id,
+                    category="账单",
+                    summary="11月云服务器费用账单已出",
+                    action_items=[],
+                    model_name="mock-llm",
+                    status="completed",
+                ),
+                AIAnalysis(
+                    workspace_id=ws.id,
+                    message_id=m3.id,
+                    category=None,
+                    summary=None,
+                    action_items=[],
+                    model_name=None,
+                    status="blocked_by_rule",
+                ),
+            ]
+        )
+        db.commit()
+        ws_id = ws.id
+        acc_id = acc.id
+        msg_ids = [m1.id, m2.id, m3.id]
+
+    with TestClient(app) as client:
+        yield client, SF, ws_id, acc_id, msg_ids
+
+    app.dependency_overrides.clear()
+
+
+def _login_headers(client: TestClient, email: str, password: str) -> dict[str, str]:
+    resp = client.post(
+        "/auth/token", data={"username": email, "password": password}
+    )
+    assert resp.status_code == 200
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_multi_keyword_and_scope_search_with_special_chars(
+    mail_m4_env: tuple[
+        TestClient, sessionmaker[Session], uuid.UUID, uuid.UUID, list[uuid.UUID]
+    ],
+) -> None:
+    client, _sf, _ws_id, _acc_id, msg_ids = mail_m4_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 多词 AND（跨 subject 与 body_text）+ 特殊字符 % _ 转义
+    r1 = client.get(
+        "/mail/messages",
+        params={"q": "100%_确认 预算核对"},
+        headers=headers,
+    )
+    assert r1.status_code == 200
+    assert [x["id"] for x in r1.json()["items"]] == [str(msg_ids[0])]
+
+    # 单独搜 % 不得当作通配符匹配 m2/m3
+    r_pct = client.get("/mail/messages", params={"q": "100%_"}, headers=headers)
+    assert r_pct.status_code == 200
+    assert [x["id"] for x in r_pct.json()["items"]] == [str(msg_ids[0])]
+
+    # search_scope=ai 命中 AI 摘要关键词（正文和主题里均无“里程碑”）
+    r_ai = client.get(
+        "/mail/messages",
+        params={"q": "里程碑", "search_scope": "ai"},
+        headers=headers,
+    )
+    assert r_ai.status_code == 200
+    assert [x["id"] for x in r_ai.json()["items"]] == [str(msg_ids[0])]
+
+    # search_scope=subject 不应命中仅在正文/摘要出现的词
+    r_subj = client.get(
+        "/mail/messages",
+        params={"q": "里程碑", "search_scope": "subject"},
+        headers=headers,
+    )
+    assert r_subj.status_code == 200
+    assert r_subj.json()["total"] == 0
+
+    # 超过 5 个词时仅取前 5 词（第 6 词为不存在词，截断后仍可命中 m1）
+    r_cap = client.get(
+        "/mail/messages",
+        params={"q": "季度 项目 周报 研发 预算 不存在的第六词"},
+        headers=headers,
+    )
+    assert r_cap.status_code == 200
+    assert [x["id"] for x in r_cap.json()["items"]] == [str(msg_ids[0])]
+
+
+def test_advanced_filters_sender_attachment_date_range_and_sort(
+    mail_m4_env: tuple[
+        TestClient, sessionmaker[Session], uuid.UUID, uuid.UUID, list[uuid.UUID]
+    ],
+) -> None:
+    client, _sf, _ws_id, _acc_id, msg_ids = mail_m4_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 有附件过滤
+    r_att = client.get(
+        "/mail/messages", params={"has_attachment": "true"}, headers=headers
+    )
+    assert r_att.status_code == 200
+    assert [x["id"] for x in r_att.json()["items"]] == [str(msg_ids[1])]
+
+    r_no_att = client.get(
+        "/mail/messages", params={"has_attachment": "false"}, headers=headers
+    )
+    assert r_no_att.status_code == 200
+    assert {x["id"] for x in r_no_att.json()["items"]} == {
+        str(msg_ids[0]),
+        str(msg_ids[2]),
+    }
+
+    # 发件人专项过滤
+    r_sender = client.get(
+        "/mail/messages", params={"sender": "billing@cloud.io"}, headers=headers
+    )
+    assert r_sender.status_code == 200
+    assert [x["id"] for x in r_sender.json()["items"]] == [str(msg_ids[1])]
+
+    # 时间范围 + 正序排序
+    r_range = client.get(
+        "/mail/messages",
+        params={
+            "date_from": "2026-11-20T00:00:00Z",
+            "date_to": "2026-11-23T00:00:00Z",
+            "sort_by": "received_at_asc",
+        },
+        headers=headers,
+    )
+    assert r_range.status_code == 200
+    assert [x["id"] for x in r_range.json()["items"]] == [
+        str(msg_ids[0]),
+        str(msg_ids[1]),
+    ]
+
+
+def test_batch_actions_trash_restore_and_stats(
+    mail_m4_env: tuple[
+        TestClient, sessionmaker[Session], uuid.UUID, uuid.UUID, list[uuid.UUID]
+    ],
+) -> None:
+    client, sf, _ws_id, acc_id, msg_ids = mail_m4_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+
+    # 初始统计
+    s0 = client.get("/mail/stats", headers=headers)
+    assert s0.status_code == 200
+    data0 = s0.json()
+    assert data0["total"] == 3
+    assert data0["unread"] == 2
+    assert data0["starred"] == 1
+    assert data0["trash"] == 0
+    assert data0["blocked_count"] == 1
+    assert data0["by_ai_category"]["工作"] == 1
+    assert data0["by_ai_category"]["账单"] == 1
+    assert len(data0["by_account"]) == 1
+    assert data0["by_account"][0]["account_id"] == str(acc_id)
+    assert data0["by_account"][0]["unread"] == 2
+
+    # 批量标已读与星标
+    b_read = client.post(
+        "/mail/messages/batch",
+        json={"message_ids": [str(msg_ids[0]), str(msg_ids[2])], "action": "mark_read"},
+        headers=headers,
+    )
+    assert b_read.status_code == 200
+    assert b_read.json()["affected_count"] == 2
+
+    b_star = client.post(
+        "/mail/messages/batch",
+        json={"message_ids": [str(msg_ids[0])], "action": "star"},
+        headers=headers,
+    )
+    assert b_star.status_code == 200
+    assert b_star.json()["affected_count"] == 1
+
+    # 批量移入回收站
+    b_trash = client.post(
+        "/mail/messages/batch",
+        json={"message_ids": [str(msg_ids[0])], "action": "move_to_trash"},
+        headers=headers,
+    )
+    assert b_trash.status_code == 200
+    assert b_trash.json()["affected_count"] == 1
+
+    with sf() as db:
+        first_deleted_at = db.get(MailMessage, msg_ids[0]).deleted_at  # type: ignore[union-attr]
+        assert first_deleted_at is not None
+
+    # 重复移入回收站应幂等（不覆盖首次 deleted_at，affected_count=0）
+    b_trash_again = client.post(
+        "/mail/messages/batch",
+        json={"message_ids": [str(msg_ids[0])], "action": "move_to_trash"},
+        headers=headers,
+    )
+    assert b_trash_again.status_code == 200
+    assert b_trash_again.json()["affected_count"] == 0
+    with sf() as db:
+        assert db.get(MailMessage, msg_ids[0]).deleted_at == first_deleted_at  # type: ignore[union-attr]
+
+    # 默认列表隐藏已软删除邮件，only_deleted=true 仅显示回收站邮件
+    r_active = client.get("/mail/messages", headers=headers)
+    assert r_active.json()["total"] == 2
+    r_trash = client.get(
+        "/mail/messages", params={"only_deleted": "true"}, headers=headers
+    )
+    assert [x["id"] for x in r_trash.json()["items"]] == [str(msg_ids[0])]
+    assert r_trash.json()["items"][0]["deleted_at"] is not None
+
+    # 统计同步反映回收站数量（回收站邮件不再计入正常 total/starred）
+    s1 = client.get("/mail/stats", headers=headers).json()
+    assert s1["total"] == 2
+    assert s1["unread"] == 0
+    assert s1["starred"] == 1
+    assert s1["trash"] == 1
+
+    # 恢复邮件
+    b_restore = client.post(
+        "/mail/messages/batch",
+        json={"message_ids": [str(msg_ids[0])], "action": "restore_from_trash"},
+        headers=headers,
+    )
+    assert b_restore.status_code == 200
+    assert b_restore.json()["affected_count"] == 1
+    assert client.get("/mail/messages", headers=headers).json()["total"] == 3
+
+
+def test_batch_and_stats_strict_workspace_isolation(
+    mail_m4_env: tuple[
+        TestClient, sessionmaker[Session], uuid.UUID, uuid.UUID, list[uuid.UUID]
+    ],
+) -> None:
+    client, sf, _ws_id, _acc_id, msg_ids = mail_m4_env
+
+    # 创建第二个独立工作区与用户
+    with sf() as db:
+        u2 = User(
+            email="other@example.com",
+            hashed_password=hash_password("OtherPass123!"),
+            full_name="Other",
+            is_active=True,
+        )
+        ws2 = Workspace(name="Other WS", slug="other-ws")
+        db.add_all([u2, ws2])
+        db.flush()
+        db.add(WorkspaceMember(workspace_id=ws2.id, user_id=u2.id, role="owner"))
+        db.commit()
+
+    headers_b = _login_headers(client, "other@example.com", "OtherPass123!")
+
+    # Workspace B 尝试批量软删 Workspace A 的邮件
+    resp = client.post(
+        "/mail/messages/batch",
+        json={"message_ids": [str(msg_ids[0]), str(msg_ids[1])], "action": "move_to_trash"},
+        headers=headers_b,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["affected_count"] == 0
+
+    # Workspace B 统计必须全为 0
+    stats_b = client.get("/mail/stats", headers=headers_b).json()
+    assert stats_b["total"] == 0
+    assert stats_b["trash"] == 0
+
+    # Workspace A 邮件毫发无损
+    with sf() as db:
+        m0 = db.get(MailMessage, msg_ids[0])
+        assert m0 is not None and m0.deleted_at is None
