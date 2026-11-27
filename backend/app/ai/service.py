@@ -176,6 +176,7 @@ def list_pending_message_ids(
         )
         .where(
             MailMessage.workspace_id == workspace_id,
+            MailMessage.deleted_at.is_(None),
             EmailAccount.ai_enabled.is_(True),
             status_cond,
         )

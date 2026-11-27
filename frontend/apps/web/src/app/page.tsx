@@ -15,36 +15,47 @@ import {
   LogOut,
   Mail,
   MailOpen,
-  Menu,
   Paperclip,
   PenSquare,
   PlusCircle,
   RefreshCw,
   Reply,
-  Search,
+  RotateCcw,
   Settings2,
   ShieldAlert,
   Sparkles,
   Star,
   Tag,
+  Trash2,
   X,
 } from "lucide-react";
 
+import {
+  AdvancedSearchPanel,
+  DEFAULT_ADVANCED_FILTERS,
+  HighlightedText,
+  type AdvancedFilterState,
+} from "@/components/mail/advanced-search-panel";
 import {
   buildReplySubject,
   ComposeMailModal,
   extractReplyAddress,
   type ComposeInitialValues,
 } from "@/components/mail/compose-and-confirm";
+import {
+  DeleteApprovalConfirmModal,
+  type DeleteTargetPreview,
+} from "@/components/mail/delete-approval-modal";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
   apiClient,
+  type BatchMailAction,
   type EmailAccountItem,
   type MailMessageDetail,
   type MailMessageListItem,
+  type MailStats,
   type SyncRunItem,
   type UserProfile,
 } from "@/lib/api-client";
@@ -53,9 +64,10 @@ import {
   formatMailDate,
   isTerminalSyncStatus,
   LatestRequestGate,
+  splitSearchTerms,
 } from "@/lib/format";
 
-type QuickFilter = "all" | "unread" | "starred";
+type QuickFilter = "all" | "unread" | "starred" | "trash";
 type AIFilterKey = "all" | "blocked" | (typeof AI_CATEGORIES)[number];
 
 const AI_CATEGORIES = [
@@ -105,12 +117,22 @@ export default function InboxHomePage() {
   const [aiFilter, setAiFilter] = useState<AIFilterKey>("all");
   const [searchInput, setSearchInput] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
+  const [advancedFilters, setAdvancedFilters] = useState<AdvancedFilterState>(
+    DEFAULT_ADVANCED_FILTERS
+  );
   const [page, setPage] = useState(1);
   const pageSize = 20;
 
   const [messages, setMessages] = useState<MailMessageListItem[]>([]);
   const [total, setTotal] = useState(0);
   const [loadingList, setLoadingList] = useState(true);
+  const [mailStats, setMailStats] = useState<MailStats | null>(null);
+
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<
+    DeleteTargetPreview[] | null
+  >(null);
 
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(
     null
@@ -140,25 +162,55 @@ export default function InboxHomePage() {
     selectedMessageIdRef.current = selectedMessageId;
   }, [selectedMessageId]);
 
+  const loadStats = useCallback(async () => {
+    try {
+      const stats = await apiClient.getMailStats();
+      setMailStats(stats);
+    } catch {
+      // 统计刷新失败不阻断主列表
+    }
+  }, []);
+
   const loadMessages = useCallback(async () => {
     const ticket = listGateRef.current.next();
     setLoadingList(true);
     setBannerError(null);
+    // 切换视图、筛选或页码时同步清空勾选，防止异步加载窗口期内批量按钮误操作上一视图邮件
+    setSelectedIds([]);
+    const isTrashView = quickFilter === "trash";
+    const dateFromIso = advancedFilters.dateFrom
+      ? new Date(`${advancedFilters.dateFrom}T00:00:00`).toISOString()
+      : undefined;
+    const dateToIso = advancedFilters.dateTo
+      ? new Date(`${advancedFilters.dateTo}T23:59:59.999`).toISOString()
+      : undefined;
+
     try {
       const res = await apiClient.listMessages({
         accountId: selectedAccountId || undefined,
-        isRead: quickFilter === "unread" ? false : undefined,
-        isStarred: quickFilter === "starred" ? true : undefined,
+        onlyDeleted: isTrashView,
+        isRead: !isTrashView && quickFilter === "unread" ? false : undefined,
+        isStarred: !isTrashView && quickFilter === "starred" ? true : undefined,
         aiCategory:
           aiFilter !== "all" && aiFilter !== "blocked" ? aiFilter : undefined,
         aiStatus: aiFilter === "blocked" ? "blocked_by_rule" : undefined,
         q: appliedQuery || undefined,
+        sender: advancedFilters.sender.trim() || undefined,
+        hasAttachment:
+          advancedFilters.hasAttachment === "any"
+            ? undefined
+            : advancedFilters.hasAttachment === "yes",
+        dateFrom: dateFromIso,
+        dateTo: dateToIso,
+        searchScope: advancedFilters.searchScope,
+        sortBy: advancedFilters.sortBy,
         page,
         pageSize,
       });
       if (listGateRef.current.isLatest(ticket)) {
         setMessages(res.items);
         setTotal(res.total);
+        setSelectedIds([]);
       }
     } catch (err) {
       if (listGateRef.current.isLatest(ticket)) {
@@ -171,7 +223,14 @@ export default function InboxHomePage() {
         setLoadingList(false);
       }
     }
-  }, [selectedAccountId, quickFilter, aiFilter, appliedQuery, page]);
+  }, [
+    selectedAccountId,
+    quickFilter,
+    aiFilter,
+    appliedQuery,
+    advancedFilters,
+    page,
+  ]);
 
   useEffect(() => {
     if (!apiClient.session.getAccessToken()) {
@@ -180,12 +239,14 @@ export default function InboxHomePage() {
     }
     void (async () => {
       try {
-        const [me, accs] = await Promise.all([
+        const [me, accs, stats] = await Promise.all([
           apiClient.getMe(),
           apiClient.listAccounts(),
+          apiClient.getMailStats(),
         ]);
         setProfile(me);
         setAccounts(accs);
+        setMailStats(stats);
       } catch {
         // 401 自动重定向
       }
@@ -213,6 +274,7 @@ export default function InboxHomePage() {
         if (isTerminalSyncStatus(updated.status)) {
           window.clearInterval(timer);
           void loadMessages();
+          void loadStats();
           const accs = await apiClient.listAccounts();
           setAccounts(accs);
           if (
@@ -221,6 +283,7 @@ export default function InboxHomePage() {
           ) {
             postAiRefreshTimer = window.setTimeout(() => {
               void loadMessages();
+              void loadStats();
             }, 2500);
           }
         }
@@ -234,7 +297,7 @@ export default function InboxHomePage() {
         window.clearTimeout(postAiRefreshTimer);
       }
     };
-  }, [activeRunId, activeRunIsRunning, loadMessages]);
+  }, [activeRunId, activeRunIsRunning, loadMessages, loadStats]);
 
   async function handleSelectMessage(item: MailMessageListItem) {
     const ticket = detailGateRef.current.next();
@@ -242,11 +305,12 @@ export default function InboxHomePage() {
     setLoadingDetail(true);
     try {
       let full = await apiClient.getMessageDetail(item.id);
-      if (!full.is_read) {
+      if (!full.is_read && !full.deleted_at && detailGateRef.current.isLatest(ticket)) {
         full = await apiClient.updateMessageFlags(item.id, { is_read: true });
         setMessages((prev) =>
           prev.map((m) => (m.id === item.id ? { ...m, is_read: true } : m))
         );
+        void loadStats();
       }
       if (detailGateRef.current.isLatest(ticket)) {
         setDetail(full);
@@ -279,8 +343,94 @@ export default function InboxHomePage() {
           m.id === detail.id ? { ...m, [field]: nextVal } : m
         )
       );
+      void loadStats();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "更新状态失败");
+    }
+  }
+
+  async function handleBatchAction(
+    targetIds: string[],
+    action: BatchMailAction
+  ) {
+    if (targetIds.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    setBannerError(null);
+    setBannerSuccess(null);
+    try {
+      const res = await apiClient.batchMailAction({
+        message_ids: targetIds,
+        action,
+      });
+      const actionLabels: Record<BatchMailAction, string> = {
+        mark_read: "标记为已读",
+        mark_unread: "标记为未读",
+        star: "添加星标",
+        unstar: "取消星标",
+        move_to_trash: "移入回收站",
+        restore_from_trash: "恢复至收件箱",
+      };
+      setBannerSuccess(
+        `已完成「${actionLabels[action]}」（生效 ${res.affected_count} 封）`
+      );
+      setSelectedIds([]);
+      if (
+        (action === "move_to_trash" || action === "restore_from_trash") &&
+        selectedMessageId &&
+        targetIds.includes(selectedMessageId)
+      ) {
+        setSelectedMessageId(null);
+        setDetail(null);
+      }
+      await Promise.all([loadMessages(), loadStats()]);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "批量操作失败");
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  function handleToggleSelectOne(messageId: string) {
+    setSelectedIds((prev) =>
+      prev.includes(messageId)
+        ? prev.filter((id) => id !== messageId)
+        : [...prev, messageId]
+    );
+  }
+
+  function handleToggleSelectAllOnPage() {
+    if (messages.length === 0) return;
+    const allOnPageSelected = messages.every((m) => selectedIds.includes(m.id));
+    if (allOnPageSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(messages.map((m) => m.id));
+    }
+  }
+
+  function handleOpenDeleteApprovalForIds(ids: string[]) {
+    if (ids.length === 0) return;
+    const targets: DeleteTargetPreview[] = [];
+    for (const id of ids) {
+      const fromList = messages.find((m) => m.id === id);
+      if (fromList) {
+        targets.push({
+          id: fromList.id,
+          subject: fromList.subject,
+          sender: fromList.sender,
+          received_at: fromList.received_at,
+        });
+      } else if (detail && detail.id === id) {
+        targets.push({
+          id: detail.id,
+          subject: detail.subject,
+          sender: detail.sender,
+          received_at: detail.received_at,
+        });
+      }
+    }
+    if (targets.length > 0) {
+      setDeleteTargets(targets);
     }
   }
 
@@ -376,6 +526,13 @@ export default function InboxHomePage() {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const isSyncing =
     activeRun?.status === "pending" || activeRun?.status === "running";
+  const isTrashView = quickFilter === "trash";
+  const appliedTerms = splitSearchTerms(appliedQuery);
+  const allOnPageSelected =
+    messages.length > 0 && messages.every((m) => selectedIds.includes(m.id));
+  const accountStatsMap = new Map(
+    (mailStats?.by_account || []).map((item) => [item.account_id, item])
+  );
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between p-4">
@@ -443,9 +600,30 @@ export default function InboxHomePage() {
           </p>
           {(
             [
-              { key: "all", label: "全部邮件", icon: Inbox },
-              { key: "unread", label: "未读邮件", icon: Mail },
-              { key: "starred", label: "星标收藏", icon: Star },
+              {
+                key: "all",
+                label: "全部邮件",
+                icon: Inbox,
+                badge: mailStats?.total,
+              },
+              {
+                key: "unread",
+                label: "未读邮件",
+                icon: Mail,
+                badge: mailStats?.unread,
+              },
+              {
+                key: "starred",
+                label: "星标收藏",
+                icon: Star,
+                badge: mailStats?.starred,
+              },
+              {
+                key: "trash",
+                label: "回收站",
+                icon: Trash2,
+                badge: mailStats?.trash,
+              },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
@@ -459,14 +637,21 @@ export default function InboxHomePage() {
                   setPage(1);
                   setMobileMenuOpen(false);
                 }}
-                className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition-all ${
+                className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-all ${
                   active
                     ? "bg-primary/15 font-semibold text-primary shadow-sm dark:bg-primary/25 dark:text-indigo-200"
                     : "text-foreground/85 hover:bg-white/45 dark:hover:bg-white/5"
                 }`}
               >
-                <Icon className="h-4 w-4" />
-                {item.label}
+                <span className="flex items-center gap-2.5">
+                  <Icon className="h-4 w-4" />
+                  {item.label}
+                </span>
+                {item.badge !== undefined && item.badge > 0 && (
+                  <span className="rounded-full bg-background/70 px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -569,31 +754,41 @@ export default function InboxHomePage() {
             <span>全部已绑定邮箱</span>
           </button>
 
-          {accounts.map((acc) => (
-            <button
-              key={acc.id}
-              type="button"
-              onClick={() => {
-                setSelectedAccountId(acc.id);
-                setPage(1);
-                setMobileMenuOpen(false);
-              }}
-              className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition-all ${
-                selectedAccountId === acc.id
-                  ? "bg-primary/12 font-semibold text-primary dark:bg-primary/20 dark:text-indigo-200"
-                  : "hover:bg-white/45 dark:hover:bg-white/5"
-              }`}
-            >
-              <span className="truncate">{acc.email_address}</span>
-              <span
-                className={`h-2 w-2 shrink-0 rounded-full ${
-                  acc.connection_status === "connected"
-                    ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
-                    : "bg-slate-400"
+          {accounts.map((acc) => {
+            const accStat = accountStatsMap.get(acc.id);
+            return (
+              <button
+                key={acc.id}
+                type="button"
+                onClick={() => {
+                  setSelectedAccountId(acc.id);
+                  setPage(1);
+                  setMobileMenuOpen(false);
+                }}
+                className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition-all ${
+                  selectedAccountId === acc.id
+                    ? "bg-primary/12 font-semibold text-primary dark:bg-primary/20 dark:text-indigo-200"
+                    : "hover:bg-white/45 dark:hover:bg-white/5"
                 }`}
-              />
-            </button>
-          ))}
+              >
+                <span className="truncate">{acc.email_address}</span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {accStat && accStat.unread > 0 && (
+                    <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                      {accStat.unread}
+                    </span>
+                  )}
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      acc.connection_status === "connected"
+                        ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
+                        : "bg-slate-400"
+                    }`}
+                  />
+                </span>
+              </button>
+            );
+          })}
 
           {accounts.length === 0 && (
             <Link href="/accounts" className="block pt-1">
@@ -610,7 +805,7 @@ export default function InboxHomePage() {
         <Link href="/approvals" className="block">
           <Button variant="ghost" size="sm" className="w-full justify-start">
             <ClipboardCheck className="h-4 w-4" />
-            发信审批中心
+            高危审批中心
           </Button>
         </Link>
         <Link href="/settings/ai-rules" className="block">
@@ -715,52 +910,145 @@ export default function InboxHomePage() {
               selectedMessageId ? "hidden md:flex" : "flex"
             }`}
           >
-            {/* 搜索头 */}
-            <div className="border-b border-border/50 p-3 space-y-2.5">
-              <form
+            {/* 搜索头与高级筛选 + 批量操作栏 */}
+            <div className="space-y-2.5 border-b border-border/50 p-3">
+              <AdvancedSearchPanel
+                searchInput={searchInput}
+                onSearchInputChange={setSearchInput}
+                appliedQuery={appliedQuery}
+                filters={advancedFilters}
+                onFiltersChange={(next) => {
+                  setAdvancedFilters(next);
+                  setPage(1);
+                }}
                 onSubmit={handleSearchSubmit}
-                className="flex items-center gap-2"
-              >
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="h-8 w-8 shrink-0 md:hidden"
-                  onClick={() => setMobileMenuOpen(true)}
-                  aria-label="打开导航菜单"
-                >
-                  <Menu className="h-4 w-4" />
-                </Button>
-                <div className="relative flex-1">
-                  <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
-                  <Input
-                    value={searchInput}
-                    onChange={(e) => setSearchInput(e.target.value)}
-                    placeholder="搜索主题、发件人或纯文本…"
-                    className="pl-9 text-xs"
-                  />
+                onResetAll={() => {
+                  setSearchInput("");
+                  setAppliedQuery("");
+                  setAdvancedFilters(DEFAULT_ADVANCED_FILTERS);
+                  setPage(1);
+                }}
+                onOpenMobileMenu={() => setMobileMenuOpen(true)}
+              />
+
+              {selectedIds.length > 0 && (
+                <div className="glass-subcard flex flex-wrap items-center justify-between gap-1.5 rounded-xl px-2.5 py-2 text-xs">
+                  <span className="font-medium text-foreground">
+                    已选 {selectedIds.length} 封
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {isTrashView ? (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-xs"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void handleBatchAction(
+                              selectedIds,
+                              "restore_from_trash"
+                            )
+                          }
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          恢复
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="destructive"
+                          className="h-7 px-2 text-xs"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            handleOpenDeleteApprovalForIds(selectedIds)
+                          }
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          永久删除
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-xs"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void handleBatchAction(selectedIds, "mark_read")
+                          }
+                        >
+                          已读
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-xs"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void handleBatchAction(selectedIds, "mark_unread")
+                          }
+                        >
+                          未读
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-xs"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void handleBatchAction(selectedIds, "star")
+                          }
+                        >
+                          星标
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="destructive"
+                          className="h-7 px-2 text-xs"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void handleBatchAction(selectedIds, "move_to_trash")
+                          }
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          回收站
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-1.5 text-xs"
+                      onClick={() => setSelectedIds([])}
+                    >
+                      取消
+                    </Button>
+                  </div>
                 </div>
-                <Button type="submit" variant="secondary" size="sm">
-                  搜索
-                </Button>
-                {appliedQuery && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setSearchInput("");
-                      setAppliedQuery("");
-                      setPage(1);
-                    }}
-                  >
-                    清除
-                  </Button>
-                )}
-              </form>
+              )}
 
               <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
-                <span>共 {total} 封邮件</span>
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 rounded border-border"
+                    checked={allOnPageSelected}
+                    disabled={messages.length === 0}
+                    onChange={handleToggleSelectAllOnPage}
+                    aria-label="全选当前页邮件"
+                  />
+                  <span>
+                    {isTrashView ? "回收站" : "共"} {total} 封邮件
+                  </span>
+                </label>
                 <div className="flex items-center gap-1">
                   <Button
                     variant="ghost"
@@ -793,122 +1081,153 @@ export default function InboxHomePage() {
             <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
               {loadingList ? (
                 <div className="p-8 text-center text-sm text-muted-foreground">
-                  正在加载收件箱…
+                  正在加载{isTrashView ? "回收站" : "收件箱"}…
                 </div>
               ) : messages.length === 0 ? (
                 <div className="space-y-3 p-8 text-center text-sm text-muted-foreground">
-                  <p>暂无符合条件的邮件</p>
-                  {accounts.length === 0 ? (
-                    <Link href="/accounts">
-                      <Button size="sm" variant="outline">
-                        前往绑定 QQ 邮箱
+                  <p>
+                    {isTrashView
+                      ? "回收站当前为空"
+                      : "暂无符合条件的邮件"}
+                  </p>
+                  {!isTrashView &&
+                    (accounts.length === 0 ? (
+                      <Link href="/accounts">
+                        <Button size="sm" variant="outline">
+                          前往绑定 QQ 邮箱
+                        </Button>
+                      </Link>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void handleSyncClick()}
+                      >
+                        立即拉取近 3 个月邮件
                       </Button>
-                    </Link>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void handleSyncClick()}
-                    >
-                      立即拉取近 3 个月邮件
-                    </Button>
-                  )}
+                    ))}
                 </div>
               ) : (
                 messages.map((msg) => {
                   const selected = msg.id === selectedMessageId;
+                  const checked = selectedIds.includes(msg.id);
                   const avatar = getSenderInitialAndGradient(msg.sender);
                   const previewText =
                     msg.ai_status === "failed"
                       ? msg.snippet || msg.ai_summary || "(空正文)"
                       : msg.ai_summary || msg.snippet || "(空正文)";
                   return (
-                    <button
+                    <div
                       key={msg.id}
-                      type="button"
-                      onClick={() => void handleSelectMessage(msg)}
-                      className={`relative w-full space-y-1.5 rounded-xl border p-3 text-left transition-all ${
+                      className={`relative flex items-start gap-2 rounded-xl border p-3 transition-all ${
                         selected
                           ? "border-primary/35 bg-white/85 shadow-md dark:border-indigo-400/35 dark:bg-indigo-500/15"
-                          : "border-transparent hover:border-white/50 hover:bg-white/45 dark:hover:border-white/10 dark:hover:bg-white/5"
+                          : checked
+                            ? "border-primary/25 bg-primary/5 dark:bg-indigo-500/10"
+                            : "border-transparent hover:border-white/50 hover:bg-white/45 dark:hover:border-white/10 dark:hover:bg-white/5"
                       }`}
                     >
                       {selected && (
                         <span className="btn-primary-glow absolute bottom-2.5 left-0 top-2.5 w-1 rounded-r-full" />
                       )}
 
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br ${avatar.gradient} text-xs font-bold text-white shadow-xs`}
-                          >
-                            {avatar.initial}
+                      <input
+                        type="checkbox"
+                        className="mt-1 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-border"
+                        checked={checked}
+                        onChange={() => handleToggleSelectOne(msg.id)}
+                        aria-label={`选择邮件 ${msg.subject || "(无主题)"}`}
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => void handleSelectMessage(msg)}
+                        className="min-w-0 flex-1 space-y-1.5 text-left"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br ${avatar.gradient} text-xs font-bold text-white shadow-xs`}
+                            >
+                              {avatar.initial}
+                            </span>
+                            <span
+                              className={`truncate text-xs ${
+                                msg.is_read
+                                  ? "font-medium text-foreground/90"
+                                  : "font-semibold text-foreground"
+                              }`}
+                            >
+                              <HighlightedText
+                                text={msg.sender}
+                                terms={appliedTerms}
+                              />
+                            </span>
+                            {!msg.is_read && (
+                              <span
+                                className="h-2 w-2 shrink-0 rounded-full bg-primary shadow-[0_0_8px_rgba(59,130,246,0.6)]"
+                                title="未读"
+                              />
+                            )}
+                          </div>
+                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                            {formatMailDate(msg.received_at)}
                           </span>
-                          <span
-                            className={`truncate text-xs ${
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <p
+                            className={`truncate text-sm ${
                               msg.is_read
-                                ? "font-medium text-foreground/90"
-                                : "font-semibold text-foreground"
+                                ? "text-foreground/90"
+                                : "font-semibold"
                             }`}
                           >
-                            {msg.sender}
-                          </span>
-                          {!msg.is_read && (
-                            <span
-                              className="h-2 w-2 shrink-0 rounded-full bg-primary shadow-[0_0_8px_rgba(59,130,246,0.6)]"
-                              title="未读"
+                            <HighlightedText
+                              text={msg.subject || "(无主题)"}
+                              terms={appliedTerms}
                             />
-                          )}
+                          </p>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {msg.attachment_count > 0 && (
+                              <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground">
+                                <Paperclip className="h-3.5 w-3.5" />
+                                {msg.attachment_count}
+                              </span>
+                            )}
+                            {msg.is_starred && (
+                              <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
+                            )}
+                          </div>
                         </div>
-                        <span className="shrink-0 text-[11px] text-muted-foreground">
-                          {formatMailDate(msg.received_at)}
-                        </span>
-                      </div>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <p
-                          className={`truncate text-sm ${
-                            msg.is_read ? "text-foreground/90" : "font-semibold"
-                          }`}
-                        >
-                          {msg.subject || "(无主题)"}
+                        {(msg.ai_category ||
+                          msg.ai_status === "blocked_by_rule" ||
+                          msg.ai_status === "failed") && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {msg.ai_category && (
+                              <Badge variant="default">{msg.ai_category}</Badge>
+                            )}
+                            {msg.ai_status === "blocked_by_rule" && (
+                              <Badge variant="warning">
+                                <ShieldAlert className="mr-1 h-3 w-3" />
+                                安全规则拦截
+                              </Badge>
+                            )}
+                            {msg.ai_status === "failed" && (
+                              <Badge variant="outline">AI 待重试</Badge>
+                            )}
+                          </div>
+                        )}
+
+                        <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                          <HighlightedText
+                            text={previewText}
+                            terms={appliedTerms}
+                          />
                         </p>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {msg.attachment_count > 0 && (
-                            <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground">
-                              <Paperclip className="h-3.5 w-3.5" />
-                              {msg.attachment_count}
-                            </span>
-                          )}
-                          {msg.is_starred && (
-                            <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
-                          )}
-                        </div>
-                      </div>
-
-                      {(msg.ai_category ||
-                        msg.ai_status === "blocked_by_rule" ||
-                        msg.ai_status === "failed") && (
-                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                          {msg.ai_category && (
-                            <Badge variant="default">{msg.ai_category}</Badge>
-                          )}
-                          {msg.ai_status === "blocked_by_rule" && (
-                            <Badge variant="warning">
-                              <ShieldAlert className="mr-1 h-3 w-3" />
-                              安全规则拦截
-                            </Badge>
-                          )}
-                          {msg.ai_status === "failed" && (
-                            <Badge variant="outline">AI 待重试</Badge>
-                          )}
-                        </div>
-                      )}
-
-                      <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                        {previewText}
-                      </p>
-                    </button>
+                      </button>
+                    </div>
                   );
                 })
               )}
@@ -959,57 +1278,110 @@ export default function InboxHomePage() {
                     </span>
                   </div>
 
-                  <div className="ml-auto flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        setComposeInitial({
-                          accountId: detail.account_id,
-                          replyToMessageId: detail.id,
-                          to: extractReplyAddress(detail.sender),
-                          subject: buildReplySubject(detail.subject),
-                        });
-                        setComposeOpen(true);
-                      }}
-                    >
-                      <Reply className="h-3.5 w-3.5" />
-                      回复并拟稿
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        void handleToggleFlag("is_read", !detail.is_read)
-                      }
-                    >
-                      {detail.is_read ? (
-                        <>
-                          <Mail className="h-3.5 w-3.5" /> 标为未读
-                        </>
-                      ) : (
-                        <>
-                          <MailOpen className="h-3.5 w-3.5" /> 标为已读
-                        </>
-                      )}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        void handleToggleFlag("is_starred", !detail.is_starred)
-                      }
-                    >
-                      <Star
-                        className={`h-3.5 w-3.5 ${
-                          detail.is_starred
-                            ? "fill-amber-400 text-amber-400"
-                            : ""
-                        }`}
-                      />
-                      {detail.is_starred ? "取消星标" : "星标"}
-                    </Button>
+                  <div className="ml-auto flex flex-wrap items-center gap-2">
+                    {detail.deleted_at ? (
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void handleBatchAction(
+                              [detail.id],
+                              "restore_from_trash"
+                            )
+                          }
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          恢复至收件箱
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            handleOpenDeleteApprovalForIds([detail.id])
+                          }
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          永久删除
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            setComposeInitial({
+                              accountId: detail.account_id,
+                              replyToMessageId: detail.id,
+                              to: extractReplyAddress(detail.sender),
+                              subject: buildReplySubject(detail.subject),
+                            });
+                            setComposeOpen(true);
+                          }}
+                        >
+                          <Reply className="h-3.5 w-3.5" />
+                          回复并拟稿
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            void handleToggleFlag("is_read", !detail.is_read)
+                          }
+                        >
+                          {detail.is_read ? (
+                            <>
+                              <Mail className="h-3.5 w-3.5" /> 标为未读
+                            </>
+                          ) : (
+                            <>
+                              <MailOpen className="h-3.5 w-3.5" /> 标为已读
+                            </>
+                          )}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            void handleToggleFlag(
+                              "is_starred",
+                              !detail.is_starred
+                            )
+                          }
+                        >
+                          <Star
+                            className={`h-3.5 w-3.5 ${
+                              detail.is_starred
+                                ? "fill-amber-400 text-amber-400"
+                                : ""
+                            }`}
+                          />
+                          {detail.is_starred ? "取消星标" : "星标"}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void handleBatchAction([detail.id], "move_to_trash")
+                          }
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                          回收站
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </div>
+
+                {detail.deleted_at && (
+                  <div className="border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-xs text-amber-900 dark:text-amber-200 sm:px-5">
+                    该邮件已于 {formatMailDate(detail.deleted_at)}{" "}
+                    移入本地回收站（未改动远端服务器），可随时恢复或经人工二次确认永久删除。
+                  </div>
+                )}
 
                 {/* 邮件头、AI 微光整理卡、附件区与纯文本正文 */}
                 <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
@@ -1218,6 +1590,35 @@ export default function InboxHomePage() {
           setBannerSuccess(
             `邮件已通过人工二次确认并由 QQ SMTP 成功发出（收件人：${rcpts}）`
           );
+        }}
+      />
+
+      <DeleteApprovalConfirmModal
+        open={deleteTargets !== null}
+        targetMessages={deleteTargets || []}
+        onClose={(statusMutated) => {
+          setDeleteTargets(null);
+          if (statusMutated) {
+            void loadMessages();
+            void loadStats();
+          }
+        }}
+        onDeleted={(executed) => {
+          const deletedIds = new Set(executed.payload.message_ids || []);
+          setDeleteTargets(null);
+          setSelectedIds([]);
+          if (selectedMessageId && deletedIds.has(selectedMessageId)) {
+            setSelectedMessageId(null);
+            setDetail(null);
+          }
+          setBannerSuccess(
+            `已通过人工二次确认永久删除 ${executed.payload.deleted_count ?? deletedIds.size} 封邮件并写入防复活墓碑。`
+          );
+          void Promise.all([loadMessages(), loadStats()]);
+        }}
+        onRejected={() => {
+          setDeleteTargets(null);
+          setBannerSuccess("已取消并驳回永久删除审批单，邮件保留在回收站。");
         }}
       />
     </div>

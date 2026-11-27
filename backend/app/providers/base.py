@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from types import TracebackType
 
+from app.core.exceptions import AppError
+
 
 @dataclass(frozen=True)
 class FolderInfo:
@@ -79,6 +81,17 @@ class MailProvider(ABC):
         self, remote_folder: str, uids: list[int]
     ) -> list[FetchedRawMessage]:
         """以只读不改状态方式（BODY.PEEK[]）批量拉取指定 UID 的原始邮件。"""
+
+    def move_to_trash(self, remote_folder: str, uids: list[int]) -> int:
+        """将指定 UID 邮件移入远端垃圾箱（仅在人工二次确认删信审批后显式调用）。
+
+        默认抛出不支持错误以保持所有既有 MailProvider 子类向后兼容。
+        """
+        raise AppError(
+            "当前邮箱服务商暂不支持远端移入垃圾箱",
+            code="remote_trash_not_supported",
+            status_code=400,
+        )
 
 
 @dataclass(frozen=True)

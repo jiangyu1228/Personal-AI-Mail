@@ -134,3 +134,59 @@ export function buildReplySubject(subject: string): string {
   if (!trimmed) return "Re: (无主题)";
   return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
 }
+
+/**
+ * 将搜索输入按空白拆分为最多 maxTerms 个去重关键词，与后端多词 AND 规则保持一致。
+ */
+export function splitSearchTerms(raw: string, maxTerms = 5): string[] {
+  const parts = (raw || "")
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+  return parts.slice(0, Math.max(1, maxTerms));
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export interface HighlightSegment {
+  text: string;
+  matched: boolean;
+}
+
+/**
+ * 将文本按多个搜索关键词安全切分为高亮片段（转义正则元字符，忽略大小写）。
+ */
+export function buildHighlightSegments(
+  text: string,
+  terms: string[]
+): HighlightSegment[] {
+  if (!text) return [];
+  const cleaned = Array.from(
+    new Set(terms.map((t) => t.trim()).filter((t) => t.length > 0))
+  ).sort((a, b) => b.length - a.length);
+  if (cleaned.length === 0) {
+    return [{ text, matched: false }];
+  }
+
+  const pattern = new RegExp(`(${cleaned.map(escapeRegExp).join("|")})`, "gi");
+  const segments: HighlightSegment[] = [];
+  let lastIndex = 0;
+
+  for (const match of text.matchAll(pattern)) {
+    const idx = match.index ?? 0;
+    const hit = match[0];
+    if (!hit) continue;
+    if (idx > lastIndex) {
+      segments.push({ text: text.slice(lastIndex, idx), matched: false });
+    }
+    segments.push({ text: hit, matched: true });
+    lastIndex = idx + hit.length;
+  }
+
+  if (lastIndex < text.length) {
+    segments.push({ text: text.slice(lastIndex), matched: false });
+  }
+  return segments.length > 0 ? segments : [{ text, matched: false }];
+}
