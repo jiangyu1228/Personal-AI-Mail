@@ -774,4 +774,112 @@ def test_analyze_single_and_batch_block_trashed_message(ai_env):
         assert analyses == []
 
 
+def test_legacy_uninitialized_workspace_auto_seeds_on_analyze_and_preserves_custom_rules(
+    ai_env,
+):
+    """回归验证：存量 M0-M4 未初始化且无规则工作区首次分析时自动补灌默认规则；已有自定义规则的工作区仅置位标志不覆盖规则。"""
+    from app.ai.service import analyze_single_message, list_filter_rules
+    from app.models.ai_approval import AIFilterRule
+
+    _, session_factory, spy_llm, _, _ = ai_env
+
+    # 场景 A：存量已绑定 ai_enabled=True 账号但从未初始化规则（0 条规则，flag=False）
+    with session_factory() as db:
+        legacy_empty_ws = Workspace(name="LegacyEmpty", slug="legacy-empty")
+        db.add(legacy_empty_ws)
+        db.flush()
+        legacy_acc = EmailAccount(
+            workspace_id=legacy_empty_ws.id,
+            provider="imap_qq",
+            email_address="legacy_sync@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=True,
+        )
+        db.add(legacy_acc)
+        db.commit()
+        assert legacy_empty_ws.default_ai_rules_initialized is False
+        legacy_empty_ws_id = legacy_empty_ws.id
+        legacy_acc_id = legacy_acc.id
+
+    otp_msg_id = _seed_message(
+        session_factory,
+        workspace_id=legacy_empty_ws_id,
+        account_id=legacy_acc_id,
+        sender="notice@bank.com",
+        subject="交易验证码",
+        body_text="您的验证码是 334455，请勿告知他人。",
+        remote_key="INBOX:1:801",
+    )
+    res_otp = analyze_single_message(
+        session_factory,
+        workspace_id=legacy_empty_ws_id,
+        message_id=otp_msg_id,
+        llm_client=spy_llm,
+    )
+    assert res_otp.status == "blocked_by_rule"
+    assert len(spy_llm.calls) == 0
+
+    with session_factory() as db:
+        ws_reloaded = db.get(Workspace, legacy_empty_ws_id)
+        assert ws_reloaded is not None
+        assert ws_reloaded.default_ai_rules_initialized is True
+        assert len(list_filter_rules(db, workspace_id=legacy_empty_ws_id)) == 4
+
+    # 场景 B：存量工作区已有用户自定义保留的 1 条规则（例如曾删除了验证码规则，仅保留机密规则）
+    with session_factory() as db:
+        legacy_custom_ws = Workspace(name="LegacyCustom", slug="legacy-custom")
+        db.add(legacy_custom_ws)
+        db.flush()
+        custom_acc = EmailAccount(
+            workspace_id=legacy_custom_ws.id,
+            provider="imap_qq",
+            email_address="legacy_custom@qq.com",
+            auth_type="app_password",
+            connection_status="connected",
+            ai_enabled=True,
+        )
+        db.add(custom_acc)
+        db.add(
+            AIFilterRule(
+                workspace_id=legacy_custom_ws.id,
+                rule_type="keyword_block",
+                pattern="机密",
+                description="仅保留机密拦截",
+                is_enabled=True,
+            )
+        )
+        db.commit()
+        assert legacy_custom_ws.default_ai_rules_initialized is False
+        legacy_custom_ws_id = legacy_custom_ws.id
+        custom_acc_id = custom_acc.id
+
+    custom_msg_id = _seed_message(
+        session_factory,
+        workspace_id=legacy_custom_ws_id,
+        account_id=custom_acc_id,
+        sender="service@app.com",
+        subject="验证码测试",
+        body_text="验证码 990011（用户已删掉验证码默认规则）",
+        remote_key="INBOX:1:802",
+    )
+    res_custom = analyze_single_message(
+        session_factory,
+        workspace_id=legacy_custom_ws_id,
+        message_id=custom_msg_id,
+        llm_client=spy_llm,
+    )
+    assert res_custom.status == "completed"
+    assert len(spy_llm.calls) == 1
+
+    with session_factory() as db:
+        ws_custom_after = db.get(Workspace, legacy_custom_ws_id)
+        assert ws_custom_after is not None
+        assert ws_custom_after.default_ai_rules_initialized is True
+        remaining = list_filter_rules(db, workspace_id=legacy_custom_ws_id)
+        assert len(remaining) == 1
+        assert remaining[0].pattern == "机密"
+
+
+
 

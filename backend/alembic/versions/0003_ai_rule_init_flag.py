@@ -17,7 +17,7 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    """为 workspaces 表新增默认 AI 拦截规则一次性初始化完成标志。"""
+    """为 workspaces 表新增默认 AI 拦截规则初始化标志，并回填已配置规则的存量工作区。"""
     op.add_column(
         "workspaces",
         sa.Column(
@@ -26,6 +26,27 @@ def upgrade() -> None:
             server_default=sa.false(),
             nullable=False,
         ),
+    )
+
+    workspaces_table = sa.table(
+        "workspaces",
+        sa.column("id", sa.Uuid()),
+        sa.column("default_ai_rules_initialized", sa.Boolean()),
+    )
+    rules_table = sa.table(
+        "ai_filter_rules",
+        sa.column("id", sa.Uuid()),
+        sa.column("workspace_id", sa.Uuid()),
+    )
+    has_rules = sa.exists(
+        sa.select(rules_table.c.id).where(
+            rules_table.c.workspace_id == workspaces_table.c.id
+        )
+    )
+    op.execute(
+        sa.update(workspaces_table)
+        .where(has_rules)
+        .values(default_ai_rules_initialized=sa.true())
     )
 
 

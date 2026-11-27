@@ -330,3 +330,83 @@ def test_all_alembic_revisions_fit_default_varchar32() -> None:
                     f"迁移脚本 {script.path} 的 down_revision 项 {item!r} "
                     f"长度为 {len(item)}，超过 VARCHAR(32) 限制"
                 )
+
+
+def test_migration_0003_backfills_initialized_flag_for_workspaces_with_existing_rules() -> None:
+    """验证 0003 迁移升级时将已有 ai_filter_rules 记录的工作区回填为已初始化，空规则工作区保持 False。"""
+    import importlib.util
+
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    import sqlalchemy as sa
+
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "0003_ai_rule_init_flag.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_0003", mig_path)
+    assert spec is not None and spec.loader is not None
+    mig_0003 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig_0003)
+
+    engine = create_engine("sqlite://")
+    meta = sa.MetaData()
+    workspaces_pre = sa.Table(
+        "workspaces",
+        meta,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("name", sa.String(120), nullable=False),
+        sa.Column("slug", sa.String(120), nullable=False),
+    )
+    rules_pre = sa.Table(
+        "ai_filter_rules",
+        meta,
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("workspace_id", sa.Uuid(), nullable=False),
+        sa.Column("rule_type", sa.String(32), nullable=False),
+        sa.Column("pattern", sa.String(255), nullable=False),
+    )
+    meta.create_all(engine)
+
+    ws_custom_id = uuid.uuid4()
+    ws_empty_id = uuid.uuid4()
+
+    with engine.begin() as conn:
+        conn.execute(
+            sa.insert(workspaces_pre),
+            [
+                {"id": ws_custom_id, "name": "CustomWS", "slug": "custom-ws"},
+                {"id": ws_empty_id, "name": "EmptyWS", "slug": "empty-ws"},
+            ],
+        )
+        conn.execute(
+            sa.insert(rules_pre),
+            [
+                {
+                    "id": uuid.uuid4(),
+                    "workspace_id": ws_custom_id,
+                    "rule_type": "keyword_block",
+                    "pattern": "机密",
+                }
+            ],
+        )
+
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mig_0003.upgrade()
+
+        workspaces_post = sa.table(
+            "workspaces",
+            sa.column("id", sa.Uuid()),
+            sa.column("default_ai_rules_initialized", sa.Boolean()),
+        )
+        rows = {
+            row.id: bool(row.default_ai_rules_initialized)
+            for row in conn.execute(sa.select(workspaces_post))
+        }
+
+    assert rows[ws_custom_id] is True
+    assert rows[ws_empty_id] is False
+

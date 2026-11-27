@@ -148,9 +148,18 @@ def _seed_missing_default_rules(
 def ensure_default_filter_rules_initialized(
     db: Session, *, workspace_id: uuid.UUID, commit: bool = True
 ) -> int:
-    """一次性初始化工作区默认敏感拦截规则；若已完成初始化则跳过，不覆盖用户主动清空的选择。"""
+    """一次性初始化工作区默认敏感拦截规则；若已初始化或已存在规则记录则跳过补灌，不覆盖用户配置。"""
     workspace = db.get(Workspace, workspace_id)
     if workspace is None or workspace.default_ai_rules_initialized:
+        return 0
+
+    existing_rules = list_filter_rules(db, workspace_id=workspace_id)
+    if existing_rules:
+        workspace.default_ai_rules_initialized = True
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         return 0
 
     created_count, _ = _seed_missing_default_rules(db, workspace_id=workspace_id)
@@ -329,6 +338,9 @@ def analyze_single_message(
             subject=msg.subject,
             body_text=msg.body_text,
             received_at_iso=msg.received_at.isoformat(),
+        )
+        ensure_default_filter_rules_initialized(
+            db, workspace_id=workspace_id, commit=True
         )
 
         db_rules = list(
@@ -515,6 +527,9 @@ def generate_message_reply_draft(
             subject=msg.subject,
             body_text=msg.body_text,
             received_at_iso=msg.received_at.isoformat(),
+        )
+        ensure_default_filter_rules_initialized(
+            db, workspace_id=workspace_id, commit=True
         )
         db_rules = list(
             db.scalars(
