@@ -646,3 +646,238 @@ def test_sync_drops_permanently_missing_uid_after_retry_cap(
     finally:
         Base.metadata.drop_all(bind=engine)
 
+
+def test_sync_fetches_new_arrivals_and_reconciles_while_incomplete_uid_retained(
+    tmp_path: Path,
+) -> None:
+    """当存在不完整响应 UID 滞留于 resume_state 时，后续新到达增量邮件与显式 reconcile 邮件均不得被队头阻塞，且 uid_next 不越过滞留 UID。"""
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+    Base.metadata.create_all(bind=engine)
+    SF = sessionmaker(
+        bind=engine, autocommit=False, autoflush=False, expire_on_commit=False
+    )
+    storage = LocalDiskStorage(tmp_path / "storage")
+
+    fake_client = _TransientImapClient(
+        uid_validity=9700,
+        uid_next=102,
+        advertised_uids=[101],
+        full_messages={
+            100: _make_raw_eml(100),
+            101: _make_raw_eml(101),
+            102: _make_raw_eml(102),
+            103: _make_raw_eml(103),
+            105: _make_raw_eml(105),
+        },
+    )
+
+    def build_provider(provider: str, email_address: str, auth_code: str) -> MailProvider:
+        return QQImapProvider(
+            email_address=email_address,
+            auth_code=auth_code,
+            client_factory=lambda **_kw: fake_client,
+        )
+
+    try:
+        with SF() as db:
+            init_owner(db, "owner@example.com", "Pass123456!")
+            ws = db.scalar(select(Workspace))
+            assert ws is not None
+            acc = EmailAccount(
+                workspace_id=ws.id,
+                provider="imap_qq",
+                email_address="myqq@qq.com",
+                auth_type="app_password",
+                connection_status="connected",
+                ai_enabled=False,
+            )
+            db.add(acc)
+            db.flush()
+            ciphertext, key_ver = encrypt_secret("abcdefghijkl1234")
+            db.add(
+                AccountCredential(
+                    account_id=acc.id,
+                    ciphertext=ciphertext,
+                    key_version=key_ver,
+                )
+            )
+            folder = MailFolder(
+                workspace_id=ws.id,
+                account_id=acc.id,
+                remote_id="INBOX",
+                name="INBOX",
+                is_sync_enabled=True,
+            )
+            db.add(folder)
+            db.commit()
+            ws_id = ws.id
+            acc_id = acc.id
+            folder_id = folder.id
+
+        # 0. 基线同步导入 UID 101，确立初始 uid_next=102
+        with SF() as db:
+            run0 = create_sync_run(
+                db, workspace_id=ws_id, account_id=acc_id, requested_mode="initial"
+            )
+            run0_id = run0.id
+        execute_sync_run(
+            run_id=run0_id,
+            requested_mode="initial",
+            session_factory=SF,
+            provider_builder=build_provider,
+            storage=storage,
+        )
+
+        # 1. 增量到达 UID 102（不完整响应）、103（完整）以及缺失的 104（UIDNEXT=105）
+        fake_client.advertised_uids = [101, 102, 103, 104]
+        fake_client.uid_next = 105
+        fake_client.incomplete_uids = {102}
+        with SF() as db:
+            run1 = create_sync_run(
+                db, workspace_id=ws_id, account_id=acc_id, requested_mode="auto"
+            )
+            run1_id = run1.id
+        execute_sync_run(
+            run_id=run1_id,
+            requested_mode="auto",
+            session_factory=SF,
+            provider_builder=build_provider,
+            storage=storage,
+        )
+
+        with SF() as db:
+            state1 = db.scalar(
+                select(SyncState).where(
+                    SyncState.account_id == acc_id,
+                    SyncState.folder_id == folder_id,
+                )
+            )
+            assert state1 is not None
+            assert set(state1.resume_state.get("remaining_uids", [])) == {102, 104}
+            assert state1.resume_state.get("retry_counts") == {"104": 1}
+            assert state1.uid_next == 102
+
+        # 2. UID 102 持续不完整期间，新邮件 UID 105 到达（UIDNEXT=106）：
+        #    下一轮 auto 同步必须立即拉取并保存 UID 105，不得被滞留的 102 饿死，且 uid_next 仍不得越过 102
+        fake_client.advertised_uids = [101, 102, 103, 104, 105]
+        fake_client.uid_next = 106
+        with SF() as db:
+            run2 = create_sync_run(
+                db, workspace_id=ws_id, account_id=acc_id, requested_mode="auto"
+            )
+            run2_id = run2.id
+        execute_sync_run(
+            run_id=run2_id,
+            requested_mode="auto",
+            session_factory=SF,
+            provider_builder=build_provider,
+            storage=storage,
+        )
+
+        with SF() as db:
+            state2 = db.scalar(
+                select(SyncState).where(
+                    SyncState.account_id == acc_id,
+                    SyncState.folder_id == folder_id,
+                )
+            )
+            assert state2 is not None
+            saved_after_2 = sorted(
+                db.scalars(
+                    select(MailMessage.remote_key).where(MailMessage.account_id == acc_id)
+                )
+            )
+            assert saved_after_2 == [
+                "INBOX:9700:101",
+                "INBOX:9700:103",
+                "INBOX:9700:105",
+            ]
+            assert set(state2.resume_state.get("remaining_uids", [])) == {102, 104}
+            assert state2.resume_state.get("target_uid_next") == 106
+            assert state2.resume_state.get("retry_counts") == {"104": 2}
+            assert state2.uid_next is not None and state2.uid_next <= 102
+
+        # 3. UID 102 仍滞留期间，显式触发 reconcile：历史补漏邮件 UID 100 应正常合并入库，且 UID 104 达到第 3 次缺失上限后移除
+        fake_client.advertised_uids = [100, 101, 102, 103, 104, 105]
+        with SF() as db:
+            run3 = create_sync_run(
+                db, workspace_id=ws_id, account_id=acc_id, requested_mode="reconcile"
+            )
+            run3_id = run3.id
+        execute_sync_run(
+            run_id=run3_id,
+            requested_mode="reconcile",
+            session_factory=SF,
+            provider_builder=build_provider,
+            storage=storage,
+        )
+
+        with SF() as db:
+            state3 = db.scalar(
+                select(SyncState).where(
+                    SyncState.account_id == acc_id,
+                    SyncState.folder_id == folder_id,
+                )
+            )
+            assert state3 is not None
+            saved_after_3 = sorted(
+                db.scalars(
+                    select(MailMessage.remote_key).where(MailMessage.account_id == acc_id)
+                )
+            )
+            assert saved_after_3 == [
+                "INBOX:9700:100",
+                "INBOX:9700:101",
+                "INBOX:9700:103",
+                "INBOX:9700:105",
+            ]
+            assert state3.resume_state.get("remaining_uids") == [102]
+            assert state3.resume_state.get("retry_counts") == {}
+            assert state3.uid_next is not None and state3.uid_next <= 102
+
+        # 4. 最终 UID 102 恢复完整正文：补齐入库，uid_next 推进至 106 且 resume_state 清空
+        fake_client.incomplete_uids.clear()
+        with SF() as db:
+            run4 = create_sync_run(
+                db, workspace_id=ws_id, account_id=acc_id, requested_mode="auto"
+            )
+            run4_id = run4.id
+        execute_sync_run(
+            run_id=run4_id,
+            requested_mode="auto",
+            session_factory=SF,
+            provider_builder=build_provider,
+            storage=storage,
+        )
+
+        with SF() as db:
+            state4 = db.scalar(
+                select(SyncState).where(
+                    SyncState.account_id == acc_id,
+                    SyncState.folder_id == folder_id,
+                )
+            )
+            assert state4 is not None
+            assert state4.resume_state == {}
+            assert state4.uid_next == 106
+            saved_after_4 = sorted(
+                db.scalars(
+                    select(MailMessage.remote_key).where(MailMessage.account_id == acc_id)
+                )
+            )
+            assert saved_after_4 == [
+                "INBOX:9700:100",
+                "INBOX:9700:101",
+                "INBOX:9700:102",
+                "INBOX:9700:103",
+                "INBOX:9700:105",
+            ]
+    finally:
+        Base.metadata.drop_all(bind=engine)
+
+

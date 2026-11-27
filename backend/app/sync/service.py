@@ -308,14 +308,7 @@ def execute_sync_run(
                     and resume_uids
                     and requested_mode != "initial"
                 ):
-                    saved_mode = str(existing_resume.get("mode") or "initial")
-                    folder_mode = (
-                        saved_mode
-                        if saved_mode in {"initial", "incremental", "reconcile"}
-                        else "initial"
-                    )
-                    pending_uids = resume_uids
-                    target_uid_next = int(
+                    saved_target_uid_next = int(
                         existing_resume.get("target_uid_next", folder_status.uid_next)
                     )
                     raw_retry_counts = existing_resume.get("retry_counts")
@@ -327,6 +320,74 @@ def execute_sync_run(
                                     retry_counts[str(int(raw_uid))] = parsed_cnt
                             except (TypeError, ValueError):
                                 continue
+
+                    # 防队头阻塞：当存在延后重试的滞留 UID 时，仍须合并显式对账或新到达（>= saved_target_uid_next）邮件并优先拉取
+                    resume_uid_set = set(resume_uids)
+                    if requested_mode == "reconcile":
+                        folder_mode = "reconcile"
+                        recent_uids = provider.search_uids_since(
+                            target.remote_id, cutoff_date
+                        )
+                        candidate_keys = {
+                            u: f"{target.remote_id}:{folder_status.uid_validity}:{u}"
+                            for u in recent_uids
+                        }
+                        known_keys = _load_known_remote_keys(
+                            session_factory,
+                            account_id=account_id,
+                            candidate_keys=list(candidate_keys.values()),
+                        )
+                        reconcile_new_uids = sorted(
+                            (
+                                u
+                                for u, k in candidate_keys.items()
+                                if k not in known_keys and u not in resume_uid_set
+                            ),
+                            reverse=True,
+                        )
+                        pending_uids = list(
+                            dict.fromkeys([*reconcile_new_uids, *resume_uids])
+                        )
+                        target_uid_next = max(
+                            folder_status.uid_next,
+                            saved_target_uid_next,
+                            existing_uid_next or 1,
+                            (max(recent_uids) + 1) if recent_uids else 1,
+                        )
+                    else:
+                        saved_mode = str(existing_resume.get("mode") or "initial")
+                        folder_mode = (
+                            saved_mode
+                            if saved_mode in {"initial", "incremental", "reconcile"}
+                            else "initial"
+                        )
+                        if folder_status.uid_next > saved_target_uid_next:
+                            min_new_uid = max(1, saved_target_uid_next)
+                            new_arrived_uids = provider.search_uids_after(
+                                target.remote_id, min_new_uid
+                            )
+                            new_uids_desc = sorted(
+                                (
+                                    int(u)
+                                    for u in new_arrived_uids
+                                    if int(u) >= min_new_uid
+                                    and int(u) not in resume_uid_set
+                                ),
+                                reverse=True,
+                            )
+                            pending_uids = list(
+                                dict.fromkeys([*new_uids_desc, *resume_uids])
+                            )
+                            target_uid_next = max(
+                                folder_status.uid_next,
+                                saved_target_uid_next,
+                                (max(new_uids_desc) + 1)
+                                if new_uids_desc
+                                else saved_target_uid_next,
+                            )
+                        else:
+                            pending_uids = list(dict.fromkeys(resume_uids))
+                            target_uid_next = saved_target_uid_next
                 elif (
                     requested_mode == "initial"
                     or existing_validity is None
