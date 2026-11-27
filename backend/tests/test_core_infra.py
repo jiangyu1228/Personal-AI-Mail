@@ -52,16 +52,58 @@ def test_redact_text_and_filter_with_percent_formatting() -> None:
 
 
 def test_production_env_rejects_default_secrets() -> None:
+    """验证生产环境拒绝默认占位 JWT 与主密钥配置。"""
     with pytest.raises(ValidationError):
-        Settings(app_env="production")
+        Settings(app_env="production", _env_file=None)
 
     custom_fernet = Fernet.generate_key().decode("ascii")
     prod_settings = Settings(
         app_env="production",
         jwt_secret_key="prod-custom-jwt-secret-key-at-least-32-bytes!",
         credentials_master_key=custom_fernet,
+        database_url="postgresql+psycopg://mailos:prod_strong_db_password_9f8e7d@postgres:5432/mailos",
+        _env_file=None,
     )
     assert prod_settings.app_env == "production"
+
+
+def test_production_rejects_default_database_password() -> None:
+    """验证生产环境拒绝使用默认开发数据库口令，并允许自定义强口令通过。"""
+    fresh_fernet = Fernet.generate_key().decode("ascii")
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            jwt_secret_key="x" * 40,
+            credentials_master_key=fresh_fernet,
+            database_url="postgresql+psycopg://mailos:mailos_dev_password@postgres:5432/mailos",
+            _env_file=None,
+        )
+
+    valid_settings = Settings(
+        app_env="production",
+        jwt_secret_key="x" * 40,
+        credentials_master_key=fresh_fernet,
+        database_url="postgresql+psycopg://mailos:prod_strong_db_password_9f8e7d@postgres:5432/mailos",
+        _env_file=None,
+    )
+    assert valid_settings.app_env == "production"
+
+
+def test_production_rejects_missing_database_password() -> None:
+    """验证生产环境拒绝无密码或空密码的 PostgreSQL 数据库连接串。"""
+    fresh_fernet = Fernet.generate_key().decode("ascii")
+    for insecure_url in (
+        "postgresql+psycopg://mailos@postgres:5432/mailos",
+        "postgresql+psycopg://mailos:@postgres:5432/mailos",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(
+                app_env="production",
+                jwt_secret_key="x" * 40,
+                credentials_master_key=fresh_fernet,
+                database_url=insecure_url,
+                _env_file=None,
+            )
 
 
 def test_request_id_middleware_and_app_error_handler() -> None:

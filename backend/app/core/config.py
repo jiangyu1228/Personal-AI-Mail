@@ -3,9 +3,12 @@ from pathlib import Path
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine.url import make_url
+from sqlalchemy.exc import ArgumentError
 
 _DEFAULT_JWT_SECRET = "change-me-in-production-use-at-least-32-chars-secret"
 _DEFAULT_MASTER_KEY = "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
+_DEFAULT_DB_PASSWORD = "mailos_dev_password"
 
 
 class Settings(BaseSettings):
@@ -58,7 +61,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> "Settings":
-        """生产环境下强制禁止使用仓库默认占位密钥。"""
+        """生产环境下强制禁止使用仓库默认占位密钥及默认或空数据库口令。"""
         if self.app_env.strip().lower() == "production":
             if self.jwt_secret_key == _DEFAULT_JWT_SECRET or len(self.jwt_secret_key) < 32:
                 raise ValueError(
@@ -68,6 +71,21 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "CREDENTIALS_MASTER_KEY must be overridden with a fresh Fernet key in production"
                 )
+            try:
+                db_url = make_url(self.database_url)
+            except ArgumentError as exc:
+                raise ValueError(
+                    "DATABASE_URL must be a valid database URL in production"
+                ) from exc
+            if db_url.get_backend_name() in {"postgresql", "postgres"}:
+                if (
+                    not db_url.password
+                    or not db_url.password.strip()
+                    or db_url.password == _DEFAULT_DB_PASSWORD
+                ):
+                    raise ValueError(
+                        "DATABASE_URL must specify a strong non-default password in production"
+                    )
         return self
 
 
