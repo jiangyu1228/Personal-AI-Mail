@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import ArgumentError
@@ -50,7 +50,8 @@ class Settings(BaseSettings):
     sync_batch_size: int = 25
     sync_default_months: int = 3
     sync_scheduler_enabled: bool = False
-    sync_interval_minutes: int = 5
+    sync_interval_minutes: int = 1
+    sync_interval_seconds: int | None = Field(default=None, ge=30)
 
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: str = ""
@@ -58,6 +59,12 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 30.0
     llm_max_input_chars: int = 8000
     ai_auto_analyze_after_sync: bool = True
+
+    @field_validator("sync_interval_seconds", mode="before")
+    @classmethod
+    def _parse_optional_sync_interval(cls, value: object) -> object:
+        """Compose 传入空值时沿用分钟间隔。"""
+        return None if value == "" else value
 
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> "Settings":

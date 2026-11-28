@@ -6,6 +6,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -89,6 +90,13 @@ class EmailAccount(Base):
     __tablename__ = "email_accounts"
     __table_args__ = (
         UniqueConstraint("workspace_id", "email_address", name="uq_workspace_email_account"),
+        Index(
+            "uq_email_accounts_workspace_default_sender",
+            "workspace_id",
+            unique=True,
+            postgresql_where=sa.column("is_default_sender", Boolean).is_(True),
+            sqlite_where=sa.column("is_default_sender", Boolean).is_(True),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -102,6 +110,11 @@ class EmailAccount(Base):
         String(32), default="disconnected", nullable=False
     )
     ai_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    color_tag: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    is_default_sender: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=sa.false(), nullable=False
+    )
     initial_cutoff_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

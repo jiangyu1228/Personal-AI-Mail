@@ -15,6 +15,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { pickSenderAccount } from "@/lib/account-display";
 import {
   apiClient,
   type ApprovalItem,
@@ -317,12 +318,7 @@ export function ComposeMailModal(props: {
       setDraftHint(null);
       return;
     }
-    const matchedConnected = connectedAccounts.find(
-      (a) => a.id === initialValues?.accountId
-    );
-    const defaultAcc =
-      matchedConnected?.id || connectedAccounts[0]?.id || "";
-    setAccountId(defaultAcc);
+    setAccountId(pickSenderAccount(connectedAccounts, initialValues?.accountId));
     setToInput(initialValues?.to ?? "");
     setCcInput(initialValues?.cc ?? "");
     setSubject(initialValues?.subject ?? "");
@@ -339,13 +335,9 @@ export function ComposeMailModal(props: {
   useEffect(() => {
     if (!open) return;
     if (
-      connectedAccounts.length > 0 &&
       !connectedAccounts.some((a) => a.id === accountId)
     ) {
-      const matched = connectedAccounts.find(
-        (a) => a.id === initialValues?.accountId
-      );
-      setAccountId(matched?.id || connectedAccounts[0].id);
+      setAccountId(pickSenderAccount(connectedAccounts, initialValues?.accountId));
     }
   }, [open, connectedAccounts, accountId, initialValues?.accountId]);
 
@@ -537,7 +529,7 @@ export function ComposeMailModal(props: {
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <Label htmlFor="compose-account">发件 QQ 邮箱</Label>
+                <Label htmlFor="compose-account">发件邮箱</Label>
                 <select
                   id="compose-account"
                   value={accountId}
@@ -550,7 +542,7 @@ export function ComposeMailModal(props: {
                   ) : (
                     connectedAccounts.map((acc) => (
                       <option key={acc.id} value={acc.id}>
-                        {acc.email_address}
+                        {acc.display_name ? `${acc.display_name}（${acc.email_address}）` : acc.email_address}
                       </option>
                     ))
                   )}

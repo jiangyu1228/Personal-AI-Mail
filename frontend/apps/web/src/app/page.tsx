@@ -49,6 +49,7 @@ import {
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { getAccountColorClasses } from "@/lib/account-display";
 import {
   apiClient,
   type BatchMailAction,
@@ -69,6 +70,9 @@ import {
   pruneSelectedIds,
   splitSearchTerms,
 } from "@/lib/format";
+
+const MAIL_REFRESH_DEBOUNCE_MS = 500;
+const VISIBILITY_REFRESH_INTERVAL_MS = 30_000;
 
 type QuickFilter = "all" | "unread" | "starred" | "trash";
 type AIFilterKey = "all" | "blocked" | (typeof AI_CATEGORIES)[number];
@@ -150,9 +154,14 @@ export default function InboxHomePage() {
     {}
   );
 
-  const [activeRun, setActiveRun] = useState<SyncRunItem | null>(null);
+  const [activeRuns, setActiveRuns] = useState<SyncRunItem[]>([]);
+  const [syncBannerOpen, setSyncBannerOpen] = useState(false);
+  const [syncAllSubmitting, setSyncAllSubmitting] = useState(false);
+  const [syncAccountsSubmitting, setSyncAccountsSubmitting] = useState<string[]>([]);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+  const [newMailCount, setNewMailCount] = useState(0);
+  const [aiRefreshTarget, setAiRefreshTarget] = useState<{ id: string } | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeInitial, setComposeInitial] =
     useState<ComposeInitialValues | null>(null);
@@ -160,6 +169,9 @@ export default function InboxHomePage() {
   const [listRefreshNonce, setListRefreshNonce] = useState(0);
   const listGateRef = useRef(new LatestRequestGate());
   const detailGateRef = useRef(new LatestRequestGate());
+  const statsGateRef = useRef(new LatestRequestGate());
+  const loadedViewRef = useRef<string | null>(null);
+  const lastListRefreshAtRef = useRef(0);
 
   const currentViewSignature = buildMailViewSignature({
     accountId: selectedAccountId,
@@ -179,6 +191,7 @@ export default function InboxHomePage() {
   const selectedMessageIdRef = useRef<string | null>(selectedMessageId);
 
   const requestLatestListRefresh = useCallback(() => {
+    listGateRef.current.next();
     setListRefreshNonce((n) => n + 1);
   }, []);
 
@@ -194,20 +207,26 @@ export default function InboxHomePage() {
     setSelectedIds([]);
   }, [currentViewSignature]);
 
-  const loadStats = useCallback(async () => {
+  const loadStats = useCallback(async (signal?: AbortSignal) => {
+    const ticket = statsGateRef.current.next();
     try {
-      const stats = await apiClient.getMailStats();
-      setMailStats(stats);
+      const stats = await apiClient.getMailStats(signal);
+      if (!signal?.aborted && statsGateRef.current.isLatest(ticket)) {
+        setMailStats(stats);
+      }
     } catch {
       // 统计刷新失败不阻断主列表
     }
   }, []);
 
-  const loadMessages = useCallback(async () => {
+  const loadMessages = useCallback(async (silent = false, signal?: AbortSignal) => {
     const expectedSignature = currentViewSignature;
     const ticket = listGateRef.current.next();
-    setLoadingList(true);
-    setBannerError(null);
+    const quietly = silent && loadedViewRef.current === expectedSignature;
+    if (!quietly) {
+      setLoadingList(true);
+      setBannerError(null);
+    }
     const isTrashView = quickFilter === "trash";
     const dateFromIso = advancedFilters.dateFrom
       ? new Date(`${advancedFilters.dateFrom}T00:00:00`).toISOString()
@@ -237,14 +256,18 @@ export default function InboxHomePage() {
         sortBy: advancedFilters.sortBy,
         page,
         pageSize,
+        signal,
       });
       if (
+        !signal?.aborted &&
         listGateRef.current.isLatestForView(
           ticket,
           expectedSignature,
           viewSignatureRef.current
         )
       ) {
+        loadedViewRef.current = expectedSignature;
+        lastListRefreshAtRef.current = Date.now();
         setMessages(res.items);
         setTotal(res.total);
         const visibleIds = new Set(res.items.map((item) => item.id));
@@ -255,6 +278,8 @@ export default function InboxHomePage() {
       }
     } catch (err) {
       if (
+        !quietly &&
+        !signal?.aborted &&
         listGateRef.current.isLatestForView(
           ticket,
           expectedSignature,
@@ -267,6 +292,7 @@ export default function InboxHomePage() {
       }
     } finally {
       if (
+        !signal?.aborted &&
         listGateRef.current.isLatestForView(
           ticket,
           expectedSignature,
@@ -286,72 +312,152 @@ export default function InboxHomePage() {
     page,
   ]);
 
+  const loadCurrentMessagesRef = useRef(loadMessages);
+  useEffect(() => {
+    loadCurrentMessagesRef.current = loadMessages;
+  }, [loadMessages]);
+
   useEffect(() => {
     if (!apiClient.session.getAccessToken()) {
       router.replace("/login");
       return;
     }
-    void (async () => {
-      try {
-        const [me, accs, stats] = await Promise.all([
-          apiClient.getMe(),
-          apiClient.listAccounts(),
-          apiClient.getMailStats(),
-        ]);
-        setProfile(me);
-        setAccounts(accs);
-        setMailStats(stats);
-      } catch {
-        // 401 自动重定向
-      }
-    })();
-  }, [router]);
+    const controller = new AbortController();
+    void apiClient.getMe().then((me) => {
+      if (!controller.signal.aborted) setProfile(me);
+    }).catch(() => {});
+    void apiClient.listAccounts().then((items) => {
+      if (!controller.signal.aborted) setAccounts(items);
+    }).catch(() => {});
+    void loadStats(controller.signal);
+    return () => controller.abort();
+  }, [router, loadStats]);
 
   useEffect(() => {
     if (!apiClient.session.getAccessToken()) return;
-    void loadMessages();
+    const controller = new AbortController();
+    void loadMessages(false, controller.signal);
+    return () => controller.abort();
   }, [loadMessages, listRefreshNonce]);
 
-  const activeRunId = activeRun?.id ?? null;
-  const activeRunIsRunning =
-    activeRun?.status === "pending" || activeRun?.status === "running";
+  const profileId = profile?.id;
+  useEffect(() => {
+    if (!profileId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let refreshTimer: number | undefined;
+    let incomingMailCount = 0;
+    let refreshOpenMail = false;
+    const analyzedMessages = new Set<string>();
+
+    function refreshInbox() {
+      /** 将同一时间窗口内的通知合并，并读取刷新时仍选中的邮件。 */
+      refreshTimer = undefined;
+      if (signal.aborted) return;
+      void loadCurrentMessagesRef.current(true, signal);
+      void loadStats(signal);
+      if (incomingMailCount > 0) {
+        const received = incomingMailCount;
+        setNewMailCount((count) => count + received);
+        incomingMailCount = 0;
+      }
+      const selectedId = selectedMessageIdRef.current;
+      if (selectedId && (refreshOpenMail || analyzedMessages.has(selectedId))) {
+        setAiRefreshTarget({ id: selectedId });
+      }
+      analyzedMessages.clear();
+      refreshOpenMail = false;
+    }
+
+    function scheduleRefresh() {
+      /** 合并短时间内的收信和分析事件，限制列表查询频率。 */
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(refreshInbox, MAIL_REFRESH_DEBOUNCE_MS);
+    }
+
+    function refreshAfterVisibilityChange() {
+      /** 标签页长时间离开后补齐可能错过的收信或分析通知。 */
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() - lastListRefreshAtRef.current > VISIBILITY_REFRESH_INTERVAL_MS
+      ) {
+        refreshOpenMail = true;
+        scheduleRefresh();
+      }
+    }
+
+    void apiClient.subscribeWorkspaceEvents({
+      signal,
+      onOpen: () => {
+        refreshOpenMail = true;
+        scheduleRefresh();
+      },
+      onEvent: (event) => {
+        if (event.type === "mail.synced" && event.data.saved_count > 0) {
+          incomingMailCount += event.data.saved_count;
+          scheduleRefresh();
+        } else if (event.type === "ai.analyzed") {
+          analyzedMessages.add(event.data.message_id);
+          scheduleRefresh();
+        }
+      },
+    }).catch(() => {});
+    document.addEventListener("visibilitychange", refreshAfterVisibilityChange);
+    return () => {
+      controller.abort();
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      document.removeEventListener("visibilitychange", refreshAfterVisibilityChange);
+    };
+  }, [profileId, loadStats]);
 
   useEffect(() => {
-    if (!activeRunId || !activeRunIsRunning) {
-      return;
+    if (loadingDetail || !aiRefreshTarget || aiRefreshTarget.id !== selectedMessageId) return;
+    const controller = new AbortController();
+    const messageId = aiRefreshTarget.id;
+    void apiClient.getMessageDetail(messageId, controller.signal).then((latest) => {
+      if (controller.signal.aborted || selectedMessageIdRef.current !== messageId) return;
+      setDetail((current) => current?.id === messageId ? {
+        ...current,
+        ai_category: latest.ai_category,
+        ai_summary: latest.ai_summary,
+        ai_status: latest.ai_status,
+        ai_action_items: latest.ai_action_items,
+        ai_model_name: latest.ai_model_name,
+      } : current);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [aiRefreshTarget, loadingDetail, selectedMessageId]);
+
+  const pendingRunIds = activeRuns
+    .filter((run) => !isTerminalSyncStatus(run.status))
+    .map((run) => run.id)
+    .join(",");
+  useEffect(() => {
+    if (!pendingRunIds) return;
+    const controller = new AbortController();
+    const runIds = pendingRunIds.split(",");
+    let timer: number;
+
+    async function pollRuns() {
+      /** 为手动同步保留完整任务状态，并在 SSE 暂不可用时补齐列表。 */
+      const results = await Promise.allSettled(runIds.map((id) => apiClient.getSyncRun(id)));
+      if (controller.signal.aborted) return;
+      const snapshots = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+      const byId = new Map(snapshots.map((snapshot) => [snapshot.id, snapshot]));
+      setActiveRuns((runs) => runs.map((run) => byId.get(run.id) ?? run));
+      if (snapshots.some((run) => isTerminalSyncStatus(run.status))) {
+        void loadCurrentMessagesRef.current(true);
+        void loadStats();
+      }
+      timer = window.setTimeout(pollRuns, 1500);
     }
-    let postAiRefreshTimer: number | null = null;
-    const timer = window.setInterval(async () => {
-      try {
-        const updated = await apiClient.getSyncRun(activeRunId);
-        setActiveRun(updated);
-        if (isTerminalSyncStatus(updated.status)) {
-          window.clearInterval(timer);
-          requestLatestListRefresh();
-          void loadStats();
-          const accs = await apiClient.listAccounts();
-          setAccounts(accs);
-          if (
-            updated.status === "completed" &&
-            (updated.progress?.saved ?? 0) > 0
-          ) {
-            postAiRefreshTimer = window.setTimeout(() => {
-              requestLatestListRefresh();
-              void loadStats();
-            }, 2500);
-          }
-        }
-      } catch {
-        window.clearInterval(timer);
-      }
-    }, 1500);
+
+    timer = window.setTimeout(pollRuns, 1500);
     return () => {
-      window.clearInterval(timer);
-      if (postAiRefreshTimer !== null) {
-        window.clearTimeout(postAiRefreshTimer);
-      }
+      controller.abort();
+      window.clearTimeout(timer);
     };
-  }, [activeRunId, activeRunIsRunning, requestLatestListRefresh, loadStats]);
+  }, [pendingRunIds, loadStats]);
 
   async function handleSelectMessage(item: MailMessageListItem) {
     const ticket = detailGateRef.current.next();
@@ -364,6 +470,7 @@ export default function InboxHomePage() {
         setMessages((prev) =>
           prev.map((m) => (m.id === item.id ? { ...m, is_read: true } : m))
         );
+        void loadCurrentMessagesRef.current(true);
         void loadStats();
       }
       if (detailGateRef.current.isLatest(ticket)) {
@@ -387,16 +494,19 @@ export default function InboxHomePage() {
     nextVal: boolean
   ) {
     if (!detail) return;
+    const targetId = detail.id;
     try {
-      const updated = await apiClient.updateMessageFlags(detail.id, {
+      const updated = await apiClient.updateMessageFlags(targetId, {
         [field]: nextVal,
       });
-      setDetail(updated);
+      const value = updated[field];
+      setDetail((current) => current?.id === targetId ? { ...current, [field]: value } : current);
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === detail.id ? { ...m, [field]: nextVal } : m
+          m.id === targetId ? { ...m, [field]: value } : m
         )
       );
+      void loadCurrentMessagesRef.current(true);
       void loadStats();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "更新状态失败");
@@ -548,25 +658,53 @@ export default function InboxHomePage() {
     }
   }
 
-  async function handleSyncClick() {
+  /** 提交单账号同步，保留同时运行的其他账号及其进度。 */
+  async function handleAccountSync(accountId: string) {
     setBannerError(null);
-    const connectedAccounts = accounts.filter(
-      (a) => a.connection_status === "connected"
-    );
-    const target = selectedAccountId
-      ? connectedAccounts.find((a) => a.id === selectedAccountId)
-      : connectedAccounts[0];
-
-    if (!target) {
+    if (!accounts.some((account) => account.id === accountId && account.connection_status === "connected")) {
       router.push("/accounts");
       return;
     }
 
+    setSyncAccountsSubmitting((ids) => [...ids, accountId]);
     try {
-      const run = await apiClient.triggerSync(target.id, "auto");
-      setActiveRun(run);
+      const run = await apiClient.triggerSync(accountId, "auto");
+      setActiveRuns((runs) => [...runs.filter((item) => item.account_id !== accountId), run]);
+      setSyncBannerOpen(true);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "触发同步失败");
+    } finally {
+      setSyncAccountsSubmitting((ids) => ids.filter((id) => id !== accountId));
+    }
+  }
+
+  /** 提交全部已连接邮箱的同步，并反馈跳过的任务数量。 */
+  async function handleSyncAll() {
+    setBannerError(null);
+    if (!accounts.some((account) => account.connection_status === "connected")) {
+      router.push("/accounts");
+      return;
+    }
+    setSyncAllSubmitting(true);
+    try {
+      const { triggered, skipped } = await apiClient.triggerAllSync();
+      if (triggered.length) {
+        const triggeredAccounts = new Set(triggered.map((run) => run.account_id));
+        setActiveRuns((runs) => [
+          ...runs.filter((run) => !triggeredAccounts.has(run.account_id) && !isTerminalSyncStatus(run.status)),
+          ...triggered,
+        ]);
+        setSyncBannerOpen(true);
+      }
+      if (skipped.length) {
+        setBannerSuccess(`已提交 ${triggered.length} 个邮箱的同步，跳过 ${skipped.length} 个已有任务或暂不可用的邮箱。`);
+      } else if (!triggered.length) {
+        setBannerSuccess("当前没有可同步的邮箱。");
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "全部邮箱同步提交失败");
+    } finally {
+      setSyncAllSubmitting(false);
     }
   }
 
@@ -577,13 +715,19 @@ export default function InboxHomePage() {
   }
 
   function handleLogout() {
+    setProfile(null);
     apiClient.logout();
     router.replace("/login");
   }
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
-  const isSyncing =
-    activeRun?.status === "pending" || activeRun?.status === "running";
+  const syncingAccountIds = new Set([
+    ...syncAccountsSubmitting,
+    ...activeRuns.filter((run) => !isTerminalSyncStatus(run.status)).map((run) => run.account_id),
+  ]);
+  const runningCount = activeRuns.filter((run) => !isTerminalSyncStatus(run.status)).length;
+  const failedCount = activeRuns.filter((run) => run.status === "failed").length;
+  const savedCount = activeRuns.reduce((sum, run) => sum + (run.progress?.saved ?? 0), 0);
   const isTrashView = quickFilter === "trash";
   const appliedTerms = splitSearchTerms(appliedQuery);
   const allOnPageSelected =
@@ -591,6 +735,7 @@ export default function InboxHomePage() {
   const accountStatsMap = new Map(
     (mailStats?.by_account || []).map((item) => [item.account_id, item])
   );
+  const accountsById = new Map(accounts.map((account) => [account.id, account]));
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between p-4">
@@ -641,14 +786,14 @@ export default function InboxHomePage() {
             className="w-full"
             onClick={() => {
               setMobileMenuOpen(false);
-              void handleSyncClick();
+              void handleSyncAll();
             }}
-            disabled={isSyncing}
+            disabled={syncAllSubmitting}
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`}
+              className={`h-3.5 w-3.5 ${syncAllSubmitting ? "animate-spin" : ""}`}
             />
-            {isSyncing ? "同步中…" : "同步"}
+            {syncAllSubmitting ? "提交中…" : "全部同步"}
           </Button>
         </div>
 
@@ -660,7 +805,7 @@ export default function InboxHomePage() {
             [
               {
                 key: "all",
-                label: "全部邮件",
+                label: "全部收件箱",
                 icon: Inbox,
                 badge: mailStats?.total,
               },
@@ -685,12 +830,13 @@ export default function InboxHomePage() {
             ] as const
           ).map((item) => {
             const Icon = item.icon;
-            const active = quickFilter === item.key;
+            const active = selectedAccountId === "" && quickFilter === item.key;
             return (
               <button
                 key={item.key}
                 type="button"
                 onClick={() => {
+                  setSelectedAccountId("");
                   setQuickFilter(item.key);
                   setPage(1);
                   setMobileMenuOpen(false);
@@ -785,7 +931,7 @@ export default function InboxHomePage() {
         <div className="space-y-1.5">
           <div className="flex items-center justify-between px-2">
             <span className="text-xs font-medium text-muted-foreground">
-              邮箱账号
+              我的邮箱
             </span>
             <Link
               href="/accounts"
@@ -796,55 +942,61 @@ export default function InboxHomePage() {
             </Link>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedAccountId("");
-              setPage(1);
-              setMobileMenuOpen(false);
-            }}
-            className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-xs transition-all ${
-              selectedAccountId === ""
-                ? "bg-primary/12 font-semibold text-primary dark:bg-primary/20 dark:text-indigo-200"
-                : "hover:bg-white/45 dark:hover:bg-white/5"
-            }`}
-          >
-            <span>全部已绑定邮箱</span>
-          </button>
-
           {accounts.map((acc) => {
             const accStat = accountStatsMap.get(acc.id);
+            const label = acc.display_name || acc.email_address;
+            const provider = acc.provider === "imap_qq" ? "QQ" : acc.provider.includes("gmail") ? "Gmail" : acc.provider;
+            const connected = acc.connection_status === "connected";
+            const syncing = syncingAccountIds.has(acc.id);
             return (
-              <button
+              <div
                 key={acc.id}
-                type="button"
-                onClick={() => {
-                  setSelectedAccountId(acc.id);
-                  setPage(1);
-                  setMobileMenuOpen(false);
-                }}
-                className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition-all ${
+                className={`flex items-center gap-0.5 rounded-xl pr-1 text-xs transition-all ${
                   selectedAccountId === acc.id
                     ? "bg-primary/12 font-semibold text-primary dark:bg-primary/20 dark:text-indigo-200"
                     : "hover:bg-white/45 dark:hover:bg-white/5"
                 }`}
               >
-                <span className="truncate">{acc.email_address}</span>
-                <span className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={selectedAccountId === acc.id}
+                  title={acc.email_address}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 rounded-xl px-2.5 py-2 text-left"
+                  onClick={() => {
+                    setSelectedAccountId(acc.id);
+                    setQuickFilter("all");
+                    setPage(1);
+                    setMobileMenuOpen(false);
+                  }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-2 w-2 shrink-0 rounded-full border border-current ${getAccountColorClasses(acc.color_tag)}`}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{label}</span>
+                  <span className="shrink-0 text-[10px] text-muted-foreground">{provider}</span>
                   {accStat && accStat.unread > 0 && (
-                    <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                    <span
+                      aria-label={`${accStat.unread} 封未读`}
+                      className="shrink-0 rounded-full bg-primary/15 px-1.5 text-[10px] font-semibold text-primary"
+                    >
                       {accStat.unread}
                     </span>
                   )}
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      acc.connection_status === "connected"
-                        ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
-                        : "bg-slate-400"
-                    }`}
-                  />
-                </span>
-              </button>
+                </button>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="h-7 w-7 shrink-0"
+                  aria-label={`${syncing ? "正在同步" : "同步"} ${label}`}
+                  title={connected ? `同步 ${acc.email_address}` : "邮箱连接已断开"}
+                  disabled={!connected || syncing}
+                  onClick={() => void handleAccountSync(acc.id)}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+                </Button>
+              </div>
             );
           })}
 
@@ -920,20 +1072,28 @@ export default function InboxHomePage() {
       {/* 右侧工作空间（包含顶部状态横幅 + 悬浮双岛：列表岛与阅读岛） */}
       <div className="flex min-w-0 flex-1 flex-col gap-3">
         {/* 同步进度、成功或错误横幅（仅在存在通知时悬浮显示） */}
-        {activeRun && (
+        {syncBannerOpen && activeRuns.length > 0 && (
           <div className="glass-island flex items-center justify-between rounded-2xl px-4 py-2 text-xs">
-            <span>
-              {activeRun.status === "completed"
-                ? `同步完成：共检查 ${activeRun.progress?.total ?? 0} 封，新入库 ${activeRun.progress?.saved ?? 0} 封`
-                : activeRun.status === "failed"
-                  ? `同步中断 (${activeRun.error_code || "网络错误"})，下次同步将自动从断点续传`
-                  : `正在同步：已处理 ${activeRun.progress?.processed ?? 0} / ${activeRun.progress?.total ?? 0} 封`}
+            <span role="status">
+              {runningCount > 0
+                ? `正在同步 ${runningCount} 个邮箱，已入库 ${savedCount} 封`
+                : `同步结束，已入库 ${savedCount} 封`}
+              {failedCount > 0 && ` · ${failedCount} 个邮箱同步中断，下次将从断点续传`}
             </span>
             <button
               type="button"
               className="text-muted-foreground hover:text-foreground"
-              onClick={() => setActiveRun(null)}
+              onClick={() => setSyncBannerOpen(false)}
             >
+              关闭
+            </button>
+          </div>
+        )}
+
+        {newMailCount > 0 && (
+          <div className="glass-alert-ok flex items-center justify-between rounded-2xl px-4 py-2 text-xs">
+            <span role="status">刚刚收到 {newMailCount} 封新邮件</span>
+            <button type="button" aria-label="关闭新邮件提示" onClick={() => setNewMailCount(0)}>
               关闭
             </button>
           </div>
@@ -1159,9 +1319,12 @@ export default function InboxHomePage() {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => void handleSyncClick()}
+                        onClick={() =>
+                          void (selectedAccountId ? handleAccountSync(selectedAccountId) : handleSyncAll())
+                        }
+                        disabled={syncAllSubmitting || syncingAccountIds.has(selectedAccountId)}
                       >
-                        立即拉取近 3 个月邮件
+                        立即同步邮件
                       </Button>
                     ))}
                 </div>
@@ -1170,6 +1333,12 @@ export default function InboxHomePage() {
                   const selected = msg.id === selectedMessageId;
                   const checked = selectedIds.includes(msg.id);
                   const avatar = getSenderInitialAndGradient(msg.sender);
+                  const account = accountsById.get(msg.account_id);
+                  const accountEmail = msg.account_email ?? account?.email_address;
+                  const accountLabel = msg.account_display_name ?? msg.account_email ??
+                    account?.display_name ?? accountEmail;
+                  const colorTag = msg.account_color_tag === undefined ? account?.color_tag : msg.account_color_tag;
+                  const showAccount = !selectedAccountId && Boolean(accountLabel);
                   const previewText =
                     msg.ai_status === "failed"
                       ? msg.snippet || msg.ai_summary || "(空正文)"
@@ -1259,10 +1428,18 @@ export default function InboxHomePage() {
                           </div>
                         </div>
 
-                        {(msg.ai_category ||
+                        {(showAccount || msg.ai_category ||
                           msg.ai_status === "blocked_by_rule" ||
                           msg.ai_status === "failed") && (
                           <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {showAccount && (
+                              <span
+                                title={accountEmail}
+                                className={`max-w-full truncate rounded-full px-2 py-0.5 text-[10px] font-medium ${getAccountColorClasses(colorTag)}`}
+                              >
+                                {accountLabel}
+                              </span>
+                            )}
                             {msg.ai_category && (
                               <Badge variant="default">{msg.ai_category}</Badge>
                             )}

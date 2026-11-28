@@ -18,11 +18,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.ai.llm.client import LLMClient, LLMDraftResult
 from app.ai.rules.matcher import RuleCandidate, evaluate_filter_rules
 from app.ai.schemas import AIFilterRuleCreate, AIFilterRuleUpdate
+from app.core.events import publish_workspace_event
 from app.core.exceptions import AppError, NotFoundError
 from app.models.ai_approval import AIAnalysis, AIFilterRule
 from app.models.identity import EmailAccount, Workspace, utc_now
 from app.models.mail import MailMessage
-from app.shared.constants import DEFAULT_AI_FILTER_RULES
+from app.shared.constants import AI_CATEGORIES, DEFAULT_AI_FILTER_RULES
 
 logger = logging.getLogger("app.ai")
 
@@ -302,6 +303,41 @@ def _upsert_analysis(
     return record
 
 
+def _save_analysis(
+    session_factory: sessionmaker[Session],
+    *,
+    workspace_id: uuid.UUID,
+    message_id: uuid.UUID,
+    status: str,
+    category: str | None,
+    summary: str,
+    action_items: list[dict[str, str | None]],
+    model_name: str | None,
+) -> AIAnalysis:
+    """提交分析结果并在归还连接后通知前端，只发布预定义分类与状态。"""
+    with session_factory() as db:
+        record = _upsert_analysis(
+            db,
+            workspace_id=workspace_id,
+            message_id=message_id,
+            status=status,
+            category=category,
+            summary=summary,
+            action_items=action_items,
+            model_name=model_name,
+        )
+    publish_workspace_event(
+        workspace_id,
+        "ai.analyzed",
+        {
+            "message_id": str(message_id),
+            "status": status,
+            "category": category if category in AI_CATEGORIES else None,
+        },
+    )
+    return record
+
+
 def analyze_single_message(
     session_factory: sessionmaker[Session],
     *,
@@ -386,34 +422,32 @@ def analyze_single_message(
             match_res.rule_id,
             match_res.rule_type,
         )
-        with session_factory() as db:
-            return _upsert_analysis(
-                db,
-                workspace_id=workspace_id,
-                message_id=message_id,
-                status="blocked_by_rule",
-                category=None,
-                summary=BLOCKED_SUMMARY_TEXT,
-                action_items=[],
-                model_name="local_rule_engine",
-            )
+        return _save_analysis(
+            session_factory,
+            workspace_id=workspace_id,
+            message_id=message_id,
+            status="blocked_by_rule",
+            category=None,
+            summary=BLOCKED_SUMMARY_TEXT,
+            action_items=[],
+            model_name="local_rule_engine",
+        )
 
     # 未命中拦截规则：检查是否配置云端 LLM 客户端
     if llm_client is None:
         logger.info(
             "AI analysis skipped (no LLM API key) message_id=%s", message_id
         )
-        with session_factory() as db:
-            return _upsert_analysis(
-                db,
-                workspace_id=workspace_id,
-                message_id=message_id,
-                status="failed",
-                category=None,
-                summary=MISSING_LLM_KEY_SUMMARY,
-                action_items=[],
-                model_name=None,
-            )
+        return _save_analysis(
+            session_factory,
+            workspace_id=workspace_id,
+            message_id=message_id,
+            status="failed",
+            category=None,
+            summary=MISSING_LLM_KEY_SUMMARY,
+            action_items=[],
+            model_name=None,
+        )
 
     # 外部网络 I/O（不持有 DB 事务）
     try:
@@ -430,30 +464,28 @@ def analyze_single_message(
             message_id,
             err_code,
         )
-        with session_factory() as db:
-            return _upsert_analysis(
-                db,
-                workspace_id=workspace_id,
-                message_id=message_id,
-                status="failed",
-                category=None,
-                summary=FAILED_LLM_SUMMARY,
-                action_items=[],
-                model_name=None,
-            )
-
-    # 短事务 2：写回结构化分析结果
-    with session_factory() as db:
-        return _upsert_analysis(
-            db,
+        return _save_analysis(
+            session_factory,
             workspace_id=workspace_id,
             message_id=message_id,
-            status="completed",
-            category=llm_res.category,
-            summary=llm_res.summary,
-            action_items=llm_res.action_items,
-            model_name=llm_res.model_name,
+            status="failed",
+            category=None,
+            summary=FAILED_LLM_SUMMARY,
+            action_items=[],
+            model_name=None,
         )
+
+    # 短事务 2：写回结构化分析结果
+    return _save_analysis(
+        session_factory,
+        workspace_id=workspace_id,
+        message_id=message_id,
+        status="completed",
+        category=llm_res.category,
+        summary=llm_res.summary,
+        action_items=llm_res.action_items,
+        model_name=llm_res.model_name,
+    )
 
 
 def analyze_messages_batch(

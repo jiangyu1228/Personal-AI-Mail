@@ -17,10 +17,11 @@ class FolderInfo:
 
 @dataclass(frozen=True)
 class FolderStatus:
-    """IMAP 文件夹同步游标状态（UIDVALIDITY 与 UIDNEXT）。"""
+    """IMAP 文件夹同步游标。服务端未提供 UIDNEXT 时，数值仅用于搜索兜底。"""
 
     uid_validity: int
     uid_next: int
+    uid_next_known: bool = True
 
 
 @dataclass(frozen=True)

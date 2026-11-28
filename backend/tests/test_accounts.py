@@ -11,9 +11,10 @@ from app.accounts.dependencies import get_provider_builder
 from app.cli import init_owner
 from app.core.database import Base, get_db
 from app.core.exceptions import ExternalServiceError
-from app.core.security import decrypt_secret
+from app.core.security import create_access_token, decrypt_secret
 from app.main import app
-from app.models.identity import AccountCredential, EmailAccount
+from app.models.ai_approval import AIFilterRule
+from app.models.identity import AccountCredential, EmailAccount, User, Workspace, WorkspaceMember
 from app.providers.base import (
     FetchedRawMessage,
     FolderInfo,
@@ -142,6 +143,9 @@ def test_bind_qq_imap_account_encrypts_credential_and_isolates_workspace(
     body = ok_resp.json()
     assert body["email_address"] == "myqq@qq.com"
     assert body["connection_status"] == "connected"
+    assert body["display_name"] is None
+    assert body["color_tag"] is None
+    assert body["is_default_sender"] is False
     assert "abcdefghijkl1234" not in ok_resp.text
     assert "ciphertext" not in ok_resp.text
     account_id = body["id"]
@@ -173,3 +177,235 @@ def test_bind_qq_imap_account_encrypts_credential_and_isolates_workspace(
     assert disc_resp.status_code == 200
     assert disc_resp.json()["connection_status"] == "disconnected"
     assert db_session.scalar(select(AccountCredential)) is None
+
+
+@pytest.fixture()
+def account_workspace(
+    db_session: Session,
+) -> tuple[Workspace, EmailAccount, EmailAccount, dict[str, str]]:
+    """构造未初始化默认规则的旧工作区与两个账号，保留真实鉴权路径。"""
+    user = User(email="metadata@example.com", hashed_password="unused")
+    workspace = Workspace(name="Metadata", slug="metadata")
+    db_session.add_all([user, workspace])
+    db_session.flush()
+    first = EmailAccount(
+        workspace_id=workspace.id,
+        email_address="first@qq.com",
+        connection_status="connected",
+        ai_enabled=False,
+    )
+    second = EmailAccount(
+        workspace_id=workspace.id,
+        email_address="second@qq.com",
+        connection_status="connected",
+    )
+    db_session.add_all(
+        [WorkspaceMember(user_id=user.id, workspace_id=workspace.id), first, second]
+    )
+    db_session.commit()
+    return workspace, first, second, {
+        "Authorization": f"Bearer {create_access_token(str(user.id))}"
+    }
+
+
+def test_patch_account_normalizes_and_clears_display_fields(
+    client: TestClient, account_workspace
+) -> None:
+    """只更新提供的字段，展示字段的 null 可以覆盖已有值。"""
+    _, first, _, headers = account_workspace
+    url = f"/accounts/{first.id}"
+    response = client.patch(
+        url,
+        headers=headers,
+        json={
+            "display_name": "  工作邮箱 & 项目  ",
+            "color_tag": " violet ",
+            "is_default_sender": True,
+        },
+    )
+    assert response.status_code == 200
+    metadata = {
+        "display_name": "工作邮箱 & 项目",
+        "color_tag": "violet",
+        "is_default_sender": True,
+        "ai_enabled": False,
+    }
+    accounts = client.get("/accounts", headers=headers).json()
+    listed = next(item for item in accounts if item["id"] == str(first.id))
+    for item in (response.json(), listed):
+        assert {field: item[field] for field in metadata} == metadata
+        assert {"auth_code", "ciphertext", "credential"}.isdisjoint(item)
+
+    cleared = client.patch(
+        url, headers=headers, json={"display_name": None, "color_tag": None}
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["display_name"] is None
+    assert cleared.json()["color_tag"] is None
+    assert cleared.json()["is_default_sender"] is True
+    assert cleared.json()["ai_enabled"] is False
+    assert client.patch(url, headers=headers, json={}).json() == cleared.json()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"display_name": "<script>"},
+        {"display_name": "工作\u202e邮箱"},
+        {"display_name": "第一行\n第二行"},
+        {"display_name": "邮箱\x00"},
+        {"display_name": "名" * 121},
+        {"color_tag": "green"},
+        {"ai_enabled": None},
+        {"is_default_sender": None},
+        {"ai_enabled": "false"},
+    ],
+)
+def test_patch_account_rejects_invalid_metadata(
+    client: TestClient, account_workspace, changes: dict
+) -> None:
+    """非法字段使整个 PATCH 失败，其他字段也不写入。"""
+    _, first, _, headers = account_workspace
+    response = client.patch(
+        f"/accounts/{first.id}",
+        headers=headers,
+        json={"color_tag": "blue", "is_default_sender": True, **changes},
+    )
+    assert response.status_code == 422
+    listed = client.get("/accounts", headers=headers).json()
+    account = next(item for item in listed if item["id"] == str(first.id))
+    assert account["color_tag"] is None
+    assert account["is_default_sender"] is False
+
+
+def test_account_validation_errors_exclude_credential_input(
+    client: TestClient, account_workspace
+) -> None:
+    """绑定和编辑请求的 422 错误均不回显提交的授权码。"""
+    _, first, _, headers = account_workspace
+    short_code = "x9!"
+    invalid_bind = client.post(
+        "/accounts/imap",
+        headers=headers,
+        json={"email_address": "first@qq.com", "auth_code": short_code},
+    )
+    assert invalid_bind.status_code == 422
+    assert short_code not in invalid_bind.text
+
+    invalid_patch = client.patch(
+        f"/accounts/{first.id}",
+        headers=headers,
+        json={"color_tag": "fake-credential-1234", "auth_code": "fake-credential-5678"},
+    )
+    assert invalid_patch.status_code == 422
+    assert "fake-credential" not in invalid_patch.text
+
+
+def test_patch_account_switches_default_only_in_current_workspace(
+    client: TestClient, db_session: Session, account_workspace
+) -> None:
+    """用两个账号切换默认发件人时，只清除当前工作区旧默认。"""
+    _, first, second, headers = account_workspace
+    other_user, other_workspace, _ = init_owner(
+        db_session, "other@example.com", "Pass123456!", workspace_name="Other"
+    )
+    other = EmailAccount(workspace_id=other_workspace.id, email_address="other@qq.com")
+    db_session.add(other)
+    db_session.commit()
+    other_headers = {"Authorization": f"Bearer {create_access_token(str(other_user.id))}"}
+
+    for account, owner_headers in ((other, other_headers), (first, headers), (second, headers)):
+        response = client.patch(
+            f"/accounts/{account.id}",
+            headers=owner_headers,
+            json={"is_default_sender": True},
+        )
+        assert response.status_code == 200
+        assert response.json()["is_default_sender"] is True
+
+    for owner_headers, expected_id in ((headers, second.id), (other_headers, other.id)):
+        response = client.get("/accounts", headers=owner_headers)
+        assert [item["id"] for item in response.json() if item["is_default_sender"]] == [
+            str(expected_id)
+        ]
+
+    unset = client.patch(
+        f"/accounts/{second.id}", headers=headers, json={"is_default_sender": False}
+    )
+    assert unset.status_code == 200
+    assert not any(
+        item["is_default_sender"] for item in client.get("/accounts", headers=headers).json()
+    )
+
+
+def test_patch_account_requires_authorized_workspace(
+    client: TestClient, db_session: Session, account_workspace
+) -> None:
+    """未登录、越权请求头和跨工作区账号均不能修改元数据。"""
+    _, first, _, headers = account_workspace
+    _, other_workspace, _ = init_owner(
+        db_session, "another@example.com", "Pass123456!", workspace_name="Another"
+    )
+    other = EmailAccount(workspace_id=other_workspace.id, email_address="other@qq.com")
+    db_session.add(other)
+    db_session.commit()
+    changes = {"display_name": "工作"}
+    own_url = f"/accounts/{first.id}"
+
+    assert client.patch(own_url, json=changes).status_code == 401
+    assert client.patch(
+        own_url, headers={**headers, "X-Workspace-Id": str(other_workspace.id)}, json=changes
+    ).status_code == 403
+    assert client.patch(
+        f"/accounts/{other.id}", headers=headers, json=changes
+    ).status_code == 404
+
+
+def test_patch_account_enabling_ai_preserves_default_rule_initialization(
+    client: TestClient, db_session: Session, account_workspace
+) -> None:
+    """旧工作区首次开启 AI 时初始化保护规则，重复启用保留规则集合。"""
+    workspace, first, _, headers = account_workspace
+    rules = select(AIFilterRule.id).where(AIFilterRule.workspace_id == workspace.id)
+    assert db_session.scalars(rules).all() == []
+    assert workspace.default_ai_rules_initialized is False
+    url = f"/accounts/{first.id}"
+
+    enabled = client.patch(url, headers=headers, json={"ai_enabled": True})
+    assert enabled.status_code == 200
+    assert enabled.json()["ai_enabled"] is True
+    first_rules = set(db_session.scalars(rules))
+    assert first_rules
+    db_session.refresh(workspace)
+    assert workspace.default_ai_rules_initialized is True
+
+    for ai_enabled in (False, True):
+        response = client.patch(url, headers=headers, json={"ai_enabled": ai_enabled})
+        assert response.status_code == 200
+        assert response.json()["ai_enabled"] is ai_enabled
+    assert set(db_session.scalars(rules)) == first_rules
+
+
+def test_rebinding_account_keeps_display_and_default_preference(
+    client: TestClient, account_workspace
+) -> None:
+    """断开及重新验证凭据时保留已有的账号展示和默认发件设置。"""
+    _, first, _, headers = account_workspace
+    metadata = {"display_name": "工作", "color_tag": "slate", "is_default_sender": True}
+    url = f"/accounts/{first.id}"
+    assert client.patch(url, headers=headers, json=metadata).status_code == 200
+
+    disconnected = client.post(f"{url}/disconnect", headers=headers)
+    assert disconnected.status_code == 200
+    assert disconnected.json()["connection_status"] == "disconnected"
+    assert {field: disconnected.json()[field] for field in metadata} == metadata
+
+    rebound = client.post(
+        "/accounts/imap",
+        headers=headers,
+        json={"email_address": first.email_address, "auth_code": "abcdefghijkl1234"},
+    )
+    assert rebound.status_code == 201
+    assert rebound.json()["id"] == str(first.id)
+    assert rebound.json()["connection_status"] == "connected"
+    assert {field: rebound.json()[field] for field in metadata} == metadata

@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Generator
 from datetime import UTC, date, datetime
 from email.header import Header
@@ -5,23 +6,27 @@ from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import hashlib
+from importlib import import_module
 from pathlib import Path
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.accounts.dependencies import get_provider_builder
 from app.cli import init_owner
+from app.core.config import Settings
 from app.core.database import Base, get_db
+from app.core.events import workspace_event_bus
 from app.core.exceptions import ExternalServiceError
-from app.core.security import encrypt_secret
+from app.core.security import create_access_token, encrypt_secret
 from app.main import app
-from app.models.identity import AccountCredential, EmailAccount, Workspace
+from app.models.identity import AccountCredential, EmailAccount, User, Workspace, WorkspaceMember
 from app.models.mail import MailFolder, MailMessage
-from app.models.sync import SyncState
+from app.models.sync import SyncRun, SyncState
 from app.providers.base import (
     FetchedRawMessage,
     FolderInfo,
@@ -121,7 +126,177 @@ class ControllableProvider(MailProvider):
         ]
 
 
-def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path) -> None:
+@pytest.mark.parametrize("uid_next_known", [True, False])
+def test_auto_poll_uses_search_when_uidnext_is_unavailable(tmp_path: Path, uid_next_known: bool) -> None:
+    """可靠游标不变时仅探测，缺失游标时仍搜索到达的首封邮件。"""
+    engine = create_engine(f"sqlite:///{tmp_path / 'idle-sync.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    imap_server = FakeSyncImapServer()
+    if not uid_next_known:
+        imap_server.messages = {1: _make_raw_eml(1)}
+
+    class IdleProvider(ControllableProvider):
+        def get_folder_status(self, remote_folder: str) -> FolderStatus:
+            """缺失 UIDNEXT 时提供与真实 QQ 适配器一致的回退状态。"""
+            if uid_next_known:
+                return super().get_folder_status(remote_folder)
+            return FolderStatus(uid_validity=self.server.uid_validity, uid_next=1, uid_next_known=False)
+
+        def search_uids_after(self, remote_folder: str, min_uid: int) -> list[int]:
+            """仅在无法信任 UIDNEXT 值时允许回退搜索。"""
+            assert not uid_next_known, "UIDNEXT 未变化时不应发出 SEARCH"
+            return super().search_uids_after(remote_folder, min_uid)
+
+        def search_uids_since(self, remote_folder: str, since_date: date) -> list[int]:
+            """已同步文件夹应使用增量游标。"""
+            raise AssertionError("UIDVALIDITY 未变化时不应回填")
+
+    with factory() as db:
+        ws = Workspace(name="Idle", slug="idle")
+        db.add(ws)
+        db.flush()
+        account = EmailAccount(
+            workspace_id=ws.id, email_address="idle@qq.com", connection_status="connected"
+        )
+        db.add(account)
+        db.flush()
+        ciphertext, key_version = encrypt_secret("abcdefghijkl1234")
+        db.add(AccountCredential(account_id=account.id, ciphertext=ciphertext, key_version=key_version))
+        folder = MailFolder(
+            account_id=account.id, workspace_id=ws.id, remote_id="INBOX",
+            name="INBOX", is_sync_enabled=True,
+        )
+        db.add(folder)
+        db.flush()
+        db.add(SyncState(
+            workspace_id=ws.id,
+            account_id=account.id,
+            folder_id=folder.id,
+            uid_validity=9001,
+            uid_next=6 if uid_next_known else 1,
+        ))
+        db.commit()
+        run_id = create_sync_run(db, workspace_id=ws.id, account_id=account.id).id
+
+    execute_sync_run(
+        run_id=run_id, requested_mode="auto", session_factory=factory,
+        provider_builder=lambda *_args: IdleProvider(imap_server),
+        storage=LocalDiskStorage(tmp_path / "storage"),
+    )
+    with factory() as db:
+        run = db.get(SyncRun, run_id)
+        assert run.status == "completed"
+        expected_count = int(not uid_next_known)
+        assert run.progress == {
+            "total": expected_count, "processed": expected_count, "saved": expected_count
+        }
+    assert imap_server.fetched_batches == ([] if uid_next_known else [[1]])
+    engine.dispose()
+
+
+def test_trigger_all_skips_active_and_disconnected_accounts_and_enforces_workspace(tmp_path, monkeypatch):
+    """批量触发复用正常后台路径，单账号失败不影响其他账号。"""
+    engine = create_engine(f"sqlite:///{tmp_path / 'trigger-all.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    providers = {"good@qq.com": FakeSyncImapServer(), "broken@qq.com": FakeSyncImapServer()}
+    providers["broken@qq.com"].fail_on_fetch_call = 1
+    storage = LocalDiskStorage(tmp_path / "storage")
+
+    def test_db() -> Generator[Session, None, None]:
+        """用同一独立数据库鉴权和入队。"""
+        with factory() as db:
+            yield db
+
+    with factory.begin() as db:
+        user = User(email="trigger-all@example.com", hashed_password="test")
+        own = Workspace(name="Own", slug="own")
+        other = Workspace(name="Other", slug="other")
+        db.add_all([user, own, other])
+        db.flush()
+        db.add(WorkspaceMember(workspace_id=own.id, user_id=user.id))
+        own_id, other_id = own.id, other.id
+        access_token = create_access_token(str(user.id))
+        ciphertext, key_version = encrypt_secret("abcdefghijkl1234")
+        account_ids: dict[str, uuid.UUID] = {}
+        for key, workspace_id, status in (
+            ("good", own_id, "connected"),
+            ("broken", own_id, "connected"),
+            ("active", own_id, "connected"),
+            ("offline", own_id, "disconnected"),
+            ("other", other_id, "connected"),
+        ):
+            account = EmailAccount(
+                workspace_id=workspace_id, email_address=f"{key}@qq.com",
+                connection_status=status, ai_enabled=False,
+            )
+            db.add(account)
+            db.flush()
+            account_ids[key] = account.id
+            if status == "connected":
+                db.add(AccountCredential(
+                    account_id=account.id, ciphertext=ciphertext, key_version=key_version
+                ))
+        db.add(SyncRun(
+            workspace_id=own_id, account_id=account_ids["active"],
+            mode="incremental", status="running",
+        ))
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, test_db)
+    monkeypatch.setitem(app.dependency_overrides, get_sync_session_factory, lambda: factory)
+    monkeypatch.setitem(app.dependency_overrides, get_storage, lambda: storage)
+    monkeypatch.setitem(
+        app.dependency_overrides, get_provider_builder,
+        lambda: lambda _provider, email, _code: ControllableProvider(providers[email]),
+    )
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    async def trigger_and_collect(client: TestClient):
+        """订阅批量同步产生的已提交事件及跨工作区空队列。"""
+        with workspace_event_bus.subscribe(own_id) as own_queue:
+            with workspace_event_bus.subscribe(other_id) as other_queue:
+                response = await asyncio.to_thread(
+                    client.post, "/sync/trigger-all", headers={**headers, "X-Workspace-Id": str(own_id)}
+                )
+                assert other_queue.empty()
+                return response, [own_queue.get_nowait() for _ in range(own_queue.qsize())]
+
+    with TestClient(app) as client:
+        forbidden = client.post("/sync/trigger-all", headers={**headers, "X-Workspace-Id": str(other_id)})
+        assert forbidden.status_code == 403
+        result, events = asyncio.run(trigger_and_collect(client))
+    assert result.status_code == 200
+    body = result.json()
+    assert {entry["account_id"] for entry in body["triggered"]} == {
+        str(account_ids["good"]), str(account_ids["broken"]),
+    }
+    assert body["skipped"] == [
+        {"account_id": str(account_ids["active"]), "reason": "sync_already_running"},
+    ]
+    mail_events = [event.data for event in events if event.kind == "mail.synced"]
+    assert len(mail_events) == 1
+    assert set(mail_events[0]) == {"account_id", "run_id", "saved_count", "timestamp"}
+    assert mail_events[0]["account_id"] == str(account_ids["good"])
+    assert mail_events[0]["saved_count"] == 5
+    assert {
+        (event.data["account_id"], event.data["status"])
+        for event in events if event.kind == "sync.status" and event.data["status"] != "running"
+    } == {(str(account_ids["good"]), "completed"), (str(account_ids["broken"]), "failed")}
+    with factory() as db:
+        statuses = dict(db.execute(select(SyncRun.account_id, SyncRun.status)).all())
+        assert statuses == {
+            account_ids["active"]: "running",
+            account_ids["good"]: "completed",
+            account_ids["broken"]: "failed",
+        }
+    engine.dispose()
+
+
+@pytest.mark.parametrize("fail_to_record_first_error", [False, True])
+def test_batch_sync_resume_incremental_and_mail_endpoints(
+    tmp_path: Path, monkeypatch, fail_to_record_first_error: bool
+) -> None:
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -135,6 +310,37 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path) -> Non
 
     imap_server = FakeSyncImapServer()
     storage = LocalDiskStorage(tmp_path / "storage")
+    analyzed: list[str] = []
+
+    receipt_failed = False
+
+    def reject_first_failure_receipt(db: Session, *_args) -> None:
+        """模拟保存同步失败状态时数据库临时异常。"""
+        nonlocal receipt_failed
+        if not receipt_failed and any(
+            isinstance(record, SyncRun) and record.status == "failed" for record in db.dirty
+        ):
+            receipt_failed = True
+            raise RuntimeError("模拟写入同步失败状态时数据库暂时不可用")
+
+    if fail_to_record_first_error:
+        event.listen(TestingSessionLocal, "before_flush", reject_first_failure_receipt)
+
+    def record_committed_analysis(factory, *, workspace_id, message_ids, llm_client) -> None:
+        """确认已经提交的邮件能进入分析，测试期间不调用云端。"""
+        with factory() as db:
+            analyzed.extend(
+                str(message_id)
+                for message_id in db.scalars(
+                    select(MailMessage.id).where(
+                        MailMessage.workspace_id == workspace_id, MailMessage.id.in_(message_ids)
+                    )
+                )
+            )
+
+    app_settings = Settings(ai_auto_analyze_after_sync=True, _env_file=None)
+    monkeypatch.setattr("app.sync.service.get_settings", lambda: app_settings)
+    monkeypatch.setattr(import_module("app.sync.router"), "analyze_messages_batch", record_committed_analysis)
 
     def override_get_db() -> Generator[Session, None, None]:
         with TestingSessionLocal() as s:
@@ -173,12 +379,20 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path) -> Non
 
             # 1. 模拟第 2 批拉取时中断：UID [5, 4] 成功落库，拉取 [3, 2] 时报错
             imap_server.fail_on_fetch_call = 2
+            background = "true" if fail_to_record_first_error else "false"
             run1_resp = client.post(
-                f"/sync/accounts/{account_id}/trigger?background=false",
+                f"/sync/accounts/{account_id}/trigger?background={background}",
                 headers=h1,
             )
             assert run1_resp.status_code == 200
             run1 = run1_resp.json()
+            if fail_to_record_first_error:
+                assert run1["status"] == "pending"
+                run1_resp = client.get(f"/sync/runs/{run1['id']}", headers=h1)
+                assert run1_resp.status_code == 200
+                run1 = run1_resp.json()
+                assert receipt_failed
+                assert run1["error_code"] == "sync_worker_failed"
             assert run1["status"] == "failed"
             assert imap_server.fetched_batches == [[5, 4]]
 
@@ -186,6 +400,7 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path) -> Non
             list_partial = client.get("/mail/messages", headers=h1)
             assert list_partial.status_code == 200
             assert list_partial.json()["total"] == 2
+            assert set(analyzed) == {item["id"] for item in list_partial.json()["items"]}
 
             # 2. 恢复网络后再次触发同步：应从断点 [3, 2] -> [1] 续传，不重复拉取 [5, 4]
             imap_server.fail_on_fetch_call = None
@@ -203,6 +418,7 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path) -> Non
 
             list_all = client.get("/mail/messages", headers=h1).json()
             assert list_all["total"] == 5
+            assert sorted(analyzed) == sorted(item["id"] for item in list_all["items"])
 
             # 3. 增量同步（UIDNEXT）：服务器新到 UID 6，触发同步仅拉取 [6]
             imap_server.fetched_batches.clear()

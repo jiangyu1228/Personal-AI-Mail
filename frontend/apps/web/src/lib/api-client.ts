@@ -1,4 +1,10 @@
+import type { AccountColorTag } from "./account-display.ts";
 import { parseFilenameFromDisposition } from "./format.ts";
+import { subscribeToWorkspaceEventStream } from "./workspace-events.ts";
+import type { WorkspaceEventSubscriptionOptions } from "./workspace-events.ts";
+
+export type { AccountColorTag } from "./account-display.ts";
+export type { WorkspaceEvent } from "./workspace-events.ts";
 
 export interface WorkspaceInfo {
   id: string;
@@ -23,6 +29,9 @@ export interface EmailAccountItem {
   auth_type: string;
   connection_status: "connected" | "disconnected" | string;
   ai_enabled: boolean;
+  display_name?: string | null;
+  color_tag?: AccountColorTag | null;
+  is_default_sender?: boolean;
   initial_cutoff_at: string | null;
   last_synced_at: string | null;
   created_at: string;
@@ -100,6 +109,10 @@ export interface MailStats {
 export interface MailMessageListItem {
   id: string;
   account_id: string;
+  account_email?: string | null;
+  account_display_name?: string | null;
+  account_color_tag?: AccountColorTag | null;
+  account_provider?: string | null;
   folder_id: string | null;
   thread_id: string | null;
   subject: string;
@@ -371,6 +384,8 @@ export class ApiClientError extends Error {
 /**
  * 创建统一后端 API 客户端：自动注入 JWT 与 X-Workspace-Id，支持 401 自动刷新令牌。
  */
+type RefreshResult = "refreshed" | "denied" | "retry" | "superseded";
+
 export function createApiClient(options?: {
   baseUrl?: string;
   sessionStore?: SessionStore;
@@ -384,42 +399,75 @@ export function createApiClient(options?: {
   ).replace(/\/+$/, "");
   const store = options?.sessionStore ?? new BrowserSessionStore();
   const fetchFn = options?.fetchImpl ?? fetch;
-  let refreshPromise: Promise<boolean> | null = null;
+  let sessionVersion = 0;
+  let refreshPromise: Promise<RefreshResult> | null = null;
 
-  async function tryRefresh(): Promise<boolean> {
+  /** 会话结束或被替换后，忽略旧请求迟到的刷新结果。 */
+  function invalidatePendingRefresh(): void {
+    sessionVersion += 1;
+    refreshPromise = null;
+  }
+
+  /** 只有刷新令牌明确被拒绝时才结束会话，临时故障允许后续请求重试。 */
+  async function tryRefresh(): Promise<RefreshResult> {
     if (refreshPromise) return refreshPromise;
     const refreshToken = store.getRefreshToken();
-    if (!refreshToken) return false;
+    if (!refreshToken) return "denied";
+    const version = sessionVersion;
 
-    refreshPromise = (async () => {
+    const pending = (async (): Promise<RefreshResult> => {
       try {
         const resp = await fetchFn(`${baseUrl}/auth/refresh`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ refresh_token: refreshToken }),
         });
-        if (!resp.ok) return false;
+        if (!resp.ok) {
+          void resp.body?.cancel().catch(() => undefined);
+          return [400, 401, 403, 422].includes(resp.status) ? "denied" : "retry";
+        }
         const data = (await resp.json()) as {
           access_token: string;
           refresh_token: string;
         };
+        if (version !== sessionVersion || store.getRefreshToken() !== refreshToken) return "superseded";
+        if (!data.access_token || !data.refresh_token) return "retry";
         store.setTokens(data.access_token, data.refresh_token);
-        return true;
+        return "refreshed";
       } catch {
-        return false;
-      } finally {
-        refreshPromise = null;
+        return "retry";
       }
     })();
 
-    return refreshPromise;
+    refreshPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (refreshPromise === pending) refreshPromise = null;
+    }
   }
 
+  /** 单个请求取消时结束等待，继续让其他请求共享正在执行的刷新。 */
+  async function waitForRefresh(signal?: AbortSignal | null): Promise<RefreshResult> {
+    if (!signal) return tryRefresh();
+    signal.throwIfAborted();
+    return new Promise<RefreshResult>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      void tryRefresh()
+        .then(resolve, reject)
+        .finally(() => signal.removeEventListener("abort", abort));
+    });
+  }
+
+  /** 统一注入当前会话的鉴权信息，每个请求最多重试一次 401。 */
   async function requestRaw(
     path: string,
     init: RequestInit = {},
     allowRetry = true
   ): Promise<Response> {
+    init.signal?.throwIfAborted();
+    const requestSessionVersion = sessionVersion;
     const headers = new Headers(init.headers);
     const token = store.getAccessToken();
     if (token && !headers.has("Authorization")) {
@@ -435,21 +483,46 @@ export function createApiClient(options?: {
       headers,
     });
 
-    if (resp.status === 401 && allowRetry && path !== "/auth/token") {
-      const refreshed = await tryRefresh();
-      if (refreshed) {
+    if (
+      resp.status === 401 && allowRetry && path !== "/auth/token" &&
+      requestSessionVersion === sessionVersion
+    ) {
+      const refreshToken = store.getRefreshToken();
+      let result: RefreshResult;
+      try {
+        result = await waitForRefresh(init.signal);
+        init.signal?.throwIfAborted();
+      } catch (error) {
+        void resp.body?.cancel().catch(() => undefined);
+        throw error;
+      }
+      if (result === "refreshed" && requestSessionVersion === sessionVersion) {
+        void resp.body?.cancel().catch(() => undefined);
         const retryHeaders = new Headers(init.headers);
         retryHeaders.delete("Authorization");
         return requestRaw(path, { ...init, headers: retryHeaders }, false);
       }
-      store.clear();
-      if (options?.onAuthExpired) {
-        options.onAuthExpired();
-      } else if (
-        typeof window !== "undefined" &&
-        !window.location.pathname.startsWith("/login")
+      if (
+        result === "retry" && requestSessionVersion === sessionVersion &&
+        store.getRefreshToken() === refreshToken
       ) {
-        window.location.href = "/login";
+        void resp.body?.cancel().catch(() => undefined);
+        throw new ApiClientError("会话刷新暂时不可用", 503, "auth_refresh_unavailable");
+      }
+      if (
+        result === "denied" && requestSessionVersion === sessionVersion &&
+        store.getRefreshToken() === refreshToken
+      ) {
+        invalidatePendingRefresh();
+        store.clear();
+        if (options?.onAuthExpired) {
+          options.onAuthExpired();
+        } else if (
+          typeof window !== "undefined" &&
+          !window.location.pathname.startsWith("/login")
+        ) {
+          window.location.href = "/login";
+        }
       }
     }
 
@@ -467,6 +540,7 @@ export function createApiClient(options?: {
       } catch {
         // 忽略非 JSON 错误体解析异常
       }
+      init.signal?.throwIfAborted();
       throw new ApiClientError(message, resp.status, code);
     }
 
@@ -493,6 +567,7 @@ export function createApiClient(options?: {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: form.toString(),
       });
+      invalidatePendingRefresh();
       store.setTokens(tokens.access_token, tokens.refresh_token);
       const me = await requestJson<UserProfile>("/auth/me");
       if (me.workspaces.length > 0 && !store.getWorkspaceId()) {
@@ -502,6 +577,7 @@ export function createApiClient(options?: {
     },
 
     logout(): void {
+      invalidatePendingRefresh();
       store.clear();
     },
 
@@ -511,6 +587,26 @@ export function createApiClient(options?: {
 
     listAccounts(): Promise<EmailAccountItem[]> {
       return requestJson<EmailAccountItem[]>("/accounts");
+    },
+
+    /** 部分更新邮箱账号，别名和色标传 null 可清除原值。 */
+    updateAccount(
+      accountId: string,
+      payload: {
+        display_name?: string | null;
+        color_tag?: AccountColorTag | null;
+        ai_enabled?: boolean;
+        is_default_sender?: boolean;
+      }
+    ): Promise<EmailAccountItem> {
+      return requestJson<EmailAccountItem>(
+        `/accounts/${encodeURIComponent(accountId)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
     },
 
     bindImapAccount(payload: {
@@ -546,14 +642,41 @@ export function createApiClient(options?: {
       );
     },
 
+    /** 触发当前工作区的全量账号同步，返回已启动任务和跳过原因。 */
+    triggerAllSync(): Promise<{
+      triggered: SyncRunItem[];
+      skipped: { account_id: string; reason: string }[];
+    }> {
+      return requestJson("/sync/trigger-all", { method: "POST" });
+    },
+
+    /** 以当前会话订阅事件，取消或鉴权被拒绝时结束订阅。 */
+    subscribeWorkspaceEvents(options: WorkspaceEventSubscriptionOptions): Promise<void> {
+      return subscribeToWorkspaceEventStream(async (signal) => {
+        try {
+          return await requestRaw("/events/stream", {
+            headers: { Accept: "text/event-stream" },
+            signal,
+          });
+        } catch (error) {
+          if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)) {
+            return null;
+          }
+          throw error;
+        }
+      }, options);
+    },
+
     getSyncRun(runId: string): Promise<SyncRunItem> {
       return requestJson<SyncRunItem>(`/sync/runs/${runId}`);
     },
 
-    getMailStats(): Promise<MailStats> {
-      return requestJson<MailStats>("/mail/stats");
+    /** 获取当前工作区的邮件统计，可随页面刷新一起取消。 */
+    getMailStats(signal?: AbortSignal): Promise<MailStats> {
+      return requestJson<MailStats>("/mail/stats", { signal });
     },
 
+    /** 分页读取邮件列表，筛选条件变化时可取消旧请求。 */
     listMessages(params: {
       accountId?: string;
       isRead?: boolean;
@@ -571,6 +694,7 @@ export function createApiClient(options?: {
       sortBy?: MailSortBy;
       page?: number;
       pageSize?: number;
+      signal?: AbortSignal;
     }): Promise<MailMessagePage> {
       const qs = new URLSearchParams();
       if (params.accountId) qs.set("account_id", params.accountId);
@@ -596,7 +720,9 @@ export function createApiClient(options?: {
         qs.set("sort_by", params.sortBy);
       qs.set("page", String(params.page ?? 1));
       qs.set("page_size", String(params.pageSize ?? 20));
-      return requestJson<MailMessagePage>(`/mail/messages?${qs.toString()}`);
+      return requestJson<MailMessagePage>(`/mail/messages?${qs.toString()}`, {
+        signal: params.signal,
+      });
     },
 
     batchMailAction(payload: {
@@ -610,8 +736,9 @@ export function createApiClient(options?: {
       });
     },
 
-    getMessageDetail(messageId: string): Promise<MailMessageDetail> {
-      return requestJson<MailMessageDetail>(`/mail/messages/${messageId}`);
+    /** 读取邮件详情，可在切换邮件或离开页面时取消。 */
+    getMessageDetail(messageId: string, signal?: AbortSignal): Promise<MailMessageDetail> {
+      return requestJson<MailMessageDetail>(`/mail/messages/${messageId}`, { signal });
     },
 
     updateMessageFlags(
