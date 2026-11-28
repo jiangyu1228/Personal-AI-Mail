@@ -66,7 +66,7 @@ def test_stream_requires_bearer_and_workspace_membership(stream_auth) -> None:
         assert forbidden.json()["error"]["code"] == "workspace_access_denied"
 
 
-@pytest.mark.parametrize("termination", ["disconnect", "expiry", "revoke"])
+@pytest.mark.parametrize("termination", ["disconnect", "expiry", "revoke", "password_changed"])
 def test_stream_releases_connection_before_first_frame_and_cleans_up(
     stream_auth, monkeypatch, termination
 ):
@@ -127,6 +127,11 @@ def test_stream_releases_connection_before_first_frame_and_cleans_up(
             if termination != "disconnect":
                 if termination == "expiry":
                     clock[0] += 86_400
+                elif termination == "password_changed":
+                    from sqlalchemy import update
+
+                    with sessionmaker(engine).begin() as db:
+                        db.execute(update(User).values(token_version=User.token_version + 1))
                 else:
                     with sessionmaker(engine).begin() as db:
                         db.execute(delete(WorkspaceMember).where(WorkspaceMember.workspace_id == own_id))
@@ -281,4 +286,38 @@ def test_scheduler_dispatches_accounts_independently_and_records_worker_failure(
         manager.shutdown()
         if workers is not None:
             workers.shutdown(wait=True)
+        engine.dispose()
+
+
+def test_scheduler_dispatch_failure_marks_sync_run_failed(tmp_path, monkeypatch) -> None:
+    """定时轮询创建 SyncRun 后若线程池提交失败，应立即回写 failed 避免任务悬挂。"""
+    engine = create_engine(f"sqlite:///{tmp_path / 'dispatch-fail.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    with factory.begin() as db:
+        workspace = Workspace(name="派发失败测试", slug="dispatch-fail")
+        db.add(workspace)
+        db.flush()
+        db.add(
+            EmailAccount(
+                workspace_id=workspace.id,
+                email_address="fail@qq.com",
+                connection_status="connected",
+            )
+        )
+
+    manager = scheduler_module.SyncSchedulerManager()
+    monkeypatch.setattr(scheduler_module, "get_settings", lambda: Settings(_env_file=None))
+    monkeypatch.setattr(scheduler_module, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(scheduler_module, "get_storage", lambda: None)
+    monkeypatch.setattr(scheduler_module, "build_default_llm_client", lambda: None)
+    # 故意不调用 manager.start()，使 submit_sync 抛出 RuntimeError
+    try:
+        manager.poll_connected_accounts()
+        with factory() as db:
+            runs = list(db.scalars(select(SyncRun)))
+            assert len(runs) == 1
+            assert runs[0].status == "failed"
+            assert runs[0].error_code == "sync_worker_failed"
+    finally:
         engine.dispose()

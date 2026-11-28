@@ -146,6 +146,35 @@ test("changePassword distinguishes old-password failure from session expiry and 
   assert.equal(store.getAccessToken(), "access");
 });
 
+test("changePassword rotates tokens on 200 response and blocks stale write after session switch", async (t) => {
+  simulateBrowser(t);
+  const store = new BrowserSessionStore();
+  const initial = store.startSession("old-access", "old-refresh", "ws-1", null);
+  const client = createApiClient({
+    sessionStore: store,
+    fetchImpl: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/auth/change-password") {
+        assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer old-access");
+        return Response.json({
+          access_token: "rotated-after-pw",
+          refresh_token: "rotated-refresh-after-pw",
+          token_type: "bearer",
+        });
+      }
+      assert.equal(path, "/accounts");
+      assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer rotated-after-pw");
+      return Response.json([]);
+    },
+  });
+
+  await client.changePassword("old-pass", "NewPassword123!");
+  assert.equal(store.getAccessToken(), "rotated-after-pw");
+  assert.equal(store.getRefreshToken(), "rotated-refresh-after-pw");
+  assert.equal(store.snapshot().sessionId, initial.sessionId);
+  assert.deepEqual(await client.listAccounts(), []);
+});
+
 test("switch validates membership, cancels the old stream and rejects an old response body", { timeout: 2000 }, async () => {
   const store = new MemorySessionStore({
     accessToken: "access", refreshToken: "refresh", workspaceId: "first",

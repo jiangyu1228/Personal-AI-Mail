@@ -253,12 +253,28 @@ def test_trigger_all_skips_active_and_disconnected_accounts_and_enforces_workspa
     headers = {"Authorization": f"Bearer {access_token}"}
 
     async def trigger_and_collect(client: TestClient):
-        """订阅批量同步产生的已提交事件及跨工作区空队列。"""
+        """订阅批量同步产生的已提交事件，触发后非阻塞轮询直至后台任务全部到达终态。"""
         with workspace_event_bus.subscribe(own_id) as own_queue:
             with workspace_event_bus.subscribe(other_id) as other_queue:
                 response = await asyncio.to_thread(
                     client.post, "/sync/trigger-all", headers={**headers, "X-Workspace-Id": str(own_id)}
                 )
+                assert response.status_code == 200
+                triggered_ids = [uuid.UUID(entry["id"]) for entry in response.json()["triggered"]]
+                async with asyncio.timeout(5):
+                    while True:
+                        with factory() as check_db:
+                            statuses = {
+                                run.id: run.status
+                                for run in check_db.scalars(
+                                    select(SyncRun).where(SyncRun.id.in_(triggered_ids))
+                                )
+                            }
+                        if all(status in ("completed", "failed") for status in statuses.values()):
+                            break
+                        await asyncio.sleep(0.02)
+                # 让事件循环消费最后一帧 call_soon_threadsafe 投递
+                await asyncio.sleep(0.02)
                 assert other_queue.empty()
                 return response, [own_queue.get_nowait() for _ in range(own_queue.qsize())]
 
@@ -291,6 +307,96 @@ def test_trigger_all_skips_active_and_disconnected_accounts_and_enforces_workspa
             account_ids["broken"]: "failed",
         }
     engine.dispose()
+
+
+def test_trigger_sync_returns_without_blocking_and_records_dispatch_failure(tmp_path, monkeypatch):
+    """手动/批量触发立即返回不阻塞同客户端后续请求，且派发失败时自动回写失败态。"""
+    from threading import Event
+    import time
+
+    sync_router_module = import_module("app.sync.router")
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'nonblocking-sync.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    storage = LocalDiskStorage(tmp_path / "storage")
+    started = Event()
+    release = Event()
+
+    class BlockingProvider(ControllableProvider):
+        def fetch_messages_peek(self, remote_folder: str, uids: list[int]):
+            started.set()
+            assert release.wait(timeout=5)
+            return super().fetch_messages_peek(remote_folder, uids)
+
+    def test_db() -> Generator[Session, None, None]:
+        with factory() as db:
+            yield db
+
+    with factory.begin() as db:
+        user = User(email="nonblock@example.com", hashed_password="test")
+        ws = Workspace(name="NonBlock", slug="nonblock")
+        db.add_all([user, ws])
+        db.flush()
+        db.add(WorkspaceMember(workspace_id=ws.id, user_id=user.id))
+        acc = EmailAccount(
+            workspace_id=ws.id,
+            email_address="slow@qq.com",
+            connection_status="connected",
+            ai_enabled=False,
+        )
+        db.add(acc)
+        db.flush()
+        ciphertext, key_version = encrypt_secret("abcdefghijkl1234")
+        db.add(AccountCredential(account_id=acc.id, ciphertext=ciphertext, key_version=key_version))
+        ws_id, acc_id = ws.id, acc.id
+        token = create_access_token(str(user.id))
+
+    headers = {"Authorization": f"Bearer {token}", "X-Workspace-Id": str(ws_id)}
+    server = FakeSyncImapServer()
+    monkeypatch.setitem(app.dependency_overrides, get_db, test_db)
+    monkeypatch.setitem(app.dependency_overrides, get_sync_session_factory, lambda: factory)
+    monkeypatch.setitem(app.dependency_overrides, get_storage, lambda: storage)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_provider_builder,
+        lambda: lambda *_args: BlockingProvider(server),
+    )
+
+    try:
+        with TestClient(app) as client:
+            # 1. 触发慢同步应立即返回（绝不等待 release），且同客户端可立即轮询状态
+            resp = client.post("/sync/trigger-all", headers=headers)
+            assert resp.status_code == 200
+            run_id = resp.json()["triggered"][0]["id"]
+            assert started.wait(timeout=3)
+            poll_resp = client.get(f"/sync/runs/{run_id}", headers=headers)
+            assert poll_resp.status_code == 200
+            assert poll_resp.json()["status"] in ("pending", "running")
+
+            release.set()
+            st = ""
+            for _ in range(100):
+                st = client.get(f"/sync/runs/{run_id}", headers=headers).json()["status"]
+                if st == "completed":
+                    break
+                time.sleep(0.02)
+            assert st == "completed"
+
+            # 2. 模拟线程池派发异常，应立即把新建的 SyncRun 回写为 failed，不留 pending
+            def broken_submit(*_args, **_kwargs):
+                raise RuntimeError("模拟停机窗口线程池不可用")
+
+            monkeypatch.setattr(sync_router_module.sync_scheduler, "submit_sync", broken_submit)
+            resp2 = client.post(f"/sync/accounts/{acc_id}/trigger?background=true", headers=headers)
+            assert resp2.status_code == 200
+            failed_run_id = resp2.json()["id"]
+            failed_run = client.get(f"/sync/runs/{failed_run_id}", headers=headers).json()
+            assert failed_run["status"] == "failed"
+            assert failed_run["error_code"] == "sync_worker_failed"
+    finally:
+        release.set()
+        engine.dispose()
 
 
 @pytest.mark.parametrize("fail_to_record_first_error", [False, True])
@@ -387,10 +493,16 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(
             assert run1_resp.status_code == 200
             run1 = run1_resp.json()
             if fail_to_record_first_error:
+                import time
+
                 assert run1["status"] == "pending"
-                run1_resp = client.get(f"/sync/runs/{run1['id']}", headers=h1)
-                assert run1_resp.status_code == 200
-                run1 = run1_resp.json()
+                for _ in range(150):
+                    run1_resp = client.get(f"/sync/runs/{run1['id']}", headers=h1)
+                    assert run1_resp.status_code == 200
+                    run1 = run1_resp.json()
+                    if run1["status"] == "failed" and receipt_failed:
+                        break
+                    time.sleep(0.02)
                 assert receipt_failed
                 assert run1["error_code"] == "sync_worker_failed"
             assert run1["status"] == "failed"

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 
 import { ThemeToggle } from "@/components/theme-toggle";
+import { UserMenu } from "@/components/user-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -194,7 +195,10 @@ export default function AIRulesSettingsPage() {
               </p>
             </div>
           </div>
-          <ThemeToggle showLabel />
+          <div className="flex items-center gap-2">
+            <ThemeToggle showLabel />
+            <UserMenu />
+          </div>
         </header>
 
         <main className="space-y-5">

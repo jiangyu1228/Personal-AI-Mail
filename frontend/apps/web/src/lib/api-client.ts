@@ -659,13 +659,29 @@ export function createApiClient(options?: {
       }
     },
 
-    /** 使用当前身份提交改密请求。 */
+    /** 使用当前身份提交改密请求，并在服务端返回新令牌对时安全轮换当前会话令牌。 */
     async changePassword(oldPassword: string, newPassword: string): Promise<void> {
-      await requestRaw("/auth/change-password", {
+      const scope = captureScope();
+      const resp = await requestRaw("/auth/change-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
-      });
+      }, scope);
+      if (resp.status === 204) return;
+      let data: Partial<TokenPair> | null = null;
+      try {
+        data = (await resp.json()) as Partial<TokenPair>;
+      } catch {
+        return;
+      }
+      const current = requireScope(scope);
+      if (data?.access_token && data?.refresh_token) {
+        if (browserStore && current.sessionId) {
+          browserStore.rotateTokens(current.sessionId, data.access_token, data.refresh_token);
+        } else {
+          store.setTokens(data.access_token, data.refresh_token);
+        }
+      }
     },
 
     /** 服务端确认成员权限后再持久化选择，拒绝时保留当前工作区。 */

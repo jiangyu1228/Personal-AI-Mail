@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 
 import { ThemeToggle } from "@/components/theme-toggle";
+import { UserMenu } from "@/components/user-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -333,7 +334,10 @@ export default function AccountsPage() {
             </p>
           </div>
         </div>
-        <ThemeToggle showLabel />
+        <div className="flex items-center gap-2">
+          <ThemeToggle showLabel />
+          <UserMenu />
+        </div>
       </div>
 
       <div className="glass-alert-warn flex items-start gap-3 rounded-2xl p-4 text-xs backdrop-blur-md">
@@ -500,7 +504,7 @@ export default function AccountsPage() {
                       <div className="flex flex-wrap items-center gap-1.5">
                         {acc.color_tag && (
                           <Badge className={getAccountColorClasses(acc.color_tag)}>
-                            {ACCOUNT_COLOR_LABELS[acc.color_tag]}
+                            {ACCOUNT_COLOR_LABELS[acc.color_tag] ?? acc.color_tag}
                           </Badge>
                         )}
                         {acc.is_default_sender && (

@@ -26,7 +26,7 @@ from app.auth.service import (
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import AuthenticationError, PermissionDeniedError, RedactedValidationRoute
-from app.core.security import decode_token, verify_password
+from app.core.security import decode_token, extract_token_version, verify_password
 from app.models.identity import User, Workspace, WorkspaceMember
 
 router = APIRouter(prefix="/auth", tags=["auth"], route_class=RedactedValidationRoute)
@@ -58,14 +58,14 @@ def register_user(
     return register_personal_user(db, body)
 
 
-@router.post("/change-password", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/change-password", response_model=TokenResponse)
 def change_password(
     body: ChangePasswordRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
-) -> None:
-    """修改登录用户的密码，身份取自 JWT。"""
-    change_user_password(
+) -> TokenResponse:
+    """修改登录用户的密码并递增令牌版本号，吊销全部旧令牌并返回当前会话的新令牌对。"""
+    return change_user_password(
         db, current_user, body.old_password.get_secret_value(), body.new_password.get_secret_value()
     )
 
@@ -94,7 +94,8 @@ def refresh_access_token(
     try:
         payload = decode_token(body.refresh_token, expected_type="refresh")
         sub = payload.get("sub")
-        if not sub:
+        token_ver = extract_token_version(payload)
+        if not sub or token_ver is None:
             raise AuthenticationError("无效的刷新令牌", code="invalid_refresh_token")
         user_id = uuid.UUID(sub)
     except (jwt.InvalidTokenError, ValueError) as exc:
@@ -103,8 +104,8 @@ def refresh_access_token(
         ) from exc
 
     user = db.get(User, user_id)
-    if user is None or not user.is_active:
-        raise AuthenticationError("用户不存在或已停用", code="invalid_refresh_token")
+    if user is None or not user.is_active or user.token_version != token_ver:
+        raise AuthenticationError("用户不存在、已停用或刷新令牌已失效", code="invalid_refresh_token")
 
     return issue_tokens(user)
 
