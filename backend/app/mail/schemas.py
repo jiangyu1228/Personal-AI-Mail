@@ -4,6 +4,8 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.accounts.schemas import AccountColorTag
+
 MailSearchScope = Literal["all", "subject", "sender", "body", "ai"]
 MailSortBy = Literal["received_at_desc", "received_at_asc"]
 BatchMailActionType = Literal[
@@ -36,6 +38,10 @@ class MailMessageListItemOut(BaseModel):
 
     id: uuid.UUID
     account_id: uuid.UUID
+    account_email: str | None = None
+    account_display_name: str | None = None
+    account_color_tag: AccountColorTag | None = None
+    account_provider: str | None = None
     folder_id: uuid.UUID | None = None
     thread_id: uuid.UUID | None = None
     subject: str

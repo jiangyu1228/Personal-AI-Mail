@@ -180,7 +180,7 @@ def test_qq_imap_login_failure_redacts_auth_code_and_closes() -> None:
     assert created_clients[0].logged_out is True
 
 
-def test_qq_imap_folders_search_and_peek_fetch() -> None:
+def test_qq_imap_folders_search_and_peek_fetch(monkeypatch) -> None:
     created_clients: list[FakeIMAPClient] = []
 
     def client_factory(**kwargs) -> FakeIMAPClient:
@@ -203,6 +203,14 @@ def test_qq_imap_folders_search_and_peek_fetch() -> None:
         status = provider.get_folder_status("INBOX")
         assert status.uid_validity == 1700000001
         assert status.uid_next == 106
+        assert status.uid_next_known
+
+        monkeypatch.setattr(
+            created_clients[0], "folder_status", lambda *_args: {b"UIDVALIDITY": 1700000001}
+        )
+        fallback_status = provider.get_folder_status("INBOX")
+        assert fallback_status.uid_next == 1
+        assert not fallback_status.uid_next_known
 
         cutoff = date(2026, 8, 26)
         uids = provider.search_uids_since("INBOX", cutoff)

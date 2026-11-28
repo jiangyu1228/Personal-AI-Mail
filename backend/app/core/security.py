@@ -7,6 +7,8 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from app.core.config import get_settings
 
+BCRYPT_MAX_PASSWORD_BYTES = 72
+
 
 def hash_password(password: str) -> str:
     """Hash a plaintext password using bcrypt."""
@@ -15,19 +17,24 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a plaintext password against a bcrypt hash."""
-    return bcrypt.checkpw(
-        plain_password.encode("utf-8"),
-        hashed_password.encode("utf-8"),
-    )
+    """校验密码哈希，将 bcrypt 无法处理的输入视为校验失败。"""
+    try:
+        return bcrypt.checkpw(
+            plain_password.encode("utf-8"),
+            hashed_password.encode("utf-8"),
+        )
+    except ValueError:
+        return False
 
 
 def create_access_token(
     subject: str,
     extra_claims: dict[str, Any] | None = None,
     expires_delta: timedelta | None = None,
+    *,
+    token_version: int = 1,
 ) -> str:
-    """Create a signed JWT access token."""
+    """签发带令牌版本号的 JWT Access Token。"""
     settings = get_settings()
     now = datetime.now(UTC)
     expire = now + (
@@ -36,6 +43,7 @@ def create_access_token(
     payload: dict[str, Any] = {
         "sub": subject,
         "type": "access",
+        "ver": token_version,
         "iat": now,
         "exp": expire,
     }
@@ -47,8 +55,10 @@ def create_access_token(
 def create_refresh_token(
     subject: str,
     expires_delta: timedelta | None = None,
+    *,
+    token_version: int = 1,
 ) -> str:
-    """Create a signed JWT refresh token."""
+    """签发带令牌版本号的 JWT Refresh Token。"""
     settings = get_settings()
     now = datetime.now(UTC)
     expire = now + (
@@ -57,10 +67,21 @@ def create_refresh_token(
     payload: dict[str, Any] = {
         "sub": subject,
         "type": "refresh",
+        "ver": token_version,
         "iat": now,
         "exp": expire,
     }
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+def extract_token_version(payload: dict[str, Any]) -> int | None:
+    """提取 JWT 令牌版本号；升级前未携带 ver 的历史令牌按版本 1 兼容，改密后即失效。"""
+    raw = payload.get("ver")
+    if raw is None:
+        return 1
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return None
+    return raw
 
 
 def decode_token(token: str, expected_type: str | None = None) -> dict[str, Any]:

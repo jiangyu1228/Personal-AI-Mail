@@ -23,6 +23,7 @@ import {
 } from "@/components/mail/compose-and-confirm";
 import { DeleteApprovalConfirmModal } from "@/components/mail/delete-approval-modal";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { UserMenu } from "@/components/user-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -249,7 +250,7 @@ export default function ApprovalsAuditPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <ThemeToggle />
             <Button
               variant="outline"
@@ -272,6 +273,7 @@ export default function ApprovalsAuditPage() {
               <PenSquare className="h-3.5 w-3.5" />
               写新邮件
             </Button>
+            <UserMenu />
           </div>
         </header>
 

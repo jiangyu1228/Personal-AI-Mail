@@ -13,8 +13,8 @@
 | **M2** | 云端 AI 自动整理与敏感拦截（拦截规则、OpenAI 兼容接口结构化输出、自动流水线、Web AI 视图） | **已完成** | 2026-11-26 |
 | **M3** | SMTP 发信与人工审批闭环（AI 拟稿、审批状态机幂等、QQ SMTP 执行、发送前二次确认弹窗） | **已完成** | 2026-11-26 |
 | **M4** | 二阶段：高效查询、批量管理与永久删除审批闭环（`pg_trgm` 检索、回收站、墓碑防复活、`delete_mail` 审批） | **已完成** | 2026-11-27 |
-| **M5** | 二阶段：多账户统一体验、准实时收信（1 分钟轮询 + SSE）与多用户登录扩展（多邮箱聚合、别名色标、全部同步、实时推送） | **待开发（设计已就绪）** | - |
-| **M6** | 二阶段：Gmail 接入与多服务商协议层演进（协议基类抽象、Gmail IMAP/SMTP 优先落地、OAuth2 + Gmail API 预留） | **待开发（设计已就绪）** | - |
+| **M5** | 二阶段：多账户统一体验与准实时收信（多邮箱聚合、别名色标、全部同步、1 分钟轮询 + SSE、多用户工作区与改密令牌吊销） | **已完成** | 2026-11-28 |
+| **M6** | 二阶段：Gmail 接入与多服务商协议层演进（协议基类抽象、Gmail IMAP/SMTP 优先落地、OAuth2 + Gmail API 预留） | **已完成** | 2026-11-28 |
 
 ---
 
@@ -58,20 +58,26 @@
 - [x] 前端新增列表多选工具栏、回收站视图、高级筛选条、`Ctrl+K` 快捷检索、搜索词高亮与永久删除二次确认弹窗
 
 ### M5：二阶段——多账户统一体验、准实时收信与多用户登录扩展
-- [ ] 新增 Alembic 迁移 `0005`（`email_accounts` 别名 `display_name`、色标 `color_tag` 与 `is_default_sender`；注：`0003_ai_rule_init_flag` 与 `0004_storage_cleanup_queue` 已用于 M0–M4 审计整改）
-- [ ] 实现 `PATCH /accounts/{account_id}`、`POST /sync/trigger-all` 与列表项账号展示信息兼容扩展
-- [ ] 前端升级多账号聚合收件箱（侧边栏账号分组与未读计数、列表色标徽章、写信/回复智能选号、一键全部同步）
-- [ ] 实现准实时收信方案 1：默认 1 分钟增量轮询、`WorkspaceEventBus` + `GET /events/stream`（无 DB 连接占用 + 25s 心跳）、前端 `fetch` SSE 自动静默刷新、断线退避重连与标签页切回兜底刷新
-- [ ] （可选扩展）实现 `GET /auth/capabilities`、`POST /auth/register`（受 `AUTH_ALLOW_SELF_REGISTER` 控制）、`POST /auth/change-password`、CLI `create-user` 与前端工作区切换
+- [x] 新增 Alembic 迁移 `0005_multi_account_metadata`，为 `email_accounts` 增加别名、色标与默认发件标记，并约束每工作区最多一个默认发件账号。`0003` 和 `0004` 已用于 M0–M4 审计整改，M5 迁移接续 `0004_storage_cleanup_queue`。
+- [x] 新增 `PATCH /accounts/{account_id}` 和 `POST /sync/trigger-all`。账号与邮件列表追加展示字段，保留原有单账号同步、查询参数和发信审批契约。
+- [x] 升级聚合收件箱，提供账号分组与未读计数、邮件色标、一键全部同步，以及优先当前账号或默认账号的写信选号和优先原账号的回复选号。
+- [x] 默认每分钟增量轮询（秒级覆盖下限 30 秒），缺失 `UIDNEXT` 时回退为增量搜索。`WorkspaceEventBus` 按工作区发布提交后的通知，`GET /events/stream` 鉴权后释放连接、维持 25 秒心跳，在转发事件前用短会话复核成员权限。前端使用 `fetch` 读取事件流，静默刷新、读空闲超时后退避重连，并在标签页切回时兜底刷新。
+- [x] M5.2 新增 `GET /auth/capabilities`、`POST /auth/register`、`POST /auth/change-password` 和管理员 CLI `create-user`。自注册默认关闭，开启后注册会原子创建用户、专属工作区、owner 成员关系与默认 AI 拦截规则。顶栏与全部业务子页面支持按成员权限切换工作区、修改密码和退出。
+- [x] 完成 M5 代码审查全量整改：新增迁移 `0006_user_token_version`（改密原子递增 `token_version` 立即失效旧 Access/Refresh Token 与旧 SSE 连接，并返回新令牌对供当前会话无缝轮换）；手动/批量同步改为非阻塞直接提交专用线程池并补齐派发失败回写 `failed`；兼容历史混合大小写邮箱登录与歧义防护；补齐 `/accounts`、`/approvals`、`/settings/ai-rules` 顶栏 `UserMenu`；首页消费 `sync.status`、避免首屏 SSE 首次 `onOpen` 冗余刷新并消费清除 `aiRefreshTarget`；修复 `init_owner` 补建工作区 `slug` 去重与测试 `.env` 隔离。
 
 ### M6：二阶段——Gmail 接入与多服务商协议层演进
-- [ ] 抽象 `GenericImapProvider` / `GenericSmtpProvider` 与 `CredentialEnvelope`，新增 Alembic 迁移 `0006`（`credential_format`、`token_expires_at`、`sync_states.remote_cursor`；注：`0003_ai_rule_init_flag` 与 `0004_storage_cleanup_queue` 已用于 M0–M4 审计整改）
-- [ ] M6.1：实现 `GmailImapProvider` / `GmailSmtpProvider`，兼容扩展 `POST /accounts/imap` 支持 `imap_gmail` 与 `[Gmail]/All Mail` 防重规则，前端支持分服务商引导绑定
-- [ ] M6.2（按需演进）：实现 Google OAuth 2.0 PKCE/state 回调、加密令牌自动刷新、`OUTBOUND_HTTP_PROXY` 代理支持、`GmailApiProvider` / `GmailApiSender` 与 `reauth_required` 状态提示
+- [x] 抽象 `GenericImapProvider` / `GenericSmtpProvider` 与 `CredentialEnvelope`，新增 Alembic 迁移 `0007_gmail_provider_creds`（`credential_format`、`token_expires_at`、`sync_states.remote_cursor`；注：`0003`–`0006` 已用于 M0–M4 审计整改与 M5 交付）
+- [x] M6.1：实现 `GmailImapProvider` / `GmailSmtpProvider`（465 SSL + 587 STARTTLS 安全升级），兼容扩展 `POST /accounts/imap` 支持 `imap_gmail`、`\Noselect` 跳过与 `[Gmail]/All Mail` 防重规则，前端支持 QQ/Gmail 分服务商引导绑定与标识展示
+- [x] M6.2（按需演进）：实现 Google OAuth 2.0 PKCE/state 回调、加密令牌自动刷新、`OUTBOUND_HTTP_PROXY` 代理支持、`GmailApiProvider` / `GmailApiSender` 与 `reauth_required` 状态提示
 
 ---
 
 ## 更新记录
+- **2026-11-28**：完成 **M6.2 Google OAuth 2.0 + Gmail REST API 与出站代理支持**（M6 里程碑全量达成）。后端新增 `providers/gmail_oauth.py`（RFC 7636 PKCE S256、基于 Redis `SET EX` + `GETDEL` 的一次性防重放 `OAuthStateStore`、`OUTBOUND_HTTP_PROXY` 代理支持、按 `account_id` 细粒度锁的无事务令牌自动刷新及遇 `invalid_grant` 自动降级 `reauth_required`）与 `providers/gmail_api.py`（`GmailApiProvider` 支持 `format=raw` 拉信、`users.history.list` `historyId` 增量与 HTTP 404 时间窗口降级对账、`messages.trash` 远端移入垃圾箱；`GmailApiSender` 复用 `build_mime_email` 防头注入并发信）；新增 `GET /accounts/capabilities`、`GET /accounts/gmail/oauth/authorize`、`GET /accounts/gmail/oauth/callback`（重定向 URL 零 Token/密钥暴露，重授权时自动保留既有 `refresh_token` 并修复 SQLite/UTC `initial_cutoff_at` 比较）；同步与审批引擎无缝扩展支持 `gmail_oauth`（含墓碑防复活、`send_mail` / `delete_mail` 审批闭环与 `gmail_reauth_required` 跳过拦截）；前端 `/accounts` 升级支持 Gmail OAuth 2.0 授权引导、回调状态提示与 `reauth_required` 一键重新授权，首页侧边栏同步展示「需重授权」提醒。实测验证：后端 `pytest -v` 148/148 通过、`alembic upgrade head --sql` 通过、`docker compose config --quiet` 通过、前端 `npm.cmd test` 57/57、`npm.cmd run typecheck`、`npm.cmd run build` 均通过。未运行项：真实 PostgreSQL 17 / Redis 7 在线联调、外网真实 Google Cloud OAuth 2.0 / Gmail REST API（含代理）实测及浏览器手工 E2E 验收。二阶段 M4–M6 全部里程碑已达成。
+- **2026-11-28**：完成 **M6 协议层演进与 M6.1 Gmail IMAP/SMTP 接入**。抽取 `GenericImapProvider`（保留 `BODY.PEEK[]`、`MOVE`/`UIDPLUS` 前置探测与不完整/缺失 UID 区分）、`GenericSmtpProvider`（支持 465 SSL 与 587 STARTTLS，均强制 TLS 证书链与主机名校验）与零回显 `CredentialEnvelope`（兼容 `raw_secret` 与 `oauth2_json`）；新增 Alembic 迁移 `0007_gmail_provider_creds`（为 `account_credentials` 追加 `credential_format`、`token_expires_at`，为 `sync_states` 追加 `remote_cursor`）；实现 `GmailImapProvider` / `GmailSmtpProvider` 并扩展服务商工厂与 `POST /accounts/imap`（默认 `"imap_qq"` 100% 向后兼容，`imap_gmail` 校验 16 位去空格应用专用密码、拦截同邮箱跨服务商误覆写、跳过 `\Noselect` 容器且仅对 `INBOX` 开启默认同步，防 `[Gmail]/All Mail` 重复拉信与重复 AI 消耗）；前端 `/accounts` 升级为 QQ/Gmail 分服务商引导绑定与服务商徽章展示并适配首页文案。实测验证：后端 `pytest -v` 144/144 通过、`alembic upgrade head --sql`（`0001 -> 0007_gmail_provider_creds`）通过、`docker compose config --quiet` 通过、前端 `npm.cmd test` 55/55、`npm.cmd run typecheck`、`npm.cmd run build` 均通过。未运行项：真实 PostgreSQL 17 在线迁移联调、外网真实 Gmail IMAP/SMTP 与云端 LLM 实测及浏览器手工交互验收。下一步按需推进 M6.2（Google OAuth 2.0 + Gmail REST API + 出站代理）。
+- **2026-11-28** 完成 M5 代码审查全量整改（9 项：1 项 P1 + 3 项 P2 + 5 项 P3/测试隔离）。核心加固包括：手动与批量后台同步取消 `BackgroundTasks` 长等待改为非阻塞提交专用线程池并兜底派发失败回写 `failed`，消除 HTTP/1.1 Keep-Alive 队头阻塞；新增 Alembic 迁移 `0006_user_token_version` 实现改密后原子吊销全部旧 Access/Refresh Token 与旧 SSE 长连接，并由 `POST /auth/change-password` 返回新令牌对供前端无缝轮换（前端同时兼容 `204`）；修复历史混合大小写邮箱小写登录与多条冲突歧义防护；在 `/accounts`、`/approvals`、`/settings/ai-rules` 顶栏统一接入含当前工作区标识的 `UserMenu`；首页消费 `sync.status` 事件、消除首次 `onOpen` 冗余请求与 `aiRefreshTarget` 重复拉取；补齐未知色标展示兜底、CLI `init_owner` 补建工作区 `slug` 去重及 `backend/tests/conftest.py` 调度开关隔离。实测验证：后端 `pytest -v` 137/137（`backend/` 与仓库根目录双向均通过）、`alembic upgrade head --sql`（`0001 -> 0006`）、`docker compose config --quiet`、前端 `npm test` 53/53、`npm run typecheck`、`npm run build` 均通过。未运行项：真实 PostgreSQL 17/Redis 7 在线联调、外网 QQ IMAP/SMTP/云端 LLM 实测及浏览器实机多标签交互复测。下一步为 M6.1 Gmail 接入（迁移编号顺延为 `0007`）。
+- **2026-11-28** 完成 [M5.2 多用户注册与工作区切换](./engineering-design-phase2-v0.3.md#2-m52-多系统用户登录与工作区切换兼容扩展)。复用既有身份表和工作区鉴权，保留历史账号登录。独立审查后修复跨标签页令牌串用、签发失败时的注册回滚、注册成功后自动登录失败提示、旧工作区的附件与延迟通知、管理员建号邮箱冲突和旧版会话存储兼容。后端 `pytest -v` 131 项、前端 `npm test` 52 项通过，`npm run typecheck`、`npm run build`、`alembic upgrade head --sql`、`docker compose config --quiet` 通过。一次性 PostgreSQL 17.12 验证在线迁移、关闭自注册时 CLI 建号、并发注册和并发改密。浏览器验证注册开关、新旧密码登录、双标签页切换后清除旧邮件与草稿、选择持久化、移动端暗色菜单及跨标签退出。改密后已签发 JWT 继续遵循现有有效期和刷新规则。生产环境和真实外部服务未联调，下一步为 M6.1 Gmail 接入。
+- **2026-11-28** 完成 M5.1 多账户统一体验与 M5.3 准实时收信及独立审查。统一批量同步与默认发件人设置的加锁顺序，修复撤权后事件转发、缺失 `UIDNEXT` 漏收、同步中断或失败状态写入异常时已提交邮件漏分析、后台同步占用请求线程、令牌刷新竞态与临时失败、流静默和旧列表覆盖星标的问题。后端 `pytest -v` 115 项、前端 `npm test` 41 项通过，`npm run typecheck`、`npm run build`、`alembic upgrade head --sql`、`docker compose config --quiet` 均通过。一次性 PostgreSQL 17.12 验证了既有账号迁移、回滚重升、并发默认发件切换和同步入队，并强制交错验证了批量同步与默认发件设置。浏览器配合模拟 IMAP 和 LLM 验证了双账号同步、账号设置与智能选号、静默刷新、标签页切回及保留阅读和草稿，并用延迟的列表响应复验星标不会回退。真实 QQ IMAP/SMTP、云端 LLM、生产代理及负载尚未验证。事件总线为进程内实现。可选 M5.2 多用户扩展待排期，M6 Gmail 接入待开发。
 - **2026-11-27**：完成 [M0–M4 工程审计报告](./engineering-audit-m0-m4-2026-11-27.md) 全部整改（Task 1–10：1 项 P0 + 7 项 P1 + 3 项 P2 + 7 项复核补充约束，含终审阶段 `StorageCleanupTask` 原子 Outbox 预写与工作区默认规则原子 CAS 加固、`0003_ai_rule_init_flag` 与 `0004_storage_cleanup_queue` 迁移、`SMTP_SSL` 证书校验、`MOVE`/`UIDPLUS` 前置能力探测、崩溃审批单 `needs_reconciliation` 人工核对状态机、前端视图防竞态与邮件列表按页附件聚合优化）。验证结果：后端 `pytest` 83/83 通过、`alembic upgrade head --sql` 通过、`docker compose config --quiet` 通过、前端 `npm test` 15/15、`typecheck` 与 `next build` 通过；独立 PostgreSQL 17.12 在线迁移（`0001 -> 0004`）、冷启动冒烟测试与 20,000 封合成邮件检索基准全部通过（按页附件聚合 0.13–0.26 ms；收件箱列表 18.3 ms、中文 2 字检索 93.1 ms、中文 3 字检索 107.6 ms、多条件组合筛选 71.7 ms、第 250 页深分页 87.7 ms）。未运行项：真实外网 QQ IMAP/SMTP/云端 LLM 联调与手工浏览器 E2E 交互验收。
 - **2026-11-27**：完成 [M0–M4 工程审计报告](./engineering-audit-m0-m4-2026-11-27.md) 二次源码复核并追加 7 项延伸风险与整改边界约束（含 Redis 端口收口、`UIDPLUS` 前置探测、默认规则一次性初始化语义、防拉信死循环、崩溃审批单严禁自动重发、`handleReanalyze` 同类前端闭包竞态等），同步制定分阶段整改计划 [M0–M4 审计整改实施计划](./superpowers/plans/2026-11-27-m0-m4-audit-remediation.md)（Phase A 覆盖 P0+P1 作为 M5 准入门槛，Phase B 覆盖 P2 体验与性能优化）。
 - **2026-11-27**：新增 [M0–M4 工程审计报告](./engineering-audit-m0-m4-2026-11-27.md)，记录 1 项发布阻塞、7 项高优先级问题和 3 项优化。已核对离线迁移 SQL 与相关依赖行为，后续按报告补齐修复与验收。

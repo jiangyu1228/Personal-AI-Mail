@@ -8,6 +8,7 @@
 4. 永久删信写入 mail_deletion_tombstones 墓碑防同步复活，并仅在零引用时安全删除磁盘文件。
 """
 
+from collections.abc import Callable
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -33,7 +34,6 @@ from app.core.exceptions import (
     ExternalServiceError,
     NotFoundError,
 )
-from app.core.security import decrypt_secret
 from app.models.ai_approval import AIAnalysis, Approval
 from app.models.identity import AccountCredential, EmailAccount, utc_now
 from app.models.mail import (
@@ -44,8 +44,14 @@ from app.models.mail import (
     StorageCleanupTask,
 )
 from app.providers.base import OutboundEmailMessage
+from app.providers.credentials import CredentialEnvelope
 from app.providers.factory import MailProviderBuilder, MailSenderBuilder
-from app.providers.smtp_qq import build_mime_email
+from app.providers.gmail_api import GmailApiProvider
+from app.providers.gmail_oauth import (
+    GoogleOAuthClient,
+    ensure_fresh_gmail_oauth_token,
+)
+from app.providers.smtp_base import build_mime_email
 from app.storage.base import StorageBackend
 from app.storage.dependencies import get_workspace_storage_lock
 
@@ -61,6 +67,26 @@ def _make_scoped_idempotency_key(workspace_id: uuid.UUID, raw_key: str) -> str:
 def _compute_payload_fingerprint(canonical: dict[str, Any]) -> str:
     serialized = json.dumps(canonical, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _parse_gmail_remote_key(remote_key: str) -> str | None:
+    """从 `gmail:{message_id}` 解析 Gmail REST API 邮件 ID。"""
+    raw = (remote_key or "").strip()
+    if not raw.startswith("gmail:"):
+        return None
+    gmail_id = raw[len("gmail:") :].strip()
+    return gmail_id or None
+
+
+def _build_gmail_api_provider_for_approval(
+    *,
+    gmail_api_builder: Callable[..., GmailApiProvider] | None,
+    email_address: str,
+    access_token: str,
+) -> GmailApiProvider:
+    if gmail_api_builder is None:
+        return GmailApiProvider(email_address=email_address, access_token=access_token)
+    return gmail_api_builder(email_address, access_token)
 
 
 def _parse_remote_key(remote_key: str) -> tuple[str, int, int] | None:
@@ -748,6 +774,7 @@ def _execute_send_mail_approval(
     approval_id: uuid.UUID,
     payload_snapshot: dict[str, Any],
     sender_builder: MailSenderBuilder,
+    oauth_client: GoogleOAuthClient | None = None,
 ) -> Approval:
     """执行已抢占的 send_mail 审批单（短事务读取凭据并记 remote_io_started -> 无事务 SMTP -> 短事务 CAS 终态）。"""
     with session_factory() as db:
@@ -814,8 +841,14 @@ def _execute_send_mail_approval(
 
         provider_type = account.provider
         sender_email = account.email_address
+        auth_code = ""
         try:
-            auth_code = decrypt_secret(cred.ciphertext)
+            envelope = CredentialEnvelope.from_model(cred)
+            if provider_type == "gmail_oauth":
+                if envelope.credential_format != "oauth2_json" or not envelope.access_token:
+                    raise ValueError("Invalid OAuth2 credential")
+            else:
+                auth_code = envelope.require_raw_secret()
         except ValueError as exc:
             next_now = _next_monotonic_utc(rec.updated_at)
             next_payload = _merge_execution_stage(
@@ -837,7 +870,7 @@ def _execute_send_mail_approval(
             else:
                 db.rollback()
             raise AppError(
-                "邮箱授权凭据解密失败，请重新绑定 QQ 邮箱授权码",
+                "邮箱授权凭据解密失败，请重新绑定邮箱授权码或应用专用密码",
                 code="credential_decrypt_failed",
                 status_code=400,
             ) from exc
@@ -876,7 +909,15 @@ def _execute_send_mail_approval(
     )
 
     try:
-        sender = sender_builder(provider_type, sender_email, auth_code)
+        send_secret = auth_code
+        if provider_type == "gmail_oauth":
+            send_secret, _ = ensure_fresh_gmail_oauth_token(
+                session_factory,
+                workspace_id=workspace_id,
+                account_id=raw_acc_id,
+                oauth_client=oauth_client,
+            )
+        sender = sender_builder(provider_type, sender_email, send_secret)
         with sender:
             receipt = sender.send_message(outbound)
     except AppError as exc:
@@ -976,6 +1017,8 @@ def _execute_delete_mail_approval(
     payload_snapshot: dict[str, Any],
     storage: StorageBackend | None,
     provider_builder: MailProviderBuilder | None,
+    oauth_client: GoogleOAuthClient | None = None,
+    gmail_api_builder: Callable[..., GmailApiProvider] | None = None,
 ) -> Approval:
     """执行已抢占的 delete_mail 审批单：可选远端移入垃圾箱 -> local_cleanup -> 墓碑+删库 -> 零引用删盘。"""
     target_ids = [
@@ -983,12 +1026,13 @@ def _execute_delete_mail_approval(
     ]
     sync_remote_trash = bool(payload_snapshot.get("sync_remote_trash", False))
 
-    # 阶段 1（仅在 sync_remote_trash=True 时）：短事务准备远端凭据与按账号/文件夹/UIDVALIDITY 分组的 UID
+    # 阶段 1（仅在 sync_remote_trash=True 时）：短事务准备远端凭据与按账号分组的 IMAP UID / Gmail ID
     remote_plan: list[
         tuple[uuid.UUID, str, str, str, dict[tuple[str, int], list[int]]]
     ] = []
+    gmail_remote_plan: list[tuple[uuid.UUID, str, list[str]]] = []
     if sync_remote_trash:
-        if provider_builder is None:
+        if provider_builder is None and gmail_api_builder is None:
             _mark_approval_failed(
                 session_factory,
                 workspace_id=workspace_id,
@@ -1031,6 +1075,7 @@ def _execute_delete_mail_approval(
             grouped_uids: dict[uuid.UUID, dict[tuple[str, int], list[int]]] = defaultdict(
                 lambda: defaultdict(list)
             )
+            grouped_gmail_ids: dict[uuid.UUID, list[str]] = defaultdict(list)
             for msg in existing_msgs:
                 parsed_rk = _parse_remote_key(msg.remote_key)
                 if parsed_rk is not None:
@@ -1038,6 +1083,59 @@ def _execute_delete_mail_approval(
                     grouped_uids[msg.account_id][(folder_remote_id, expected_validity)].append(
                         uid
                     )
+                    continue
+                gmail_id = _parse_gmail_remote_key(msg.remote_key)
+                if gmail_id is not None:
+                    grouped_gmail_ids[msg.account_id].append(gmail_id)
+
+            for acc_id, gmail_ids in grouped_gmail_ids.items():
+                account = db.scalar(
+                    select(EmailAccount).where(
+                        EmailAccount.id == acc_id,
+                        EmailAccount.workspace_id == workspace_id,
+                    )
+                )
+                cred = (
+                    db.scalar(
+                        select(AccountCredential).where(
+                            AccountCredential.account_id == account.id
+                        )
+                    )
+                    if account is not None
+                    else None
+                )
+                if (
+                    account is None
+                    or account.connection_status != "connected"
+                    or cred is None
+                ):
+                    next_now = _next_monotonic_utc(rec.updated_at)
+                    next_payload = _merge_execution_stage(
+                        rec.payload,
+                        stage="failed",
+                        extra_payload={"error_code": "account_disconnected"},
+                    )
+                    if _cas_update_approved_approval(
+                        db,
+                        workspace_id=workspace_id,
+                        approval_id=approval_id,
+                        values={
+                            "status": "failed",
+                            "payload": next_payload,
+                            "updated_at": next_now,
+                        },
+                    ):
+                        db.commit()
+                    else:
+                        db.rollback()
+                    raise AppError(
+                        "邮箱账号未连接或授权凭据缺失，无法同步移入远端垃圾箱",
+                        code="account_disconnected",
+                        status_code=400,
+                    )
+                gmail_remote_plan.append(
+                    (account.id, account.email_address, list(dict.fromkeys(gmail_ids)))
+                )
 
             for acc_id, folder_map in grouped_uids.items():
                 account = db.scalar(
@@ -1085,7 +1183,7 @@ def _execute_delete_mail_approval(
                         status_code=400,
                     )
                 try:
-                    auth_code = decrypt_secret(cred.ciphertext)
+                    auth_code = CredentialEnvelope.from_model(cred).require_raw_secret()
                 except ValueError as exc:
                     next_now = _next_monotonic_utc(rec.updated_at)
                     next_payload = _merge_execution_stage(
@@ -1144,9 +1242,94 @@ def _execute_delete_mail_approval(
     # 阶段 2（无长事务）：校验所有权与远端 UIDVALIDITY 并按文件夹分批移入垃圾箱；每批后 CAS 记录进度
     remote_trashed_count = 0
     completed_remote_batches: list[dict[str, Any]] = []
-    if sync_remote_trash and remote_plan and provider_builder is not None:
+    if sync_remote_trash and (
+        (remote_plan and provider_builder is not None) or gmail_remote_plan
+    ):
         try:
-            for _acc_id, prov_type, acc_email, secret, folder_map in remote_plan:
+            for acc_id, acc_email, gmail_ids in gmail_remote_plan:
+                fresh_token, _ = ensure_fresh_gmail_oauth_token(
+                    session_factory,
+                    workspace_id=workspace_id,
+                    account_id=acc_id,
+                    oauth_client=oauth_client,
+                )
+                api_provider = _build_gmail_api_provider_for_approval(
+                    gmail_api_builder=gmail_api_builder,
+                    email_address=acc_email,
+                    access_token=fresh_token,
+                )
+                with api_provider:
+                    with session_factory() as guard_db:
+                        cur_status = guard_db.scalar(
+                            select(Approval.status).where(
+                                Approval.id == approval_id,
+                                Approval.workspace_id == workspace_id,
+                            )
+                        )
+                    if cur_status != "approved":
+                        raise ConflictError(
+                            "审批单已被挂起或人工结案，已中止后续远端与本地删除",
+                            code="approval_state_changed",
+                        )
+                    moved_gmail = 0
+                    for gid in gmail_ids:
+                        if api_provider.trash_message(gid):
+                            moved_gmail += 1
+                    remote_trashed_count += moved_gmail
+                    completed_remote_batches.append(
+                        {
+                            "account_id": str(acc_id),
+                            "folder_remote_id": "INBOX",
+                            "uid_validity": 0,
+                            "uids": [],
+                            "gmail_ids": list(gmail_ids),
+                            "moved_count": moved_gmail,
+                        }
+                    )
+                    with session_factory() as progress_db:
+                        rec_prog = _get_approval_detail_raw(
+                            progress_db,
+                            workspace_id=workspace_id,
+                            approval_id=approval_id,
+                        )
+                        if rec_prog.status != "approved":
+                            progress_db.rollback()
+                            raise ConflictError(
+                                "审批单已被挂起或人工结案，已中止后续远端与本地删除",
+                                code="approval_state_changed",
+                            )
+                        prog_now = _next_monotonic_utc(rec_prog.updated_at)
+                        prog_payload = _merge_execution_stage(
+                            rec_prog.payload,
+                            stage="remote_partial",
+                            extra_execution={
+                                "completed_remote_batches": list(
+                                    completed_remote_batches
+                                )
+                            },
+                            extra_payload={
+                                "remote_trashed_count": remote_trashed_count
+                            },
+                        )
+                        if not _cas_update_approved_approval(
+                            progress_db,
+                            workspace_id=workspace_id,
+                            approval_id=approval_id,
+                            values={
+                                "payload": prog_payload,
+                                "updated_at": prog_now,
+                            },
+                        ):
+                            progress_db.rollback()
+                            raise ConflictError(
+                                "审批单已被挂起或人工结案，已中止后续远端与本地删除",
+                                code="approval_state_changed",
+                            )
+                        progress_db.commit()
+
+            for _acc_id, prov_type, acc_email, secret, folder_map in (
+                remote_plan if provider_builder is not None else []
+            ):
                 provider = provider_builder(prov_type, acc_email, secret)
                 with provider:
                     folder_status_cache: dict[str, int] = {}
@@ -1747,6 +1930,8 @@ def approve_and_execute(
     sender_builder: MailSenderBuilder,
     storage: StorageBackend | None = None,
     provider_builder: MailProviderBuilder | None = None,
+    oauth_client: GoogleOAuthClient | None = None,
+    gmail_api_builder: Callable[..., GmailApiProvider] | None = None,
 ) -> Approval:
     """人工确认并执行审批单：原子 CAS 抢占 -> 按 action_type 派发执行 -> 短事务写回终态。"""
     stalled_in_approved = False
@@ -1845,6 +2030,7 @@ def approve_and_execute(
             approval_id=approval_id,
             payload_snapshot=payload_snapshot,
             sender_builder=sender_builder,
+            oauth_client=oauth_client,
         )
     if action_type == "delete_mail":
         return _execute_delete_mail_approval(
@@ -1854,6 +2040,8 @@ def approve_and_execute(
             payload_snapshot=payload_snapshot,
             storage=storage,
             provider_builder=provider_builder,
+            oauth_client=oauth_client,
+            gmail_api_builder=gmail_api_builder,
         )
 
     _mark_approval_failed(

@@ -1,9 +1,10 @@
 import type { Metadata } from "next";
+import { SessionWatcher } from "@/components/session-watcher";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Personal AI Mail OS",
-  description: "个人智能收件箱与 QQ 邮箱安全整理助手",
+  description: "个人智能收件箱与多邮箱（QQ / Gmail）安全整理助手",
 };
 
 const THEME_INIT_SCRIPT = `
@@ -31,6 +32,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="relative min-h-screen bg-background text-foreground">
+        <SessionWatcher />
         {/* 全局弥散极光环境背景层 */}
         <div
           aria-hidden="true"

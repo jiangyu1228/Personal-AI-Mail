@@ -93,7 +93,7 @@ def list_mail_messages(
     page: int = 1,
     page_size: int = 20,
 ) -> MailMessagePageOut:
-    """分页查询工作区内的邮件列表，严格落实 workspace_id 数据隔离与软删除过滤。"""
+    """分页查询同工作区邮件及其账号展示信息，保留软删除过滤。"""
     safe_page = max(1, page)
     safe_size = max(1, min(page_size, 100))
 
@@ -151,8 +151,20 @@ def list_mail_messages(
     )
 
     stmt = (
-        select(MailMessage, AIAnalysis)
+        select(
+            MailMessage,
+            AIAnalysis,
+            EmailAccount.email_address,
+            EmailAccount.display_name,
+            EmailAccount.color_tag,
+            EmailAccount.provider,
+        )
         .outerjoin(AIAnalysis, ai_join_cond)
+        .outerjoin(
+            EmailAccount,
+            (EmailAccount.id == MailMessage.account_id)
+            & (EmailAccount.workspace_id == workspace_id),
+        )
         .where(*filters)
         .order_by(*order_clauses)
         .offset((safe_page - 1) * safe_size)
@@ -165,7 +177,7 @@ def list_mail_messages(
     # 避免在大邮件量场景下对全工作区 attachments 表做全量 GROUP BY。
     att_counts: dict[uuid.UUID, int] = {}
     if rows:
-        page_msg_ids = [msg.id for msg, _ in rows]
+        page_msg_ids = [row.MailMessage.id for row in rows]
         att_rows = db.execute(
             select(Attachment.message_id, func.count(Attachment.id))
             .where(
@@ -177,11 +189,15 @@ def list_mail_messages(
         att_counts = {msg_id: int(cnt or 0) for msg_id, cnt in att_rows}
 
     items: list[MailMessageListItemOut] = []
-    for msg, ai in rows:
+    for msg, ai, account_email, account_display_name, account_color_tag, account_provider in rows:
         items.append(
             MailMessageListItemOut(
                 id=msg.id,
                 account_id=msg.account_id,
+                account_email=account_email,
+                account_display_name=account_display_name,
+                account_color_tag=account_color_tag,
+                account_provider=account_provider,
                 folder_id=msg.folder_id,
                 thread_id=msg.thread_id,
                 subject=msg.subject,

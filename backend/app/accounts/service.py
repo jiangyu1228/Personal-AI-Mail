@@ -1,22 +1,62 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+import logging
+import secrets
 import uuid
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.accounts.schemas import BindImapAccountRequest
+from app.accounts.dependencies import GmailApiProviderBuilder
+from app.accounts.schemas import BindImapAccountRequest, UpdateAccountRequest
 from app.ai.service import ensure_default_filter_rules_initialized
-from app.core.exceptions import AppError, NotFoundError
-from app.core.security import encrypt_secret
-from app.models.identity import AccountCredential, EmailAccount, utc_now
+from app.core.config import get_settings
+from app.core.exceptions import AppError, ConflictError, NotFoundError
+from app.models.identity import (
+    AccountCredential,
+    EmailAccount,
+    User,
+    Workspace,
+    WorkspaceMember,
+    utc_now,
+)
 from app.models.mail import MailFolder
 from app.providers.base import FolderInfo
+from app.providers.credentials import CredentialEnvelope
 from app.providers.factory import MailProviderBuilder
+from app.providers.gmail_oauth import (
+    GoogleOAuthClient,
+    OAuthStatePayload,
+    OAuthStateStore,
+    build_google_authorize_url,
+    generate_pkce_pair,
+)
+from app.providers.imap_gmail import (
+    is_noselect_folder,
+    should_enable_folder_default_sync,
+)
+
+logger = logging.getLogger("app.accounts")
 
 
-def _normalize_auth_code(raw_code: str) -> str:
-    """移除授权码中复制粘贴夹带的空白字符并校验基本长度。"""
+def _as_utc(dt: datetime | None) -> datetime | None:
+    """将数据库读出的时间戳规范化为 UTC aware datetime（兼容 SQLite naive 存储）。"""
+    if dt is None:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _normalize_auth_code(raw_code: str, provider: str = "imap_qq") -> str:
+    """移除授权码或应用专用密码中复制粘贴夹带的空白字符并按服务商校验基本长度。"""
     cleaned = "".join(raw_code.split())
+    if provider == "imap_gmail":
+        if len(cleaned) < 16:
+            raise AppError(
+                "Gmail 应用专用密码格式不正确（需为开启 Google 两步验证后生成的 16 位密码）",
+                code="invalid_auth_code",
+                status_code=400,
+            )
+        return cleaned
+
     if len(cleaned) < 8:
         raise AppError(
             "QQ 邮箱授权码格式不正确（通常为 16 位字符）",
@@ -26,45 +66,78 @@ def _normalize_auth_code(raw_code: str) -> str:
     return cleaned
 
 
-def bind_qq_imap_account(
+def _lock_workspace_for_account_write(db: Session, workspace_id: uuid.UUID) -> None:
+    """写账号前先锁工作区，与默认规则初始化使用相同锁顺序。
+
+    PostgreSQL 的 NO KEY UPDATE 允许同步入队对工作区外键取 KEY SHARE；
+    SQLite 通过保持时间戳原值的写操作提前取得写锁。
+    """
+    if db.get_bind().dialect.name == "sqlite":
+        result = db.execute(
+            update(Workspace)
+            .where(Workspace.id == workspace_id)
+            .values(updated_at=Workspace.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount:
+            return
+    elif db.scalar(
+        select(Workspace.id)
+        .where(Workspace.id == workspace_id)
+        .with_for_update(key_share=True)
+    ) is not None:
+        return
+
+    raise NotFoundError("工作区不存在")
+
+
+def bind_imap_account(
     db: Session,
     *,
     workspace_id: uuid.UUID,
     payload: BindImapAccountRequest,
     provider_builder: MailProviderBuilder,
 ) -> EmailAccount:
-    """校验 QQ IMAP 登录凭据并在工作区内加密绑定邮箱账号。
+    """校验 IMAP 登录凭据（QQ 邮箱 / Gmail）并在工作区内加密绑定邮箱账号。
 
-    注意：外部 IMAP 网络校验在开启数据库写入前执行，避免长时间占用数据库事务。
+    注意：外部 IMAP 网络校验在开启数据库写入前执行，避免长时间占用数据库事务；
+    Gmail 场景跳过 \\Noselect 容器目录且仅对 INBOX 默认开启同步，防止 [Gmail]/All Mail 重复拉信。
     """
-    clean_code = _normalize_auth_code(payload.auth_code)
+    provider_type = payload.provider
+    clean_code = _normalize_auth_code(payload.auth_code, provider_type)
     normalized_email = payload.email_address.strip().lower()
 
     # 释放前置鉴权依赖在当前 Session 上隐式开启的只读事务，避免外部 IMAP 期间持有连接事务
     if db.in_transaction():
         db.commit()
 
-    provider = provider_builder("imap_qq", normalized_email, clean_code)
+    provider = provider_builder(provider_type, normalized_email, clean_code)
     with provider:
         provider.verify_login()
         remote_folders: list[FolderInfo] = provider.list_folders()
 
-    if not any(f.remote_id.upper() == "INBOX" for f in remote_folders):
-        remote_folders.insert(0, FolderInfo(remote_id="INBOX", name="INBOX"))
+    selectable_folders = [f for f in remote_folders if not is_noselect_folder(f)]
+    if not any(f.remote_id.upper() == "INBOX" for f in selectable_folders):
+        selectable_folders.insert(0, FolderInfo(remote_id="INBOX", name="INBOX"))
 
-    ciphertext, key_version = encrypt_secret(clean_code)
+    ciphertext, key_version, credential_format, token_expires_at = (
+        CredentialEnvelope.from_raw_secret(clean_code).to_encrypted()
+    )
     cutoff_at = utc_now() - timedelta(days=30 * payload.sync_months)
 
+    _lock_workspace_for_account_write(db, workspace_id)
     account = db.scalar(
-        select(EmailAccount).where(
+        select(EmailAccount)
+        .where(
             EmailAccount.workspace_id == workspace_id,
             EmailAccount.email_address == normalized_email,
         )
+        .execution_options(populate_existing=True)
     )
     if account is None:
         account = EmailAccount(
             workspace_id=workspace_id,
-            provider="imap_qq",
+            provider=provider_type,
             email_address=normalized_email,
             auth_type="app_password",
             connection_status="connected",
@@ -74,9 +147,16 @@ def bind_qq_imap_account(
         db.add(account)
         db.flush()
     else:
+        if account.provider != provider_type:
+            raise ConflictError(
+                "该邮箱已使用其他服务商方式绑定，请使用原服务商类型重新连接",
+                code="account_provider_mismatch",
+            )
         account.connection_status = "connected"
+        account.auth_type = "app_password"
         account.ai_enabled = payload.ai_enabled
-        if account.initial_cutoff_at is None or cutoff_at < account.initial_cutoff_at:
+        existing_cutoff = _as_utc(account.initial_cutoff_at)
+        if existing_cutoff is None or cutoff_at < existing_cutoff:
             account.initial_cutoff_at = cutoff_at
         db.flush()
 
@@ -89,11 +169,15 @@ def bind_qq_imap_account(
                 account_id=account.id,
                 ciphertext=ciphertext,
                 key_version=key_version,
+                credential_format=credential_format,
+                token_expires_at=token_expires_at,
             )
         )
     else:
         credential.ciphertext = ciphertext
         credential.key_version = key_version
+        credential.credential_format = credential_format
+        credential.token_expires_at = token_expires_at
 
     existing_folders = {
         f.remote_id: f
@@ -101,17 +185,18 @@ def bind_qq_imap_account(
             select(MailFolder).where(MailFolder.account_id == account.id)
         )
     }
-    for folder_info in remote_folders:
+    for folder_info in selectable_folders:
         existing = existing_folders.get(folder_info.remote_id)
         if existing is None:
-            is_inbox = folder_info.remote_id.upper() == "INBOX"
             db.add(
                 MailFolder(
                     workspace_id=workspace_id,
                     account_id=account.id,
                     remote_id=folder_info.remote_id,
                     name=folder_info.name,
-                    is_sync_enabled=is_inbox,
+                    is_sync_enabled=should_enable_folder_default_sync(
+                        folder_info, provider_type
+                    ),
                 )
             )
         else:
@@ -127,6 +212,22 @@ def bind_qq_imap_account(
     return account
 
 
+def bind_qq_imap_account(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    payload: BindImapAccountRequest,
+    provider_builder: MailProviderBuilder,
+) -> EmailAccount:
+    """兼容旧版调用方与测试的绑定入口，内部委托给 bind_imap_account。"""
+    return bind_imap_account(
+        db,
+        workspace_id=workspace_id,
+        payload=payload,
+        provider_builder=provider_builder,
+    )
+
+
 def list_accounts(db: Session, *, workspace_id: uuid.UUID) -> list[EmailAccount]:
     """查询指定工作区下的全部邮箱账号。"""
     return list(
@@ -139,17 +240,66 @@ def list_accounts(db: Session, *, workspace_id: uuid.UUID) -> list[EmailAccount]
 
 
 def get_workspace_account(
-    db: Session, *, workspace_id: uuid.UUID, account_id: uuid.UUID
+    db: Session, *, workspace_id: uuid.UUID, account_id: uuid.UUID, for_write: bool = False
 ) -> EmailAccount:
-    """在工作区范围内获取邮箱账号，不存在或跨工作区时抛出 NotFoundError。"""
-    account = db.scalar(
-        select(EmailAccount).where(
-            EmailAccount.id == account_id,
-            EmailAccount.workspace_id == workspace_id,
-        )
+    """在工作区内获取邮箱账号；写入时先锁工作区，再读取最新账号状态。"""
+    stmt = select(EmailAccount).where(
+        EmailAccount.id == account_id,
+        EmailAccount.workspace_id == workspace_id,
     )
+    if for_write:
+        _lock_workspace_for_account_write(db, workspace_id)
+        stmt = stmt.execution_options(populate_existing=True)
+    account = db.scalar(stmt)
     if account is None:
         raise NotFoundError("邮箱账号不存在")
+    return account
+
+
+def update_account(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    account_id: uuid.UUID,
+    payload: UpdateAccountRequest,
+) -> EmailAccount:
+    """按补丁更新账号，同事务切换默认发件人并为首次启用的 AI 初始化保护规则。
+
+    切换默认发件人时按批量同步的账号锁顺序锁定新旧账号。
+    """
+    changes = payload.model_dump(exclude_unset=True)
+    account = get_workspace_account(
+        db, workspace_id=workspace_id, account_id=account_id, for_write=bool(changes)
+    )
+    if not changes:
+        return account
+
+    if changes.get("is_default_sender") is True:
+        db.scalars(
+            select(EmailAccount.id)
+            .where(
+                EmailAccount.workspace_id == workspace_id,
+                or_(EmailAccount.id == account_id, EmailAccount.is_default_sender.is_(True)),
+            )
+            .order_by(EmailAccount.id)
+            .with_for_update(key_share=True)
+        ).all()
+        db.execute(
+            update(EmailAccount)
+            .where(
+                EmailAccount.workspace_id == workspace_id,
+                EmailAccount.id != account_id,
+                EmailAccount.is_default_sender.is_(True),
+            )
+            .values(is_default_sender=False)
+        )
+    if changes.get("ai_enabled") is True:
+        ensure_default_filter_rules_initialized(db, workspace_id=workspace_id, commit=False)
+
+    for field, value in changes.items():
+        setattr(account, field, value)
+    db.commit()
+    db.refresh(account)
     return account
 
 
@@ -177,7 +327,7 @@ def disconnect_account(
 ) -> EmailAccount:
     """断开邮箱账号连接并销毁已保存的加密授权码凭据。"""
     account = get_workspace_account(
-        db, workspace_id=workspace_id, account_id=account_id
+        db, workspace_id=workspace_id, account_id=account_id, for_write=True
     )
     db.execute(
         delete(AccountCredential).where(AccountCredential.account_id == account.id)
@@ -186,3 +336,230 @@ def disconnect_account(
     db.commit()
     db.refresh(account)
     return account
+
+
+def is_gmail_oauth_enabled() -> bool:
+    """检查服务端是否已配置 Google OAuth 2.0 客户端凭据。"""
+    settings = get_settings()
+    return bool(
+        settings.google_oauth_client_id.strip()
+        and settings.google_oauth_client_secret.strip()
+    )
+
+
+def create_gmail_oauth_authorize_url(
+    *,
+    user_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    ai_enabled: bool,
+    sync_months: int,
+    state_store: OAuthStateStore,
+) -> tuple[str, int]:
+    """生成带 PKCE S256 与一次性 state 的 Google OAuth 2.0 授权跳转 URL。"""
+    settings = get_settings()
+    client_id = settings.google_oauth_client_id.strip()
+    client_secret = settings.google_oauth_client_secret.strip()
+    if not client_id or not client_secret:
+        raise AppError(
+            "服务端尚未配置 Google OAuth 凭据（GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET）",
+            code="oauth_not_configured",
+            status_code=400,
+        )
+
+    state = secrets.token_urlsafe(32)
+    code_verifier, code_challenge = generate_pkce_pair()
+    ttl_seconds = settings.google_oauth_state_ttl_seconds
+    state_store.save(
+        state,
+        OAuthStatePayload(
+            user_id=str(user_id),
+            workspace_id=str(workspace_id),
+            code_verifier=code_verifier,
+            ai_enabled=ai_enabled,
+            sync_months=max(1, min(int(sync_months), 12)),
+        ),
+        ttl_seconds=ttl_seconds,
+    )
+    authorize_url = build_google_authorize_url(
+        client_id=client_id,
+        redirect_uri=settings.google_oauth_redirect_uri.strip(),
+        scopes=settings.google_oauth_scopes.strip(),
+        state=state,
+        code_challenge=code_challenge,
+    )
+    return authorize_url, ttl_seconds
+
+
+def complete_gmail_oauth_callback(
+    db: Session,
+    *,
+    code: str | None,
+    state: str | None,
+    error: str | None,
+    state_store: OAuthStateStore,
+    oauth_client: GoogleOAuthClient,
+    gmail_api_builder: GmailApiProviderBuilder,
+) -> tuple[bool, str]:
+    """校验并一次性消费 OAuth state、无事务换取令牌并加密绑定 Gmail OAuth 账号。
+
+    返回 `(is_ok, code_or_reason)`，供回调路由构造不含任何敏感信息的前端重定向地址。
+    """
+    if not state or not state.strip():
+        return False, "invalid_state"
+
+    try:
+        state_payload = state_store.consume(state.strip())
+    except AppError:
+        return False, "state_store_unavailable"
+
+    if state_payload is None:
+        return False, "invalid_state"
+
+    if error:
+        return False, "access_denied" if error == "access_denied" else "oauth_denied"
+    if not code or not code.strip():
+        return False, "missing_code"
+
+    try:
+        user_uuid = uuid.UUID(state_payload.user_id)
+        workspace_uuid = uuid.UUID(state_payload.workspace_id)
+    except ValueError:
+        return False, "invalid_state"
+
+    # 短事务 fail-closed 复核授权发起用户与工作区成员关系仍然有效
+    member_ok = db.scalar(
+        select(WorkspaceMember.id)
+        .join(User, User.id == WorkspaceMember.user_id)
+        .where(
+            WorkspaceMember.user_id == user_uuid,
+            WorkspaceMember.workspace_id == workspace_uuid,
+            User.is_active.is_(True),
+        )
+    )
+    if db.in_transaction():
+        db.commit()
+    if member_ok is None:
+        return False, "workspace_forbidden"
+
+    # 无数据库事务下执行 Google Token 换取与 Gmail Profile 查询
+    try:
+        token_result = oauth_client.exchange_code(
+            code=code.strip(),
+            code_verifier=state_payload.code_verifier,
+        )
+        api_provider = gmail_api_builder("", token_result.access_token)
+        with api_provider:
+            normalized_email, _history_id = api_provider.get_profile()
+    except AppError as exc:
+        logger.warning("Gmail OAuth callback exchange failed code=%s", exc.code)
+        return False, exc.code
+    except Exception as exc:
+        logger.warning("Gmail OAuth callback unexpected error err=%s", type(exc).__name__)
+        return False, "oauth_exchange_failed"
+
+    cutoff_at = utc_now() - timedelta(days=30 * state_payload.sync_months)
+
+    try:
+        _lock_workspace_for_account_write(db, workspace_uuid)
+    except NotFoundError:
+        return False, "workspace_forbidden"
+
+    account = db.scalar(
+        select(EmailAccount)
+        .where(
+            EmailAccount.workspace_id == workspace_uuid,
+            EmailAccount.email_address == normalized_email,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if account is not None and account.provider != "gmail_oauth":
+        db.rollback()
+        return False, "account_provider_mismatch"
+
+    preserved_refresh_token: str | None = None
+    existing_cred: AccountCredential | None = None
+    if account is not None:
+        existing_cred = db.scalar(
+            select(AccountCredential).where(AccountCredential.account_id == account.id)
+        )
+        if existing_cred is not None and not token_result.refresh_token:
+            try:
+                old_env = CredentialEnvelope.from_model(existing_cred)
+                preserved_refresh_token = old_env.refresh_token
+            except ValueError:
+                preserved_refresh_token = None
+
+    envelope = CredentialEnvelope.from_oauth2_tokens(
+        access_token=token_result.access_token,
+        refresh_token=token_result.refresh_token or preserved_refresh_token,
+        expires_at=token_result.expires_at,
+        scope=token_result.scope,
+    )
+    ciphertext, key_version, credential_format, token_expires_at = envelope.to_encrypted()
+
+    if account is None:
+        account = EmailAccount(
+            workspace_id=workspace_uuid,
+            provider="gmail_oauth",
+            email_address=normalized_email,
+            auth_type="oauth2",
+            connection_status="connected",
+            ai_enabled=state_payload.ai_enabled,
+            initial_cutoff_at=cutoff_at,
+        )
+        db.add(account)
+        db.flush()
+    else:
+        account.connection_status = "connected"
+        account.auth_type = "oauth2"
+        account.ai_enabled = state_payload.ai_enabled
+        existing_cutoff = _as_utc(account.initial_cutoff_at)
+        if existing_cutoff is None or cutoff_at < existing_cutoff:
+            account.initial_cutoff_at = cutoff_at
+        db.flush()
+
+    if existing_cred is None:
+        db.add(
+            AccountCredential(
+                account_id=account.id,
+                ciphertext=ciphertext,
+                key_version=key_version,
+                credential_format=credential_format,
+                token_expires_at=token_expires_at,
+            )
+        )
+    else:
+        existing_cred.ciphertext = ciphertext
+        existing_cred.key_version = key_version
+        existing_cred.credential_format = credential_format
+        existing_cred.token_expires_at = token_expires_at
+
+    inbox = db.scalar(
+        select(MailFolder).where(
+            MailFolder.account_id == account.id,
+            MailFolder.remote_id == "INBOX",
+        )
+    )
+    if inbox is None:
+        db.add(
+            MailFolder(
+                workspace_id=workspace_uuid,
+                account_id=account.id,
+                remote_id="INBOX",
+                name="INBOX",
+                is_sync_enabled=True,
+            )
+        )
+
+    if state_payload.ai_enabled:
+        ensure_default_filter_rules_initialized(
+            db, workspace_id=workspace_uuid, commit=False
+        )
+
+    db.commit()
+    logger.info(
+        "Bound Gmail OAuth account account_id=%s workspace_id=%s",
+        account.id,
+        workspace_uuid,
+    )
+    return True, "ok"

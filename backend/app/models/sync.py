@@ -30,6 +30,7 @@ class SyncState(Base):
     )
     uid_validity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     uid_next: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    remote_cursor: Mapped[str | None] = mapped_column(String(255), nullable=True)
     resume_state: Mapped[dict[str, Any]] = mapped_column(
         JSONVariant, default=dict, nullable=False
     )

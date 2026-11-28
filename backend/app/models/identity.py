@@ -6,6 +6,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -30,6 +31,9 @@ class User(Base):
     full_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_superuser: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    token_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=sa.text("1"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
@@ -89,6 +93,13 @@ class EmailAccount(Base):
     __tablename__ = "email_accounts"
     __table_args__ = (
         UniqueConstraint("workspace_id", "email_address", name="uq_workspace_email_account"),
+        Index(
+            "uq_email_accounts_workspace_default_sender",
+            "workspace_id",
+            unique=True,
+            postgresql_where=sa.column("is_default_sender", Boolean).is_(True),
+            sqlite_where=sa.column("is_default_sender", Boolean).is_(True),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -102,6 +113,11 @@ class EmailAccount(Base):
         String(32), default="disconnected", nullable=False
     )
     ai_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    color_tag: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    is_default_sender: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=sa.false(), nullable=False
+    )
     initial_cutoff_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -132,6 +148,15 @@ class AccountCredential(Base):
     )
     ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
     key_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    credential_format: Mapped[str] = mapped_column(
+        String(32),
+        default="raw_secret",
+        server_default=sa.text("'raw_secret'"),
+        nullable=False,
+    )
+    token_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
