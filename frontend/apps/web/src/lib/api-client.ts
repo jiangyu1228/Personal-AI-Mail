@@ -24,13 +24,15 @@ export interface UserProfile {
   workspaces: WorkspaceInfo[];
 }
 
+export type ImapAccountProvider = "imap_qq" | "imap_gmail";
+
 export interface EmailAccountItem {
   id: string;
   workspace_id: string;
   provider: string;
   email_address: string;
   auth_type: string;
-  connection_status: "connected" | "disconnected" | string;
+  connection_status: "connected" | "disconnected" | "reauth_required" | string;
   ai_enabled: boolean;
   display_name?: string | null;
   color_tag?: AccountColorTag | null;
@@ -746,6 +748,7 @@ export function createApiClient(options?: {
     },
 
     bindImapAccount(payload: {
+      provider?: ImapAccountProvider;
       email_address: string;
       auth_code: string;
       ai_enabled: boolean;

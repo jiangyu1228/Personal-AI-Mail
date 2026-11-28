@@ -11,7 +11,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import get_settings
 from app.core.events import publish_workspace_event
 from app.core.exceptions import AppError, ConflictError, NotFoundError
-from app.core.security import decrypt_secret
 from app.mail.parser import ParsedEmail, parse_raw_email
 from app.models.identity import AccountCredential, EmailAccount, utc_now
 from app.models.mail import (
@@ -23,6 +22,7 @@ from app.models.mail import (
 )
 from app.models.sync import SyncRun, SyncState
 from app.providers.base import FetchBatchResult, FetchedRawMessage, FolderStatus
+from app.providers.credentials import CredentialEnvelope
 from app.providers.factory import MailProviderBuilder
 from app.storage.base import StorageBackend
 from app.storage.dependencies import get_workspace_storage_lock
@@ -307,7 +307,15 @@ def execute_sync_run(
                 publish_status("failed")
                 return
 
-            auth_code = decrypt_secret(cred.ciphertext)
+            try:
+                auth_code = CredentialEnvelope.from_model(cred).require_raw_secret()
+            except ValueError:
+                run.status = "failed"
+                run.error_code = "invalid_credentials"
+                run.finished_at = utc_now()
+                db.commit()
+                publish_status("failed")
+                return
             provider_type = account.provider
             email_address = account.email_address
             auto_analyze = (

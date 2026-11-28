@@ -4,7 +4,11 @@ import test from "node:test";
 import {
   ACCOUNT_COLOR_LABELS,
   ACCOUNT_COLOR_TAGS,
+  IMAP_PROVIDER_CONFIGS,
   getAccountColorClasses,
+  getProviderBadgeClasses,
+  getProviderLabel,
+  getProviderShortLabel,
   pickSenderAccount,
 } from "../src/lib/account-display.ts";
 import type { AccountColorTag, EmailAccountItem } from "../src/lib/api-client.ts";
@@ -72,4 +76,28 @@ test("account badge uses the slate palette for missing and unrecognized values",
   assert.equal(getAccountColorClasses(null), fallback);
   assert.equal(getAccountColorClasses("bg-red-500" as AccountColorTag), fallback);
   assert.equal(getAccountColorClasses("__proto__" as AccountColorTag), fallback);
+});
+
+test("provider display helpers cover QQ, Gmail IMAP, Gmail OAuth and fallback values", () => {
+  assert.equal(getProviderLabel("imap_qq"), "QQ 邮箱");
+  assert.equal(getProviderLabel("imap_gmail"), "Gmail");
+  assert.equal(getProviderLabel("gmail_oauth"), "Gmail (OAuth)");
+  assert.equal(getProviderLabel(null), "邮箱");
+
+  assert.equal(getProviderShortLabel("imap_qq"), "QQ");
+  assert.equal(getProviderShortLabel("imap_gmail"), "Gmail");
+  assert.equal(getProviderShortLabel("gmail_oauth"), "Gmail");
+  assert.equal(getProviderShortLabel(undefined), "邮箱");
+
+  assert.match(getProviderBadgeClasses("imap_qq"), /\bbg-sky-\d+\b/);
+  assert.match(getProviderBadgeClasses("imap_gmail"), /\bbg-rose-\d+\b/);
+  assert.equal(getProviderBadgeClasses("custom"), getAccountColorClasses("slate"));
+
+  assert.equal(IMAP_PROVIDER_CONFIGS.imap_qq.connectingHost, "imap.qq.com");
+  assert.equal(IMAP_PROVIDER_CONFIGS.imap_gmail.connectingHost, "imap.gmail.com");
+  assert.ok(
+    IMAP_PROVIDER_CONFIGS.imap_gmail.guideSteps.some((step) =>
+      step.includes("[Gmail]/All Mail")
+    )
+  );
 });

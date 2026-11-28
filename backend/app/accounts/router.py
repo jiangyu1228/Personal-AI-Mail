@@ -12,7 +12,7 @@ from app.accounts.schemas import (
     UpdateAccountRequest,
 )
 from app.accounts.service import (
-    bind_qq_imap_account,
+    bind_imap_account,
     disconnect_account,
     list_account_folders,
     list_accounts,
@@ -47,8 +47,8 @@ def bind_imap_account_endpoint(
     db: Annotated[Session, Depends(get_db)],
     provider_builder: Annotated[MailProviderBuilder, Depends(get_provider_builder)],
 ) -> EmailAccountOut:
-    """验证 QQ 邮箱 16 位授权码并加密绑定到当前工作区。"""
-    account = bind_qq_imap_account(
+    """验证邮箱（QQ / Gmail）IMAP 授权码或应用专用密码并加密绑定到当前工作区。"""
+    account = bind_imap_account(
         db,
         workspace_id=workspace.id,
         payload=body,

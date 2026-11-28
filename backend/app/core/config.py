@@ -43,9 +43,14 @@ class Settings(BaseSettings):
 
     qq_imap_host: str = "imap.qq.com"
     qq_imap_port: int = 993
+    gmail_imap_host: str = "imap.gmail.com"
+    gmail_imap_port: int = 993
     imap_timeout_seconds: float = 20.0
     qq_smtp_host: str = "smtp.qq.com"
     qq_smtp_port: int = 465
+    gmail_smtp_host: str = "smtp.gmail.com"
+    gmail_smtp_port: int = 465
+    gmail_smtp_use_starttls: bool = False
     smtp_timeout_seconds: float = 20.0
 
     sync_batch_size: int = 25
