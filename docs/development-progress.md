@@ -13,7 +13,7 @@
 | **M2** | 云端 AI 自动整理与敏感拦截（拦截规则、OpenAI 兼容接口结构化输出、自动流水线、Web AI 视图） | **已完成** | 2026-11-26 |
 | **M3** | SMTP 发信与人工审批闭环（AI 拟稿、审批状态机幂等、QQ SMTP 执行、发送前二次确认弹窗） | **已完成** | 2026-11-26 |
 | **M4** | 二阶段：高效查询、批量管理与永久删除审批闭环（`pg_trgm` 检索、回收站、墓碑防复活、`delete_mail` 审批） | **已完成** | 2026-11-27 |
-| **M5** | 二阶段：多账户统一体验、准实时收信（1 分钟轮询 + SSE）与多用户登录扩展（多邮箱聚合、别名色标、全部同步、实时推送） | **待开发（设计已就绪）** | - |
+| **M5** | 二阶段：多账户统一体验与准实时收信（多邮箱聚合、别名色标、全部同步、1 分钟轮询 + SSE） | **核心已完成** | 2026-11-28 |
 | **M6** | 二阶段：Gmail 接入与多服务商协议层演进（协议基类抽象、Gmail IMAP/SMTP 优先落地、OAuth2 + Gmail API 预留） | **待开发（设计已就绪）** | - |
 
 ---
@@ -58,10 +58,10 @@
 - [x] 前端新增列表多选工具栏、回收站视图、高级筛选条、`Ctrl+K` 快捷检索、搜索词高亮与永久删除二次确认弹窗
 
 ### M5：二阶段——多账户统一体验、准实时收信与多用户登录扩展
-- [ ] 新增 Alembic 迁移 `0005`（`email_accounts` 别名 `display_name`、色标 `color_tag` 与 `is_default_sender`；注：`0003_ai_rule_init_flag` 与 `0004_storage_cleanup_queue` 已用于 M0–M4 审计整改）
-- [ ] 实现 `PATCH /accounts/{account_id}`、`POST /sync/trigger-all` 与列表项账号展示信息兼容扩展
-- [ ] 前端升级多账号聚合收件箱（侧边栏账号分组与未读计数、列表色标徽章、写信/回复智能选号、一键全部同步）
-- [ ] 实现准实时收信方案 1：默认 1 分钟增量轮询、`WorkspaceEventBus` + `GET /events/stream`（无 DB 连接占用 + 25s 心跳）、前端 `fetch` SSE 自动静默刷新、断线退避重连与标签页切回兜底刷新
+- [x] 新增 Alembic 迁移 `0005_multi_account_metadata`，为 `email_accounts` 增加别名、色标与默认发件标记，并约束每工作区最多一个默认发件账号。`0003` 和 `0004` 已用于 M0–M4 审计整改，M5 迁移接续 `0004_storage_cleanup_queue`。
+- [x] 新增 `PATCH /accounts/{account_id}` 和 `POST /sync/trigger-all`。账号与邮件列表追加展示字段，保留原有单账号同步、查询参数和发信审批契约。
+- [x] 升级聚合收件箱，提供账号分组与未读计数、邮件色标、一键全部同步，以及优先当前账号或默认账号的写信选号和优先原账号的回复选号。
+- [x] 默认每分钟增量轮询（秒级覆盖下限 30 秒），缺失 `UIDNEXT` 时回退为增量搜索。`WorkspaceEventBus` 按工作区发布提交后的通知，`GET /events/stream` 鉴权后释放连接、维持 25 秒心跳，在转发事件前用短会话复核成员权限。前端使用 `fetch` 读取事件流，静默刷新、读空闲超时后退避重连，并在标签页切回时兜底刷新。
 - [ ] （可选扩展）实现 `GET /auth/capabilities`、`POST /auth/register`（受 `AUTH_ALLOW_SELF_REGISTER` 控制）、`POST /auth/change-password`、CLI `create-user` 与前端工作区切换
 
 ### M6：二阶段——Gmail 接入与多服务商协议层演进
@@ -72,6 +72,7 @@
 ---
 
 ## 更新记录
+- **2026-11-28** 完成 M5.1 多账户统一体验与 M5.3 准实时收信及独立审查。统一批量同步与默认发件人设置的加锁顺序，修复撤权后事件转发、缺失 `UIDNEXT` 漏收、同步中断后已提交邮件漏分析、后台同步占用请求线程、令牌刷新竞态与临时失败、流静默和旧列表覆盖星标的问题。后端 `pytest -v` 114 项、前端 `npm test` 41 项通过，`npm run typecheck`、`npm run build`、`alembic upgrade head --sql`、`docker compose config --quiet` 均通过。一次性 PostgreSQL 17.12 验证了既有账号迁移、回滚重升、并发默认发件切换和同步入队，并强制交错验证了批量同步与默认发件设置。浏览器配合模拟 IMAP 和 LLM 验证了双账号同步、账号设置与智能选号、静默刷新、标签页切回及保留阅读和草稿，并用延迟的列表响应复验星标不会回退。真实 QQ IMAP/SMTP、云端 LLM、生产代理及负载尚未验证。事件总线为进程内实现。可选 M5.2 多用户扩展待排期，M6 Gmail 接入待开发。
 - **2026-11-27**：完成 [M0–M4 工程审计报告](./engineering-audit-m0-m4-2026-11-27.md) 全部整改（Task 1–10：1 项 P0 + 7 项 P1 + 3 项 P2 + 7 项复核补充约束，含终审阶段 `StorageCleanupTask` 原子 Outbox 预写与工作区默认规则原子 CAS 加固、`0003_ai_rule_init_flag` 与 `0004_storage_cleanup_queue` 迁移、`SMTP_SSL` 证书校验、`MOVE`/`UIDPLUS` 前置能力探测、崩溃审批单 `needs_reconciliation` 人工核对状态机、前端视图防竞态与邮件列表按页附件聚合优化）。验证结果：后端 `pytest` 83/83 通过、`alembic upgrade head --sql` 通过、`docker compose config --quiet` 通过、前端 `npm test` 15/15、`typecheck` 与 `next build` 通过；独立 PostgreSQL 17.12 在线迁移（`0001 -> 0004`）、冷启动冒烟测试与 20,000 封合成邮件检索基准全部通过（按页附件聚合 0.13–0.26 ms；收件箱列表 18.3 ms、中文 2 字检索 93.1 ms、中文 3 字检索 107.6 ms、多条件组合筛选 71.7 ms、第 250 页深分页 87.7 ms）。未运行项：真实外网 QQ IMAP/SMTP/云端 LLM 联调与手工浏览器 E2E 交互验收。
 - **2026-11-27**：完成 [M0–M4 工程审计报告](./engineering-audit-m0-m4-2026-11-27.md) 二次源码复核并追加 7 项延伸风险与整改边界约束（含 Redis 端口收口、`UIDPLUS` 前置探测、默认规则一次性初始化语义、防拉信死循环、崩溃审批单严禁自动重发、`handleReanalyze` 同类前端闭包竞态等），同步制定分阶段整改计划 [M0–M4 审计整改实施计划](./superpowers/plans/2026-11-27-m0-m4-audit-remediation.md)（Phase A 覆盖 P0+P1 作为 M5 准入门槛，Phase B 覆盖 P2 体验与性能优化）。
 - **2026-11-27**：新增 [M0–M4 工程审计报告](./engineering-audit-m0-m4-2026-11-27.md)，记录 1 项发布阻塞、7 项高优先级问题和 3 项优化。已核对离线迁移 SQL 与相关依赖行为，后续按报告补齐修复与验收。

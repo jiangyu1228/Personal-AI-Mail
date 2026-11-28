@@ -1,3 +1,7 @@
+import asyncio
+from collections.abc import Callable
+from functools import partial
+import logging
 from typing import Annotated
 import uuid
 
@@ -15,15 +19,52 @@ from app.providers.factory import MailProviderBuilder
 from app.storage.base import StorageBackend
 from app.storage.dependencies import get_storage
 from app.sync.dependencies import get_sync_batch_size, get_sync_session_factory
-from app.sync.schemas import SyncModeParam, SyncRunOut
+from app.sync.scheduler import sync_scheduler
+from app.sync.schemas import SyncModeParam, SyncRunOut, TriggerAllSyncOut
 from app.sync.service import (
     create_sync_run,
+    create_workspace_sync_runs,
     execute_sync_run,
     get_sync_run,
     list_sync_runs,
 )
 
 router = APIRouter(prefix="/sync", tags=["sync"])
+logger = logging.getLogger(__name__)
+
+
+def _get_sync_runner(
+    session_factory: Annotated[
+        sessionmaker[Session], Depends(get_sync_session_factory)
+    ],
+    provider_builder: Annotated[MailProviderBuilder, Depends(get_provider_builder)],
+    storage: Annotated[StorageBackend, Depends(get_storage)],
+    batch_size: Annotated[int, Depends(get_sync_batch_size)],
+    llm_client: Annotated[LLMClient | None, Depends(get_llm_client)],
+) -> Callable[[uuid.UUID, str], None]:
+    """为手动同步提供可在请求会话关闭后独立执行的入口。"""
+    def post_sync_ai(workspace_id: uuid.UUID, saved_ids: list[uuid.UUID]) -> None:
+        """同步完成后按原有规则分析新邮件。"""
+        analyze_messages_batch(
+            session_factory,
+            workspace_id=workspace_id,
+            message_ids=saved_ids,
+            llm_client=llm_client,
+        )
+
+    def run_sync(run_id: uuid.UUID, mode: str) -> None:
+        """执行已入队的同步任务。"""
+        execute_sync_run(
+            run_id=run_id,
+            requested_mode=mode,
+            session_factory=session_factory,
+            provider_builder=provider_builder,
+            storage=storage,
+            batch_size=batch_size,
+            on_messages_saved=post_sync_ai,
+        )
+
+    return run_sync
 
 
 @router.post("/accounts/{account_id}/trigger", response_model=SyncRunOut)
@@ -32,20 +73,16 @@ def trigger_account_sync_endpoint(
     background_tasks: BackgroundTasks,
     workspace: Annotated[Workspace, Depends(get_current_workspace)],
     db: Annotated[Session, Depends(get_db)],
-    session_factory: Annotated[
-        sessionmaker[Session], Depends(get_sync_session_factory)
-    ],
-    provider_builder: Annotated[MailProviderBuilder, Depends(get_provider_builder)],
-    storage: Annotated[StorageBackend, Depends(get_storage)],
-    batch_size: Annotated[int, Depends(get_sync_batch_size)],
-    llm_client: Annotated[LLMClient | None, Depends(get_llm_client)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_sync_session_factory)],
+    run_sync: Annotated[Callable[[uuid.UUID, str], None], Depends(_get_sync_runner)],
     mode: SyncModeParam = Query(default="auto"),
     background: bool = Query(default=True),
 ) -> SyncRunOut:
     """触发指定邮箱账号的邮件同步（默认后台异步执行，支持查询实时进度）。"""
+    workspace_id = workspace.id
     sync_run = create_sync_run(
         db,
-        workspace_id=workspace.id,
+        workspace_id=workspace_id,
         account_id=account_id,
         requested_mode=mode,
     )
@@ -56,38 +93,50 @@ def trigger_account_sync_endpoint(
         db.commit()
     db.expunge_all()
 
-    def _post_sync_ai(ws_id: uuid.UUID, saved_ids: list[uuid.UUID]) -> None:
-        analyze_messages_batch(
-            session_factory,
-            workspace_id=ws_id,
-            message_ids=saved_ids,
-            llm_client=llm_client,
-        )
-
     if background:
-        background_tasks.add_task(
-            execute_sync_run,
-            run_id=run_id,
-            requested_mode=mode,
-            session_factory=session_factory,
-            provider_builder=provider_builder,
-            storage=storage,
-            batch_size=batch_size,
-            on_messages_saved=_post_sync_ai,
-        )
+        background_tasks.add_task(_execute_sync_batch, run_sync, [run_id], session_factory, mode)
         return initial_out
 
-    execute_sync_run(
-        run_id=run_id,
-        requested_mode=mode,
-        session_factory=session_factory,
-        provider_builder=provider_builder,
-        storage=storage,
-        batch_size=batch_size,
-        on_messages_saved=_post_sync_ai,
-    )
-    updated_run = get_sync_run(db, workspace_id=workspace.id, run_id=run_id)
+    run_sync(run_id, mode)
+    updated_run = get_sync_run(db, workspace_id=workspace_id, run_id=run_id)
     return SyncRunOut.model_validate(updated_run)
+
+
+async def _execute_sync_batch(
+    run_sync: Callable[[uuid.UUID, str], None],
+    run_ids: list[uuid.UUID],
+    session_factory: sessionmaker[Session],
+    mode: str = "auto",
+) -> None:
+    """在后台同步线程池执行账号任务，隔离账号间的失败。"""
+    async def run_one(run_id: uuid.UUID) -> None:
+        """执行一个账号的任务并记录非预期错误的类型。"""
+        try:
+            future = sync_scheduler.submit_sync(
+                partial(run_sync, run_id, mode), run_id=run_id, session_factory=session_factory
+            )
+            await asyncio.shield(asyncio.wrap_future(future))
+        except Exception as exc:
+            logger.warning("Background sync failed run_id=%s err=%s", run_id, type(exc).__name__)
+
+    await asyncio.gather(*(run_one(run_id) for run_id in run_ids))
+
+
+@router.post("/trigger-all", response_model=TriggerAllSyncOut)
+def trigger_all_sync_endpoint(
+    background_tasks: BackgroundTasks,
+    workspace: Annotated[Workspace, Depends(get_current_workspace)],
+    db: Annotated[Session, Depends(get_db)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_sync_session_factory)],
+    run_sync: Annotated[Callable[[uuid.UUID, str], None], Depends(_get_sync_runner)],
+) -> TriggerAllSyncOut:
+    """为本工作区的可用账号入队，已有待处理任务的账号返回跳过原因。"""
+    result = create_workspace_sync_runs(db, workspace_id=workspace.id)
+    if result.triggered:
+        background_tasks.add_task(
+            _execute_sync_batch, run_sync, [run.id for run in result.triggered], session_factory
+        )
+    return result
 
 
 @router.get("/runs", response_model=list[SyncRunOut])

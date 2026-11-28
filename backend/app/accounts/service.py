@@ -1,14 +1,14 @@
 from datetime import timedelta
 import uuid
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.accounts.schemas import BindImapAccountRequest
+from app.accounts.schemas import BindImapAccountRequest, UpdateAccountRequest
 from app.ai.service import ensure_default_filter_rules_initialized
 from app.core.exceptions import AppError, NotFoundError
 from app.core.security import encrypt_secret
-from app.models.identity import AccountCredential, EmailAccount, utc_now
+from app.models.identity import AccountCredential, EmailAccount, Workspace, utc_now
 from app.models.mail import MailFolder
 from app.providers.base import FolderInfo
 from app.providers.factory import MailProviderBuilder
@@ -24,6 +24,31 @@ def _normalize_auth_code(raw_code: str) -> str:
             status_code=400,
         )
     return cleaned
+
+
+def _lock_workspace_for_account_write(db: Session, workspace_id: uuid.UUID) -> None:
+    """写账号前先锁工作区，与默认规则初始化使用相同锁顺序。
+
+    PostgreSQL 的 NO KEY UPDATE 允许同步入队对工作区外键取 KEY SHARE；
+    SQLite 通过保持时间戳原值的写操作提前取得写锁。
+    """
+    if db.get_bind().dialect.name == "sqlite":
+        result = db.execute(
+            update(Workspace)
+            .where(Workspace.id == workspace_id)
+            .values(updated_at=Workspace.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount:
+            return
+    elif db.scalar(
+        select(Workspace.id)
+        .where(Workspace.id == workspace_id)
+        .with_for_update(key_share=True)
+    ) is not None:
+        return
+
+    raise NotFoundError("工作区不存在")
 
 
 def bind_qq_imap_account(
@@ -55,11 +80,14 @@ def bind_qq_imap_account(
     ciphertext, key_version = encrypt_secret(clean_code)
     cutoff_at = utc_now() - timedelta(days=30 * payload.sync_months)
 
+    _lock_workspace_for_account_write(db, workspace_id)
     account = db.scalar(
-        select(EmailAccount).where(
+        select(EmailAccount)
+        .where(
             EmailAccount.workspace_id == workspace_id,
             EmailAccount.email_address == normalized_email,
         )
+        .execution_options(populate_existing=True)
     )
     if account is None:
         account = EmailAccount(
@@ -139,17 +167,66 @@ def list_accounts(db: Session, *, workspace_id: uuid.UUID) -> list[EmailAccount]
 
 
 def get_workspace_account(
-    db: Session, *, workspace_id: uuid.UUID, account_id: uuid.UUID
+    db: Session, *, workspace_id: uuid.UUID, account_id: uuid.UUID, for_write: bool = False
 ) -> EmailAccount:
-    """在工作区范围内获取邮箱账号，不存在或跨工作区时抛出 NotFoundError。"""
-    account = db.scalar(
-        select(EmailAccount).where(
-            EmailAccount.id == account_id,
-            EmailAccount.workspace_id == workspace_id,
-        )
+    """在工作区内获取邮箱账号；写入时先锁工作区，再读取最新账号状态。"""
+    stmt = select(EmailAccount).where(
+        EmailAccount.id == account_id,
+        EmailAccount.workspace_id == workspace_id,
     )
+    if for_write:
+        _lock_workspace_for_account_write(db, workspace_id)
+        stmt = stmt.execution_options(populate_existing=True)
+    account = db.scalar(stmt)
     if account is None:
         raise NotFoundError("邮箱账号不存在")
+    return account
+
+
+def update_account(
+    db: Session,
+    *,
+    workspace_id: uuid.UUID,
+    account_id: uuid.UUID,
+    payload: UpdateAccountRequest,
+) -> EmailAccount:
+    """按补丁更新账号，同事务切换默认发件人并为首次启用的 AI 初始化保护规则。
+
+    切换默认发件人时按批量同步的账号锁顺序锁定新旧账号。
+    """
+    changes = payload.model_dump(exclude_unset=True)
+    account = get_workspace_account(
+        db, workspace_id=workspace_id, account_id=account_id, for_write=bool(changes)
+    )
+    if not changes:
+        return account
+
+    if changes.get("is_default_sender") is True:
+        db.scalars(
+            select(EmailAccount.id)
+            .where(
+                EmailAccount.workspace_id == workspace_id,
+                or_(EmailAccount.id == account_id, EmailAccount.is_default_sender.is_(True)),
+            )
+            .order_by(EmailAccount.id)
+            .with_for_update(key_share=True)
+        ).all()
+        db.execute(
+            update(EmailAccount)
+            .where(
+                EmailAccount.workspace_id == workspace_id,
+                EmailAccount.id != account_id,
+                EmailAccount.is_default_sender.is_(True),
+            )
+            .values(is_default_sender=False)
+        )
+    if changes.get("ai_enabled") is True:
+        ensure_default_filter_rules_initialized(db, workspace_id=workspace_id, commit=False)
+
+    for field, value in changes.items():
+        setattr(account, field, value)
+    db.commit()
+    db.refresh(account)
     return account
 
 
@@ -177,7 +254,7 @@ def disconnect_account(
 ) -> EmailAccount:
     """断开邮箱账号连接并销毁已保存的加密授权码凭据。"""
     account = get_workspace_account(
-        db, workspace_id=workspace_id, account_id=account_id
+        db, workspace_id=workspace_id, account_id=account_id, for_write=True
     )
     db.execute(
         delete(AccountCredential).where(AccountCredential.account_id == account.id)

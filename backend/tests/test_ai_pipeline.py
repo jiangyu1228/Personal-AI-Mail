@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Generator
 from datetime import UTC, datetime
 import uuid
@@ -245,6 +246,49 @@ def test_blocked_mail_never_calls_llm_and_normal_mail_completes(ai_env):
     assert body_ok["summary"] == "摘要：Q4 路线图评审"
     assert body_ok["action_items"] == [{"title": "跟进邮件事项", "due_hint": "明天"}]
     assert len(spy_llm.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("subject", "body", "llm_fails", "status", "category"),
+    [
+        ("项目计划", "排期内部细节", False, "completed", "工作"),
+        ("登录安全提醒", "您的动态验证码是 889900", False, "blocked_by_rule", None),
+        ("项目计划", "排期内部细节", True, "failed", None),
+    ],
+)
+def test_ai_analysis_publishes_only_committed_metadata(
+    ai_env, subject, body, llm_fails, status, category
+):
+    """分析终态落库后才发工作区通知，事件载荷仅包含允许的字段。"""
+    from app.core.events import workspace_event_bus
+    from app.models.ai_approval import AIAnalysis
+
+    client, factory, spy_llm, workspace_id, account_id = ai_env
+    headers = _auth_headers(client)
+    spy_llm.fail = llm_fails
+    message_id = _seed_message(
+        factory, workspace_id=workspace_id, account_id=account_id,
+        sender="events@example.com", subject=subject, body_text=body,
+        remote_key="INBOX:1:151",
+    )
+
+    async def expect_event() -> None:
+        with workspace_event_bus.subscribe(workspace_id) as queue:
+            post = asyncio.create_task(
+                asyncio.to_thread(client.post, f"/ai/messages/{message_id}/analyze", headers=headers)
+            )
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=1)
+                assert event.kind == "ai.analyzed"
+                assert {key: value for key, value in event.data.items() if key != "timestamp"} == {
+                    "message_id": str(message_id), "status": status, "category": category,
+                }
+                with factory() as db:
+                    assert db.query(AIAnalysis).filter_by(message_id=message_id).one().status == status
+            finally:
+                assert (await post).status_code == 200
+
+    asyncio.run(expect_event())
 
 
 def test_unconfigured_llm_degrades_gracefully_and_batch_analyze_pending(ai_env):

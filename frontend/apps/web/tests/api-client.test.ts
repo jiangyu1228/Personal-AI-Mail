@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createApiClient, MemorySessionStore } from "../src/lib/api-client.ts";
+import type { EmailAccountItem, SyncRunItem } from "../src/lib/api-client.ts";
 import {
   buildHighlightSegments,
   extractReplyAddress,
@@ -386,6 +387,169 @@ test("apiClient supports M4 advanced mail filters, stats, batch actions and dele
   });
   assert.equal(delApproval.action_type, "delete_mail");
   assert.equal(delApproval.status, "pending");
+});
+
+test("updateAccount sends a PATCH without dropping null or false fields", async () => {
+  const updated: EmailAccountItem = {
+    id: "acc-1",
+    workspace_id: "ws-001",
+    provider: "qq",
+    email_address: "owner@example.com",
+    auth_type: "imap",
+    connection_status: "connected",
+    ai_enabled: false,
+    initial_cutoff_at: null,
+    last_synced_at: null,
+    created_at: "2026-11-27T00:00:00Z",
+    updated_at: "2026-11-27T00:00:00Z",
+    display_name: null,
+    color_tag: null,
+    is_default_sender: true,
+  };
+  const client = createApiClient({
+    baseUrl: "http://localhost:8000",
+    fetchImpl: async (input, init) => {
+      assert.equal(String(input), "http://localhost:8000/accounts/acc-1");
+      assert.equal(init?.method, "PATCH");
+      assert.equal(new Headers(init?.headers).get("Content-Type"), "application/json");
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        display_name: null,
+        color_tag: null,
+        ai_enabled: false,
+        is_default_sender: true,
+      });
+      return Response.json(updated);
+    },
+  });
+
+  assert.deepEqual(
+    await client.updateAccount("acc-1", {
+      display_name: null,
+      color_tag: null,
+      ai_enabled: false,
+      is_default_sender: true,
+    }),
+    updated
+  );
+});
+
+test("triggerAllSync returns started runs and skipped accounts", async () => {
+  const run: SyncRunItem = {
+    id: "run-1",
+    workspace_id: "ws-001",
+    account_id: "acc-1",
+    mode: "incremental",
+    status: "pending",
+    progress: { total: 0, processed: 0, saved: 0 },
+    error_code: null,
+    created_at: "2026-11-27T00:00:00Z",
+    finished_at: null,
+  };
+  const client = createApiClient({
+    baseUrl: "http://localhost:8000",
+    fetchImpl: async (input, init) => {
+      assert.equal(String(input), "http://localhost:8000/sync/trigger-all");
+      assert.equal(init?.method, "POST");
+      assert.equal(init?.body, undefined);
+      return Response.json({
+        triggered: [run],
+        skipped: [{ account_id: "acc-2", reason: "sync_already_running" }],
+      });
+    },
+  });
+
+  const result = await client.triggerAllSync();
+  assert.equal(result.triggered[0].id, "run-1");
+  assert.deepEqual(result.skipped, [{ account_id: "acc-2", reason: "sync_already_running" }]);
+});
+
+test("getMailStats supports aborting an in-flight request", async () => {
+  const controller = new AbortController();
+  const client = createApiClient({
+    fetchImpl: async (input, init) => {
+      assert.equal(new URL(String(input)).pathname, "/mail/stats");
+      assert.equal(init?.signal, controller.signal);
+      return new Promise<Response>((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+          once: true,
+        });
+      });
+    },
+  });
+
+  const stats = client.getMailStats(controller.signal);
+  controller.abort();
+  await assert.rejects(stats, { name: "AbortError" });
+});
+
+test("listMessages forwards the signal while preserving filter and pagination parameters", async () => {
+  const controller = new AbortController();
+  const client = createApiClient({
+    fetchImpl: async (input, init) => {
+      const url = new URL(String(input));
+      assert.equal(url.pathname, "/mail/messages");
+      assert.deepEqual([...url.searchParams], [
+        ["account_id", "acc-1"],
+        ["is_read", "false"],
+        ["page", "2"],
+        ["page_size", "10"],
+      ]);
+      assert.equal(init?.signal, controller.signal);
+      return new Promise<Response>((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+          once: true,
+        });
+      });
+    },
+  });
+
+  const messages = client.listMessages({
+    accountId: "acc-1",
+    isRead: false,
+    page: 2,
+    pageSize: 10,
+    signal: controller.signal,
+  });
+  controller.abort();
+  await assert.rejects(messages, { name: "AbortError" });
+});
+
+test("getMessageDetail aborts when the selected message changes", async () => {
+  const controller = new AbortController();
+  const client = createApiClient({
+    fetchImpl: async (input, init) => {
+      assert.equal(new URL(String(input)).pathname, "/mail/messages/msg-1");
+      assert.equal(init?.signal, controller.signal);
+      return new Promise<Response>((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+          once: true,
+        });
+      });
+    },
+  });
+
+  const detail = client.getMessageDetail("msg-1", controller.signal);
+  controller.abort();
+  await assert.rejects(detail, { name: "AbortError" });
+});
+
+test("getMessageDetail reports cancellation while reading an HTTP error body", async () => {
+  const controller = new AbortController();
+  const reading = Promise.withResolvers<void>();
+  const response = new Response(new ReadableStream({
+    pull(stream) {
+      reading.resolve();
+      controller.signal.addEventListener("abort", () => stream.error(controller.signal.reason), {
+        once: true,
+      });
+    },
+  }, { highWaterMark: 0 }), { status: 404 });
+  const client = createApiClient({ fetchImpl: async () => response });
+
+  const detail = client.getMessageDetail("msg-1", controller.signal);
+  await reading.promise;
+  controller.abort();
+  await assert.rejects(detail, { name: "AbortError" });
 });
 
 test("splitSearchTerms and buildHighlightSegments handle regex meta chars and max terms safely", () => {

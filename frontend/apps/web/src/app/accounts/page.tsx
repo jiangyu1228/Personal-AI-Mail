@@ -1,12 +1,13 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   CheckCircle2,
   KeyRound,
+  Pencil,
   RefreshCw,
   ShieldAlert,
   Unplug,
@@ -25,16 +26,136 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
+  ACCOUNT_COLOR_LABELS,
+  ACCOUNT_COLOR_TAGS,
+  getAccountColorClasses,
+} from "@/lib/account-display";
+import {
   apiClient,
+  ApiClientError,
+  type AccountColorTag,
   type EmailAccountItem,
   type SyncRunItem,
 } from "@/lib/api-client";
-import { formatMailDate, isTerminalSyncStatus } from "@/lib/format";
+import { formatMailDate, isTerminalSyncStatus, LatestRequestGate } from "@/lib/format";
 
+type AccountSettingsPatch = Parameters<typeof apiClient.updateAccount>[1];
+
+/** 编辑单个账号，提交字段差异以保留工作区其他会话的设置。 */
+function AccountSettingsForm({
+  account,
+  saving,
+  onSave,
+  onCancel,
+}: {
+  account: EmailAccountItem;
+  saving: boolean;
+  onSave: (patch: AccountSettingsPatch) => void;
+  onCancel: () => void;
+}) {
+  const formId = `account-settings-${account.id}`;
+  const [displayName, setDisplayName] = useState(account.display_name ?? "");
+  const [colorTag, setColorTag] = useState<AccountColorTag | "">(
+    account.color_tag ?? ""
+  );
+  const [aiEnabled, setAiEnabled] = useState(account.ai_enabled);
+  const [defaultSender, setDefaultSender] = useState(
+    account.is_default_sender ?? false
+  );
+
+  /** 将清空的展示字段转换为 null，省略未编辑的布尔设置。 */
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const alias = displayName.trim() || null;
+    const color = colorTag || null;
+    const patch: AccountSettingsPatch = {};
+    if (alias !== (account.display_name ?? null)) patch.display_name = alias;
+    if (color !== (account.color_tag ?? null)) patch.color_tag = color;
+    if (aiEnabled !== account.ai_enabled) patch.ai_enabled = aiEnabled;
+    if (defaultSender !== (account.is_default_sender ?? false)) {
+      patch.is_default_sender = defaultSender;
+    }
+    onSave(patch);
+  }
+
+  return (
+    <form
+      id={formId}
+      onSubmit={handleSubmit}
+      className="border-t border-border/60 pt-3"
+    >
+      <fieldset disabled={saving} className="space-y-3">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor={`${formId}-name`}>账号别名</Label>
+            <Input
+              id={`${formId}-name`}
+              maxLength={120}
+              placeholder={account.email_address}
+              value={displayName}
+              onChange={(event) => setDisplayName(event.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor={`${formId}-color`}>账号色标</Label>
+            <select
+              id={`${formId}-color`}
+              className="flex h-9 w-full rounded-xl border border-border/80 bg-white/65 px-3 py-1 text-sm shadow-sm backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-white/15 dark:bg-slate-900/55"
+              value={colorTag}
+              onChange={(event) =>
+                setColorTag(event.target.value as AccountColorTag | "")
+              }
+            >
+              <option value="">无色标</option>
+              {ACCOUNT_COLOR_TAGS.map((tag) => (
+                <option key={tag} value={tag}>
+                  {ACCOUNT_COLOR_LABELS[tag]}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={defaultSender}
+            onChange={(event) => setDefaultSender(event.target.checked)}
+            className="h-4 w-4 rounded border-input"
+          />
+          <span>设为默认发件账号</span>
+        </label>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={aiEnabled}
+            onChange={(event) => setAiEnabled(event.target.checked)}
+            className="h-4 w-4 rounded border-input"
+          />
+          <span>启用 AI 自动分类与摘要</span>
+        </label>
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" size="sm">
+            {saving ? "正在保存…" : "保存设置"}
+          </Button>
+          <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
+            取消
+          </Button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}
+
+/** 管理当前工作区的邮箱绑定、同步及账号设置。 */
 export default function AccountsPage() {
   const router = useRouter();
   const [accounts, setAccounts] = useState<EmailAccountItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const accountRequests = useRef(new LatestRequestGate());
+  const [editingAccount, setEditingAccount] = useState<EmailAccountItem | null>(
+    null
+  );
+  const [savingSettings, setSavingSettings] = useState(false);
 
   const [emailAddress, setEmailAddress] = useState("");
   const [authCode, setAuthCode] = useState("");
@@ -48,14 +169,17 @@ export default function AccountsPage() {
   } | null>(null);
   const [activeRun, setActiveRun] = useState<SyncRunItem | null>(null);
 
+  /** 只接收最新列表请求，避免同步轮询的较旧响应覆盖刚保存的设置。 */
   const loadAccounts = useCallback(async () => {
+    const gate = accountRequests.current;
+    const request = gate.next();
     try {
       const list = await apiClient.listAccounts();
-      setAccounts(list);
+      if (gate.isLatest(request)) setAccounts(list);
     } catch {
       // 401 已由 apiClient 自动跳转
     } finally {
-      setLoading(false);
+      if (gate.isLatest(request)) setLoading(false);
     }
   }, []);
 
@@ -133,6 +257,47 @@ export default function AccountsPage() {
         type: "err",
         text: err instanceof Error ? err.message : "断开连接失败",
       });
+    }
+  }
+
+  /** 保存成功后立即更新卡片及默认标记，再重新加载工作区列表。 */
+  async function handleSaveSettings(accountId: string, patch: AccountSettingsPatch) {
+    if (Object.keys(patch).length === 0) {
+      setEditingAccount(null);
+      return;
+    }
+    setFeedback(null);
+    setSavingSettings(true);
+    try {
+      const saved = await apiClient.updateAccount(accountId, patch);
+      setAccounts((current) =>
+        current.map((account) => {
+          if (account.id === saved.id) return saved;
+          if (
+            patch.is_default_sender &&
+            saved.is_default_sender &&
+            account.is_default_sender
+          ) {
+            return { ...account, is_default_sender: false };
+          }
+          return account;
+        })
+      );
+      setEditingAccount(null);
+      setFeedback({ type: "ok", text: "已保存账号设置" });
+      void loadAccounts();
+    } catch (err) {
+      const invalidSettings = err instanceof ApiClientError && err.status === 422;
+      setFeedback({
+        type: "err",
+        text: invalidSettings
+          ? "账号设置格式无效，请检查别名和色标"
+          : err instanceof Error
+            ? err.message
+            : "保存账号设置失败",
+      });
+    } finally {
+      setSavingSettings(false);
     }
   }
 
@@ -315,32 +480,66 @@ export default function AccountsPage() {
             ) : (
               accounts.map((acc) => {
                 const connected = acc.connection_status === "connected";
+                const isEditing = editingAccount?.id === acc.id;
                 return (
                   <div
                     key={acc.id}
                     className="glass-subcard space-y-3 rounded-xl p-3.5 text-sm"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium break-all">
-                        {acc.email_address}
-                      </span>
-                      <Badge variant={connected ? "success" : "secondary"}>
-                        {connected ? (
-                          <span className="flex items-center gap-1">
-                            <CheckCircle2 className="h-3 w-3" /> 已连接
-                          </span>
-                        ) : (
-                          "已断开"
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="break-all font-medium">
+                          {acc.display_name || acc.email_address}
+                        </p>
+                        {acc.display_name && (
+                          <p className="break-all text-xs text-muted-foreground">
+                            {acc.email_address}
+                          </p>
                         )}
-                      </Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {acc.color_tag && (
+                          <Badge className={getAccountColorClasses(acc.color_tag)}>
+                            {ACCOUNT_COLOR_LABELS[acc.color_tag]}
+                          </Badge>
+                        )}
+                        {acc.is_default_sender && (
+                          <Badge variant="outline">默认发件</Badge>
+                        )}
+                        <Badge variant={connected ? "success" : "secondary"}>
+                          {connected ? (
+                            <span className="flex items-center gap-1">
+                              <CheckCircle2 className="h-3 w-3" /> 已连接
+                            </span>
+                          ) : (
+                            "已断开"
+                          )}
+                        </Badge>
+                      </div>
                     </div>
                     <div className="text-xs text-muted-foreground space-y-0.5">
+                      <p>AI 分类与摘要：{acc.ai_enabled ? "已启用" : "已停用"}</p>
                       <p>上次同步：{formatMailDate(acc.last_synced_at)}</p>
                       <p>
                         回填起点：{formatMailDate(acc.initial_cutoff_at)}
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        aria-expanded={isEditing}
+                        aria-controls={`account-settings-${acc.id}`}
+                        disabled={savingSettings}
+                        onClick={() => {
+                          setFeedback(null);
+                          setEditingAccount(isEditing ? null : acc);
+                        }}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        编辑设置
+                      </Button>
                       {connected && (
                         <>
                           <Button
@@ -362,6 +561,14 @@ export default function AccountsPage() {
                         </>
                       )}
                     </div>
+                    {isEditing && (
+                      <AccountSettingsForm
+                        account={editingAccount}
+                        saving={savingSettings}
+                        onSave={(patch) => void handleSaveSettings(acc.id, patch)}
+                        onCancel={() => setEditingAccount(null)}
+                      />
+                    )}
                   </div>
                 );
               })

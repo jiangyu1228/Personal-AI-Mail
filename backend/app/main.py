@@ -20,8 +20,8 @@ configure_logging(debug=settings.debug, log_file=settings.log_file)
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     """管理后台定时同步调度器的启动与优雅释放。"""
-    sync_scheduler.start()
     try:
+        sync_scheduler.start()
         yield
     finally:
         sync_scheduler.shutdown()

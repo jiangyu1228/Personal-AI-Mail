@@ -199,8 +199,12 @@ class QQImapProvider(MailProvider):
             ) from exc
 
         uid_validity = status.get(b"UIDVALIDITY") or status.get("UIDVALIDITY") or 0
-        uid_next = status.get(b"UIDNEXT") or status.get("UIDNEXT") or 1
-        return FolderStatus(uid_validity=int(uid_validity), uid_next=int(uid_next))
+        uid_next = int(status.get(b"UIDNEXT") or status.get("UIDNEXT") or 0)
+        return FolderStatus(
+            uid_validity=int(uid_validity),
+            uid_next=max(1, uid_next),
+            uid_next_known=uid_next > 0,
+        )
 
     def search_uids_since(self, remote_folder: str, since_date: date) -> list[int]:
         """以只读方式进入文件夹并检索 since_date 起的所有邮件 UID（升序）。"""
