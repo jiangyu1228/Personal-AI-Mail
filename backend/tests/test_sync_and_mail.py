@@ -12,7 +12,7 @@ import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -293,7 +293,10 @@ def test_trigger_all_skips_active_and_disconnected_accounts_and_enforces_workspa
     engine.dispose()
 
 
-def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("fail_to_record_first_error", [False, True])
+def test_batch_sync_resume_incremental_and_mail_endpoints(
+    tmp_path: Path, monkeypatch, fail_to_record_first_error: bool
+) -> None:
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -308,6 +311,20 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path, monkey
     imap_server = FakeSyncImapServer()
     storage = LocalDiskStorage(tmp_path / "storage")
     analyzed: list[str] = []
+
+    receipt_failed = False
+
+    def reject_first_failure_receipt(db: Session, *_args) -> None:
+        """模拟保存同步失败状态时数据库临时异常。"""
+        nonlocal receipt_failed
+        if not receipt_failed and any(
+            isinstance(record, SyncRun) and record.status == "failed" for record in db.dirty
+        ):
+            receipt_failed = True
+            raise RuntimeError("模拟写入同步失败状态时数据库暂时不可用")
+
+    if fail_to_record_first_error:
+        event.listen(TestingSessionLocal, "before_flush", reject_first_failure_receipt)
 
     def record_committed_analysis(factory, *, workspace_id, message_ids, llm_client) -> None:
         """确认已经提交的邮件能进入分析，测试期间不调用云端。"""
@@ -362,12 +379,20 @@ def test_batch_sync_resume_incremental_and_mail_endpoints(tmp_path: Path, monkey
 
             # 1. 模拟第 2 批拉取时中断：UID [5, 4] 成功落库，拉取 [3, 2] 时报错
             imap_server.fail_on_fetch_call = 2
+            background = "true" if fail_to_record_first_error else "false"
             run1_resp = client.post(
-                f"/sync/accounts/{account_id}/trigger?background=false",
+                f"/sync/accounts/{account_id}/trigger?background={background}",
                 headers=h1,
             )
             assert run1_resp.status_code == 200
             run1 = run1_resp.json()
+            if fail_to_record_first_error:
+                assert run1["status"] == "pending"
+                run1_resp = client.get(f"/sync/runs/{run1['id']}", headers=h1)
+                assert run1_resp.status_code == 200
+                run1 = run1_resp.json()
+                assert receipt_failed
+                assert run1["error_code"] == "sync_worker_failed"
             assert run1["status"] == "failed"
             assert imap_server.fetched_batches == [[5, 4]]
 

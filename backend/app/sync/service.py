@@ -948,15 +948,14 @@ def execute_sync_run(
             publish_status("failed")
     finally:
         account_lock.release()
-
-    # 已提交批次在释放账号锁后进入 AI 分析，后续批次失败也不影响这些新邮件。
-    if post_sync_ai_ids and on_messages_saved is not None:
-        try:
-            on_messages_saved(workspace_id, post_sync_ai_ids)
-        except Exception as ai_exc:
-            logger.warning(
-                "Post-sync AI analysis callback failed run_id=%s account_id=%s err=%s",
-                run_id,
-                account_id,
-                type(ai_exc).__name__,
-            )
+        # 即使同步失败状态未能落库，也在解锁后分析已提交的邮件。
+        if post_sync_ai_ids and on_messages_saved is not None:
+            try:
+                on_messages_saved(workspace_id, post_sync_ai_ids)
+            except Exception as ai_exc:
+                logger.warning(
+                    "Post-sync AI analysis callback failed run_id=%s account_id=%s err=%s",
+                    run_id,
+                    account_id,
+                    type(ai_exc).__name__,
+                )
