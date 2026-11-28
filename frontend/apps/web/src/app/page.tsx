@@ -1041,7 +1041,15 @@ export default function InboxHomePage() {
                     className={`h-2 w-2 shrink-0 rounded-full border border-current ${getAccountColorClasses(acc.color_tag)}`}
                   />
                   <span className="min-w-0 flex-1 truncate">{label}</span>
-                  <span className="shrink-0 text-[10px] text-muted-foreground">{provider}</span>
+                  {acc.connection_status === "reauth_required" ? (
+                    <span className="shrink-0 rounded-full bg-destructive/15 px-1.5 text-[10px] font-semibold text-destructive">
+                      需重授权
+                    </span>
+                  ) : (
+                    <span className="shrink-0 text-[10px] text-muted-foreground">
+                      {provider}
+                    </span>
+                  )}
                   {accStat && accStat.unread > 0 && (
                     <span
                       aria-label={`${accStat.unread} 封未读`}

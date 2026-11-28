@@ -30,6 +30,7 @@ import {
   ACCOUNT_COLOR_LABELS,
   ACCOUNT_COLOR_TAGS,
   IMAP_PROVIDER_CONFIGS,
+  formatOAuthCallbackFeedback,
   getAccountColorClasses,
   getProviderBadgeClasses,
   getProviderLabel,
@@ -162,15 +163,21 @@ export default function AccountsPage() {
   );
   const [savingSettings, setSavingSettings] = useState(false);
 
-  const [selectedProvider, setSelectedProvider] =
-    useState<ImapAccountProvider>("imap_qq");
+  const [selectedMode, setSelectedMode] = useState<
+    ImapAccountProvider | "gmail_oauth"
+  >("imap_qq");
+  const [gmailOAuthEnabled, setGmailOAuthEnabled] = useState(false);
+  const [startingOAuth, setStartingOAuth] = useState(false);
   const [emailAddress, setEmailAddress] = useState("");
   const [authCode, setAuthCode] = useState("");
   const [syncMonths, setSyncMonths] = useState(3);
   const [aiEnabled, setAiEnabled] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
-  const providerConfig = IMAP_PROVIDER_CONFIGS[selectedProvider];
+  const isOAuthMode = selectedMode === "gmail_oauth";
+  const providerConfig = isOAuthMode
+    ? null
+    : IMAP_PROVIDER_CONFIGS[selectedMode];
 
   const [feedback, setFeedback] = useState<{
     type: "ok" | "err";
@@ -197,7 +204,20 @@ export default function AccountsPage() {
       router.replace("/login");
       return;
     }
+    const params = new URLSearchParams(window.location.search);
+    const oauthFeedback = formatOAuthCallbackFeedback(
+      params.get("oauth"),
+      params.get("reason")
+    );
+    if (oauthFeedback) {
+      setFeedback(oauthFeedback);
+      window.history.replaceState({}, "", window.location.pathname);
+    }
     void loadAccounts();
+    void apiClient
+      .getAccountCapabilities()
+      .then((cap) => setGmailOAuthEnabled(Boolean(cap.gmail_oauth_enabled)))
+      .catch(() => setGmailOAuthEnabled(false));
   }, [loadAccounts, router]);
 
   useEffect(() => {
@@ -222,13 +242,38 @@ export default function AccountsPage() {
     return () => window.clearInterval(timer);
   }, [activeRun, loadAccounts]);
 
+  async function handleStartGmailOAuth(options?: {
+    aiEnabledOverride?: boolean;
+    syncMonthsOverride?: number;
+  }) {
+    setFeedback(null);
+    setStartingOAuth(true);
+    try {
+      const result = await apiClient.getGmailOAuthAuthorizeUrl({
+        ai_enabled: options?.aiEnabledOverride ?? aiEnabled,
+        sync_months: options?.syncMonthsOverride ?? syncMonths,
+      });
+      window.location.assign(result.authorize_url);
+    } catch (err) {
+      setFeedback({
+        type: "err",
+        text: err instanceof Error ? err.message : "发起 Google OAuth 授权失败",
+      });
+      setStartingOAuth(false);
+    }
+  }
+
   async function handleBind(e: FormEvent) {
     e.preventDefault();
+    if (selectedMode === "gmail_oauth") {
+      await handleStartGmailOAuth();
+      return;
+    }
     setFeedback(null);
     setSubmitting(true);
     try {
       const created = await apiClient.bindImapAccount({
-        provider: selectedProvider,
+        provider: selectedMode,
         email_address: emailAddress,
         auth_code: authCode,
         ai_enabled: aiEnabled,
@@ -352,11 +397,31 @@ export default function AccountsPage() {
       <div className="glass-alert-warn flex items-start gap-3 rounded-2xl p-4 text-xs backdrop-blur-md">
         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
         <div className="space-y-1">
-          <p className="font-semibold">{providerConfig.guideTitle}</p>
+          <p className="font-semibold">
+            {providerConfig
+              ? providerConfig.guideTitle
+              : "Gmail OAuth 2.0 接入前必读："}
+          </p>
           <ol className="list-decimal space-y-0.5 pl-4">
-            {providerConfig.guideSteps.map((step) => (
-              <li key={step}>{step}</li>
-            ))}
+            {providerConfig ? (
+              providerConfig.guideSteps.map((step) => <li key={step}>{step}</li>)
+            ) : (
+              <>
+                <li>
+                  需先在后端环境变量配置 Google Cloud OAuth 客户端（
+                  <code>GOOGLE_OAUTH_CLIENT_ID</code> /{" "}
+                  <code>GOOGLE_OAUTH_CLIENT_SECRET</code>）及回调地址；若部署环境无法直连
+                  Google，可配置 <code>OUTBOUND_HTTP_PROXY</code> 走 HTTP 代理。
+                </li>
+                <li>
+                  授权采用 PKCE + Redis 一次性 <code>state</code> 防重放保护，访问与刷新令牌经
+                  Fernet 加密保存并按 <code>historyId</code> 增量同步，全链路零明文回显。
+                </li>
+                <li>
+                  若 Google OAuth 应用处于 Testing 状态导致 7 天后令牌失效，账号卡片将提示「需重新授权」，点击一键重新授权即可恢复。
+                </li>
+              </>
+            )}
           </ol>
         </div>
       </div>
@@ -407,9 +472,15 @@ export default function AccountsPage() {
       <div className="grid gap-6 md:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">{providerConfig.cardTitle}</CardTitle>
+            <CardTitle className="text-base">
+              {providerConfig
+                ? providerConfig.cardTitle
+                : "连接 Gmail（Google OAuth 2.0）"}
+            </CardTitle>
             <CardDescription>
-              验证连通性通过后才会保存加密凭据并初始化文件夹
+              {providerConfig
+                ? "验证连通性通过后才会保存加密凭据并初始化文件夹"
+                : "通过 Google 官方授权页面完成安全连接，支持 HTTP 出站代理与自动令牌刷新"}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -419,29 +490,46 @@ export default function AccountsPage() {
                 <div
                   role="group"
                   aria-label="选择邮箱服务商"
-                  className="grid grid-cols-2 gap-2"
+                  className="grid grid-cols-3 gap-2"
                 >
-                  {(["imap_qq", "imap_gmail"] as const).map((providerKey) => {
-                    const cfg = IMAP_PROVIDER_CONFIGS[providerKey];
-                    const active = selectedProvider === providerKey;
+                  {(
+                    [
+                      {
+                        key: "imap_qq" as const,
+                        label: IMAP_PROVIDER_CONFIGS.imap_qq.label,
+                        sub: IMAP_PROVIDER_CONFIGS.imap_qq.connectingHost,
+                      },
+                      {
+                        key: "imap_gmail" as const,
+                        label: "Gmail 密码",
+                        sub: IMAP_PROVIDER_CONFIGS.imap_gmail.connectingHost,
+                      },
+                      {
+                        key: "gmail_oauth" as const,
+                        label: "Gmail OAuth",
+                        sub: gmailOAuthEnabled ? "REST API" : "未配置凭据",
+                      },
+                    ]
+                  ).map((item) => {
+                    const active = selectedMode === item.key;
                     return (
                       <button
-                        key={providerKey}
+                        key={item.key}
                         type="button"
                         aria-pressed={active}
                         onClick={() => {
-                          setSelectedProvider(providerKey);
+                          setSelectedMode(item.key);
                           setFeedback(null);
                         }}
-                        className={`rounded-xl border px-3 py-2 text-left text-xs font-medium transition-all ${
+                        className={`rounded-xl border px-2.5 py-2 text-left text-xs font-medium transition-all ${
                           active
                             ? "border-primary bg-primary/12 text-primary shadow-sm dark:bg-primary/20 dark:text-indigo-200"
                             : "border-border/70 bg-white/50 text-muted-foreground hover:bg-white/80 dark:border-white/10 dark:bg-slate-900/40 dark:hover:bg-slate-900/70"
                         }`}
                       >
-                        <div className="font-semibold">{cfg.label}</div>
-                        <div className="mt-0.5 text-[11px] opacity-80">
-                          {cfg.connectingHost}
+                        <div className="truncate font-semibold">{item.label}</div>
+                        <div className="mt-0.5 truncate text-[10px] opacity-80">
+                          {item.sub}
                         </div>
                       </button>
                     );
@@ -449,29 +537,35 @@ export default function AccountsPage() {
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <Label htmlFor="imap-email">{providerConfig.emailLabel}</Label>
-                <Input
-                  id="imap-email"
-                  type="email"
-                  placeholder={providerConfig.emailPlaceholder}
-                  required
-                  value={emailAddress}
-                  onChange={(e) => setEmailAddress(e.target.value)}
-                />
-              </div>
+              {providerConfig && (
+                <>
+                  <div className="space-y-2">
+                    <Label htmlFor="imap-email">{providerConfig.emailLabel}</Label>
+                    <Input
+                      id="imap-email"
+                      type="email"
+                      placeholder={providerConfig.emailPlaceholder}
+                      required
+                      value={emailAddress}
+                      onChange={(e) => setEmailAddress(e.target.value)}
+                    />
+                  </div>
 
-              <div className="space-y-2">
-                <Label htmlFor="imap-auth-code">{providerConfig.secretLabel}</Label>
-                <Input
-                  id="imap-auth-code"
-                  type="password"
-                  placeholder={providerConfig.secretPlaceholder}
-                  required
-                  value={authCode}
-                  onChange={(e) => setAuthCode(e.target.value)}
-                />
-              </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="imap-auth-code">
+                      {providerConfig.secretLabel}
+                    </Label>
+                    <Input
+                      id="imap-auth-code"
+                      type="password"
+                      placeholder={providerConfig.secretPlaceholder}
+                      required
+                      value={authCode}
+                      onChange={(e) => setAuthCode(e.target.value)}
+                    />
+                  </div>
+                </>
+              )}
 
               <div className="space-y-2">
                 <Label htmlFor="sync-months">首次历史邮件回填范围</Label>
@@ -497,12 +591,34 @@ export default function AccountsPage() {
                 <span>开启后续 AI 自动分类与摘要（受本地敏感规则保护）</span>
               </label>
 
-              <Button type="submit" className="w-full" disabled={submitting}>
-                <KeyRound className="h-4 w-4" />
-                {submitting
-                  ? `正在连接 ${providerConfig.connectingHost} 验证…`
-                  : "验证并加密绑定"}
-              </Button>
+              {isOAuthMode ? (
+                <div className="space-y-2">
+                  <Button
+                    type="submit"
+                    className="w-full"
+                    disabled={startingOAuth || !gmailOAuthEnabled}
+                  >
+                    <KeyRound className="h-4 w-4" />
+                    {startingOAuth
+                      ? "正在跳转 Google 授权页面…"
+                      : "使用 Google 账号安全授权连接"}
+                  </Button>
+                  {!gmailOAuthEnabled && (
+                    <p className="text-xs text-muted-foreground">
+                      当前后端未配置 Google OAuth 客户端凭据，请先在 <code>.env</code> 中填写{" "}
+                      <code>GOOGLE_OAUTH_CLIENT_ID</code> 与{" "}
+                      <code>GOOGLE_OAUTH_CLIENT_SECRET</code>，或切换至「Gmail 密码」使用应用专用密码接入。
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <Button type="submit" className="w-full" disabled={submitting}>
+                  <KeyRound className="h-4 w-4" />
+                  {submitting
+                    ? `正在连接 ${providerConfig?.connectingHost} 验证…`
+                    : "验证并加密绑定"}
+                </Button>
+              )}
             </form>
           </CardContent>
         </Card>
@@ -597,6 +713,21 @@ export default function AccountsPage() {
                         <Pencil className="h-3.5 w-3.5" />
                         编辑设置
                       </Button>
+                      {acc.connection_status === "reauth_required" && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={startingOAuth || !gmailOAuthEnabled}
+                          onClick={() =>
+                            void handleStartGmailOAuth({
+                              aiEnabledOverride: acc.ai_enabled,
+                            })
+                          }
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          重新授权 Google
+                        </Button>
+                      )}
                       {connected && (
                         <>
                           <Button
