@@ -26,6 +26,15 @@ export interface UserProfile {
 
 export type ImapAccountProvider = "imap_qq" | "imap_gmail";
 
+export interface AccountCapabilities {
+  gmail_oauth_enabled: boolean;
+}
+
+export interface GmailOAuthAuthorizeResult {
+  authorize_url: string;
+  state_expires_in: number;
+}
+
 export interface EmailAccountItem {
   id: string;
   workspace_id: string;
@@ -725,6 +734,27 @@ export function createApiClient(options?: {
 
     listAccounts(): Promise<EmailAccountItem[]> {
       return requestJson<EmailAccountItem[]>("/accounts");
+    },
+
+    getAccountCapabilities(): Promise<AccountCapabilities> {
+      return requestJson<AccountCapabilities>("/accounts/capabilities");
+    },
+
+    getGmailOAuthAuthorizeUrl(params?: {
+      ai_enabled?: boolean;
+      sync_months?: number;
+    }): Promise<GmailOAuthAuthorizeResult> {
+      const qs = new URLSearchParams();
+      if (params?.ai_enabled !== undefined) {
+        qs.set("ai_enabled", String(params.ai_enabled));
+      }
+      if (params?.sync_months !== undefined) {
+        qs.set("sync_months", String(params.sync_months));
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return requestJson<GmailOAuthAuthorizeResult>(
+        `/accounts/gmail/oauth/authorize${suffix}`
+      );
     },
 
     /** 部分更新邮箱账号，别名和色标传 null 可清除原值。 */

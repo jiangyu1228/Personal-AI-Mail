@@ -115,6 +115,39 @@ export function getAccountColorClasses(tag?: AccountColorTag | null): string {
     : ACCOUNT_COLOR_CLASSES.slate;
 }
 
+/** 将 Google OAuth 回调重定向查询参数映射为用户可读提示（URL 不含任何敏感信息）。 */
+export function formatOAuthCallbackFeedback(
+  oauthStatus: string | null,
+  reason?: string | null
+): { type: "ok" | "err"; text: string } | null {
+  if (oauthStatus === "success") {
+    return {
+      type: "ok",
+      text: "Google OAuth 授权成功，已安全加密保存令牌并连接 Gmail 账号。",
+    };
+  }
+  if (oauthStatus !== "error") {
+    return null;
+  }
+  const reasonMap: Record<string, string> = {
+    access_denied: "已取消 Google OAuth 授权。",
+    invalid_state: "授权会话已过期或无效，请重新发起 Google OAuth 授权。",
+    account_provider_mismatch:
+      "该 Gmail 地址已通过其他方式（如应用专用密码）绑定，请沿用原方式连接。",
+    workspace_forbidden: "当前用户已无权访问发起授权时的工作区，已中止绑定。",
+    oauth_connection_failed:
+      "连接 Google OAuth 服务超时，请检查后端网络或 OUTBOUND_HTTP_PROXY 代理配置。",
+    oauth_invalid_grant: "Google 授权码已过期，请重新点击授权按钮。",
+    state_store_unavailable: "后端 Redis 状态存储暂不可用，请稍后重试。",
+  };
+  return {
+    type: "err",
+    text:
+      (reason && reasonMap[reason]) ||
+      `Google OAuth 授权未完成（${reason || "未知错误"}），请重试。`,
+  };
+}
+
 /** 在已连接账号中依次选择指定账号、默认发件账号或首个可用账号。 */
 export function pickSenderAccount(
   accounts: EmailAccountItem[],

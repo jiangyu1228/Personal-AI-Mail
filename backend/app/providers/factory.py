@@ -2,6 +2,7 @@ from collections.abc import Callable
 
 from app.core.exceptions import AppError
 from app.providers.base import MailProvider, MailSender
+from app.providers.gmail_api import GmailApiSender
 from app.providers.imap_gmail import GmailImapProvider
 from app.providers.imap_qq import QQImapProvider
 from app.providers.smtp_gmail import GmailSmtpProvider
@@ -34,6 +35,8 @@ def build_mail_sender(
         return QQSmtpProvider(email_address=email_address, auth_code=auth_code)
     if provider in {"imap_gmail", "smtp_gmail"}:
         return GmailSmtpProvider(email_address=email_address, auth_code=auth_code)
+    if provider == "gmail_oauth":
+        return GmailApiSender(email_address=email_address, access_token=auth_code)
     raise AppError(
         f"暂不支持该邮箱服务商的发信能力: {provider}",
         code="unsupported_sender_provider",

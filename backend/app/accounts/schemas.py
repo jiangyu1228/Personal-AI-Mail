@@ -80,3 +80,16 @@ class MailFolderOut(BaseModel):
     name: str
     is_sync_enabled: bool
     created_at: datetime
+
+
+class AccountCapabilitiesOut(BaseModel):
+    """对外返回当前服务端已启用的账号接入能力开关。"""
+
+    gmail_oauth_enabled: bool
+
+
+class GmailOAuthAuthorizeOut(BaseModel):
+    """Google OAuth 2.0 授权发起响应，仅返回跳转地址与 state 有效期。"""
+
+    authorize_url: str
+    state_expires_in: int

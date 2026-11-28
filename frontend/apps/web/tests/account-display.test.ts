@@ -5,6 +5,7 @@ import {
   ACCOUNT_COLOR_LABELS,
   ACCOUNT_COLOR_TAGS,
   IMAP_PROVIDER_CONFIGS,
+  formatOAuthCallbackFeedback,
   getAccountColorClasses,
   getProviderBadgeClasses,
   getProviderLabel,
@@ -100,4 +101,23 @@ test("provider display helpers cover QQ, Gmail IMAP, Gmail OAuth and fallback va
       step.includes("[Gmail]/All Mail")
     )
   );
+});
+
+test("formatOAuthCallbackFeedback maps success and safe error reasons", () => {
+  assert.equal(formatOAuthCallbackFeedback(null), null);
+  const ok = formatOAuthCallbackFeedback("success");
+  assert.equal(ok?.type, "ok");
+  assert.match(ok?.text || "", /授权成功/);
+
+  const invalidState = formatOAuthCallbackFeedback("error", "invalid_state");
+  assert.equal(invalidState?.type, "err");
+  assert.match(invalidState?.text || "", /过期|无效/);
+
+  const mismatch = formatOAuthCallbackFeedback("error", "account_provider_mismatch");
+  assert.equal(mismatch?.type, "err");
+  assert.match(mismatch?.text || "", /其他方式/);
+
+  const unknown = formatOAuthCallbackFeedback("error", "unexpected_code");
+  assert.equal(unknown?.type, "err");
+  assert.match(unknown?.text || "", /unexpected_code/);
 });

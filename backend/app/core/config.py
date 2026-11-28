@@ -66,11 +66,29 @@ class Settings(BaseSettings):
     llm_max_input_chars: int = 8000
     ai_auto_analyze_after_sync: bool = True
 
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = ""
+    google_oauth_redirect_uri: str = "http://localhost:8000/accounts/gmail/oauth/callback"
+    google_oauth_frontend_redirect: str = "http://localhost:3000/accounts"
+    google_oauth_scopes: str = "openid email https://www.googleapis.com/auth/gmail.modify"
+    google_oauth_state_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+    google_oauth_timeout_seconds: float = Field(default=20.0, gt=0)
+    outbound_http_proxy: str | None = None
+
     @field_validator("sync_interval_seconds", mode="before")
     @classmethod
     def _parse_optional_sync_interval(cls, value: object) -> object:
         """Compose 传入空值时沿用分钟间隔。"""
         return None if value == "" else value
+
+    @field_validator("outbound_http_proxy", mode="before")
+    @classmethod
+    def _parse_optional_outbound_proxy(cls, value: object) -> object:
+        """空字符串代理配置视为未启用代理。"""
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
 
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> "Settings":
