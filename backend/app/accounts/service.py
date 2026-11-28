@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
+import hashlib
 import logging
+import re
 import secrets
 import uuid
 
@@ -29,6 +31,7 @@ from app.providers.gmail_oauth import (
     OAuthStateStore,
     build_google_authorize_url,
     generate_pkce_pair,
+    pkce_code_challenge,
 )
 from app.providers.imap_gmail import (
     is_noselect_folder,
@@ -36,6 +39,9 @@ from app.providers.imap_gmail import (
 )
 
 logger = logging.getLogger("app.accounts")
+
+_OAUTH_NONCE = re.compile(r"[A-Za-z0-9_-]{43}")
+_OAUTH_BROWSER_PROOF = re.compile(r"[0-9a-f]{64}")
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -89,6 +95,20 @@ def _lock_workspace_for_account_write(db: Session, workspace_id: uuid.UUID) -> N
         return
 
     raise NotFoundError("工作区不存在")
+
+
+def _advance_oauth_authorization_revision(db: Session, workspace_id: uuid.UUID) -> int:
+    """持有工作区写锁时推进授权版本，与该次邮箱账号变更一起提交。"""
+    return db.execute(
+        update(Workspace)
+        .where(Workspace.id == workspace_id)
+        .values(
+            oauth_authorization_revision=Workspace.oauth_authorization_revision + 1,
+            updated_at=Workspace.updated_at,
+        )
+        .returning(Workspace.oauth_authorization_revision)
+        .execution_options(synchronize_session=False)
+    ).scalar_one()
 
 
 def bind_imap_account(
@@ -325,14 +345,17 @@ def list_account_folders(
 def disconnect_account(
     db: Session, *, workspace_id: uuid.UUID, account_id: uuid.UUID
 ) -> EmailAccount:
-    """断开邮箱账号连接并销毁已保存的加密授权码凭据。"""
+    """先写入账号状态再删除凭据，与 Gmail 令牌刷新保持同一加锁顺序。"""
     account = get_workspace_account(
         db, workspace_id=workspace_id, account_id=account_id, for_write=True
     )
+    if account.provider == "gmail_oauth":
+        account.oauth_authorization_revision = _advance_oauth_authorization_revision(db, workspace_id)
+    account.connection_status = "disconnected"
+    db.flush()
     db.execute(
         delete(AccountCredential).where(AccountCredential.account_id == account.id)
     )
-    account.connection_status = "disconnected"
     db.commit()
     db.refresh(account)
     return account
@@ -347,47 +370,122 @@ def is_gmail_oauth_enabled() -> bool:
     )
 
 
-def create_gmail_oauth_authorize_url(
+def _oauth_launch_key(ticket: str, browser_proof: str, frontend_origin: str) -> str:
+    """用发起端独立持有的证明及来源绑定票据，错误请求无法消费有效票据。"""
+    binding = f"{ticket}:{browser_proof}:{frontend_origin}"
+    return "launch:" + hashlib.sha256(binding.encode()).hexdigest()
+
+
+def _oauth_callback_key(state: str, browser_nonce: str) -> str:
+    """把 state 和浏览器凭证共同作为一次性消费键，错误浏览器无法取走正确的状态。"""
+    return "callback:" + hashlib.sha256(f"{state}:{browser_nonce}".encode("ascii")).hexdigest()
+
+
+def create_gmail_oauth_launch(
+    db: Session,
     *,
     user_id: uuid.UUID,
+    user_token_version: int,
     workspace_id: uuid.UUID,
     ai_enabled: bool,
     sync_months: int,
+    target_account_id: uuid.UUID | None,
+    browser_proof: str,
+    frontend_origin: str,
     state_store: OAuthStateStore,
 ) -> tuple[str, int]:
-    """生成带 PKCE S256 与一次性 state 的 Google OAuth 2.0 授权跳转 URL。"""
+    """由已鉴权的前端领取一次性表单凭证，重授权目标先按工作区校验。"""
     settings = get_settings()
-    client_id = settings.google_oauth_client_id.strip()
-    client_secret = settings.google_oauth_client_secret.strip()
-    if not client_id or not client_secret:
+    if not is_gmail_oauth_enabled():
         raise AppError(
             "服务端尚未配置 Google OAuth 凭据（GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET）",
             code="oauth_not_configured",
             status_code=400,
         )
 
-    state = secrets.token_urlsafe(32)
-    code_verifier, code_challenge = generate_pkce_pair()
+    if not _OAUTH_BROWSER_PROOF.fullmatch(browser_proof):
+        raise AppError("授权会话证明无效，请重新发起授权", code="invalid_browser_proof", status_code=400)
+
+    if target_account_id is not None:
+        account = get_workspace_account(db, workspace_id=workspace_id, account_id=target_account_id)
+        if account.provider != "gmail_oauth":
+            raise ConflictError("目标账号使用其他方式连接", code="account_provider_mismatch")
+    authorization_revision = db.scalar(
+        select(Workspace.oauth_authorization_revision).where(Workspace.id == workspace_id)
+    )
+    db.rollback()
+    if authorization_revision is None:
+        raise NotFoundError("工作区不存在")
+
+    launch_ticket = secrets.token_urlsafe(32)
+    code_verifier, _ = generate_pkce_pair()
     ttl_seconds = settings.google_oauth_state_ttl_seconds
     state_store.save(
-        state,
+        _oauth_launch_key(launch_ticket, browser_proof, frontend_origin),
         OAuthStatePayload(
             user_id=str(user_id),
             workspace_id=str(workspace_id),
             code_verifier=code_verifier,
             ai_enabled=ai_enabled,
             sync_months=max(1, min(int(sync_months), 12)),
+            user_token_version=user_token_version,
+            target_account_id=str(target_account_id) if target_account_id is not None else None,
+            authorization_revision=authorization_revision,
         ),
         ttl_seconds=ttl_seconds,
     )
+    return launch_ticket, ttl_seconds
+
+
+def launch_gmail_oauth(
+    ticket: str, *, browser_proof: str, frontend_origin: str, state_store: OAuthStateStore
+) -> tuple[str, str, str] | None:
+    """消费启动凭证，并生成绑定本次顶层导航浏览器的 Google 授权地址。"""
+    if not _OAUTH_NONCE.fullmatch(ticket) or not _OAUTH_BROWSER_PROOF.fullmatch(browser_proof):
+        return None
+    payload = state_store.consume(_oauth_launch_key(ticket, browser_proof, frontend_origin))
+    if payload is None:
+        return None
+    settings = get_settings()
+    state = secrets.token_urlsafe(32)
+    browser_nonce = secrets.token_urlsafe(32)
+    state_store.save(
+        _oauth_callback_key(state, browser_nonce),
+        payload,
+        ttl_seconds=settings.google_oauth_state_ttl_seconds,
+    )
     authorize_url = build_google_authorize_url(
-        client_id=client_id,
+        client_id=settings.google_oauth_client_id.strip(),
         redirect_uri=settings.google_oauth_redirect_uri.strip(),
         scopes=settings.google_oauth_scopes.strip(),
         state=state,
-        code_challenge=code_challenge,
+        code_challenge=pkce_code_challenge(payload.code_verifier),
     )
-    return authorize_url, ttl_seconds
+    return authorize_url, state, browser_nonce
+
+
+def _oauth_member_is_active(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    token_version: int,
+    for_write: bool = False,
+) -> bool:
+    """检查原发起人及其 JWT 版本，写入时锁定用户和成员行直至提交。"""
+    stmt = (
+        select(WorkspaceMember.id)
+        .join(User, User.id == WorkspaceMember.user_id)
+        .where(
+            WorkspaceMember.user_id == user_id,
+            WorkspaceMember.workspace_id == workspace_id,
+            User.is_active.is_(True),
+            User.token_version == token_version,
+        )
+    )
+    if for_write:
+        stmt = stmt.with_for_update(read=True, of=(User, WorkspaceMember))
+    return db.scalar(stmt) is not None
 
 
 def complete_gmail_oauth_callback(
@@ -395,6 +493,7 @@ def complete_gmail_oauth_callback(
     *,
     code: str | None,
     state: str | None,
+    browser_nonce: str | None,
     error: str | None,
     state_store: OAuthStateStore,
     oauth_client: GoogleOAuthClient,
@@ -404,11 +503,16 @@ def complete_gmail_oauth_callback(
 
     返回 `(is_ok, code_or_reason)`，供回调路由构造不含任何敏感信息的前端重定向地址。
     """
-    if not state or not state.strip():
+    if (
+        not state
+        or not _OAUTH_NONCE.fullmatch(state)
+        or not browser_nonce
+        or not _OAUTH_NONCE.fullmatch(browser_nonce)
+    ):
         return False, "invalid_state"
 
     try:
-        state_payload = state_store.consume(state.strip())
+        state_payload = state_store.consume(_oauth_callback_key(state, browser_nonce))
     except AppError:
         return False, "state_store_unavailable"
 
@@ -420,25 +524,26 @@ def complete_gmail_oauth_callback(
     if not code or not code.strip():
         return False, "missing_code"
 
+    authorization_revision = state_payload.authorization_revision
+    if type(authorization_revision) is not int or authorization_revision < 0:
+        return False, "invalid_state"
     try:
         user_uuid = uuid.UUID(state_payload.user_id)
         workspace_uuid = uuid.UUID(state_payload.workspace_id)
-    except ValueError:
+        target_id = (
+            uuid.UUID(state_payload.target_account_id) if state_payload.target_account_id else None
+        )
+    except (AttributeError, TypeError, ValueError):
         return False, "invalid_state"
 
-    # 短事务 fail-closed 复核授权发起用户与工作区成员关系仍然有效
-    member_ok = db.scalar(
-        select(WorkspaceMember.id)
-        .join(User, User.id == WorkspaceMember.user_id)
-        .where(
-            WorkspaceMember.user_id == user_uuid,
-            WorkspaceMember.workspace_id == workspace_uuid,
-            User.is_active.is_(True),
-        )
+    member_ok = _oauth_member_is_active(
+        db,
+        user_id=user_uuid,
+        workspace_id=workspace_uuid,
+        token_version=state_payload.user_token_version,
     )
-    if db.in_transaction():
-        db.commit()
-    if member_ok is None:
+    db.rollback()
+    if not member_ok:
         return False, "workspace_forbidden"
 
     # 无数据库事务下执行 Google Token 换取与 Gmail Profile 查询
@@ -462,16 +567,34 @@ def complete_gmail_oauth_callback(
     try:
         _lock_workspace_for_account_write(db, workspace_uuid)
     except NotFoundError:
+        db.rollback()
+        return False, "workspace_forbidden"
+    if not _oauth_member_is_active(
+        db,
+        user_id=user_uuid,
+        workspace_id=workspace_uuid,
+        token_version=state_payload.user_token_version,
+        for_write=True,
+    ):
+        db.rollback()
         return False, "workspace_forbidden"
 
-    account = db.scalar(
+    account_query = (
         select(EmailAccount)
-        .where(
-            EmailAccount.workspace_id == workspace_uuid,
-            EmailAccount.email_address == normalized_email,
-        )
+        .where(EmailAccount.workspace_id == workspace_uuid)
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
+    if target_id is not None:
+        account = db.scalar(account_query.where(EmailAccount.id == target_id))
+        if account is None or account.provider != "gmail_oauth":
+            db.rollback()
+            return False, "oauth_target_unavailable"
+        if account.email_address.lower() != normalized_email:
+            db.rollback()
+            return False, "oauth_account_mismatch"
+    else:
+        account = db.scalar(account_query.where(EmailAccount.email_address == normalized_email))
     if account is not None and account.provider != "gmail_oauth":
         db.rollback()
         return False, "account_provider_mismatch"
@@ -479,6 +602,9 @@ def complete_gmail_oauth_callback(
     preserved_refresh_token: str | None = None
     existing_cred: AccountCredential | None = None
     if account is not None:
+        if account.oauth_authorization_revision > authorization_revision:
+            db.rollback()
+            return False, "oauth_target_changed"
         existing_cred = db.scalar(
             select(AccountCredential).where(AccountCredential.account_id == account.id)
         )
@@ -496,6 +622,7 @@ def complete_gmail_oauth_callback(
         scope=token_result.scope,
     )
     ciphertext, key_version, credential_format, token_expires_at = envelope.to_encrypted()
+    next_revision = _advance_oauth_authorization_revision(db, workspace_uuid)
 
     if account is None:
         account = EmailAccount(
@@ -504,6 +631,7 @@ def complete_gmail_oauth_callback(
             email_address=normalized_email,
             auth_type="oauth2",
             connection_status="connected",
+            oauth_authorization_revision=next_revision,
             ai_enabled=state_payload.ai_enabled,
             initial_cutoff_at=cutoff_at,
         )
@@ -511,11 +639,13 @@ def complete_gmail_oauth_callback(
         db.flush()
     else:
         account.connection_status = "connected"
+        account.oauth_authorization_revision = next_revision
         account.auth_type = "oauth2"
-        account.ai_enabled = state_payload.ai_enabled
-        existing_cutoff = _as_utc(account.initial_cutoff_at)
-        if existing_cutoff is None or cutoff_at < existing_cutoff:
-            account.initial_cutoff_at = cutoff_at
+        if target_id is None:
+            account.ai_enabled = state_payload.ai_enabled
+            existing_cutoff = _as_utc(account.initial_cutoff_at)
+            if existing_cutoff is None or cutoff_at < existing_cutoff:
+                account.initial_cutoff_at = cutoff_at
         db.flush()
 
     if existing_cred is None:
@@ -551,7 +681,7 @@ def complete_gmail_oauth_callback(
             )
         )
 
-    if state_payload.ai_enabled:
+    if account.ai_enabled:
         ensure_default_filter_rules_initialized(
             db, workspace_id=workspace_uuid, commit=False
         )

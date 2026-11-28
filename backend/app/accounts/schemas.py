@@ -89,7 +89,8 @@ class AccountCapabilitiesOut(BaseModel):
 
 
 class GmailOAuthAuthorizeOut(BaseModel):
-    """Google OAuth 2.0 授权发起响应，仅返回跳转地址与 state 有效期。"""
+    """Google OAuth 启动表单的提交地址、一次性凭证和有效期。"""
 
     authorize_url: str
+    launch_ticket: str
     state_expires_in: int

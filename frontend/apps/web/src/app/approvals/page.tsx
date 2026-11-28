@@ -35,6 +35,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
+  ApiClientError,
   apiClient,
   type ApprovalItem,
   type EmailAccountItem,
@@ -56,9 +57,9 @@ function formatExecutionStage(stage?: string): string {
     case "claimed":
       return "已抢占执行锁（尚未发起外部协议请求）";
     case "remote_io_started":
-      return "外部协议调用途中中断（SMTP/IMAP 已发起）";
+      return "外部邮箱操作结果待确认";
     case "remote_partial":
-      return "远端部分文件夹批次已移入垃圾箱";
+      return "已确认部分远端垃圾箱操作";
     case "local_cleanup":
       return "本地墓碑与数据清理阶段";
     case "completed":
@@ -123,6 +124,7 @@ export default function ApprovalsAuditPage() {
     approvalId: string;
     resolution: ReconcileResolution;
     note: string;
+    expectedUpdatedAt: string;
   } | null>(null);
   const [activeSendConfirm, setActiveSendConfirm] =
     useState<ApprovalItem | null>(null);
@@ -192,6 +194,7 @@ export default function ApprovalsAuditPage() {
       await apiClient.reconcileApproval(reconcileDraft.approvalId, {
         resolution: reconcileDraft.resolution,
         note: reconcileDraft.note,
+        expected_updated_at: reconcileDraft.expectedUpdatedAt,
       });
       setNotice(
         reconcileDraft.resolution === "mark_executed"
@@ -201,6 +204,10 @@ export default function ApprovalsAuditPage() {
       setReconcileDraft(null);
       await loadData();
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        setReconcileDraft(null);
+        await loadData();
+      }
       setError(err instanceof Error ? err.message : "人工核对结案失败");
     } finally {
       setReconcilingId(null);
@@ -434,43 +441,55 @@ export default function ApprovalsAuditPage() {
                             <div className="rounded-xl border border-amber-300/80 bg-amber-50/80 p-3 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-200">
                               <p className="flex items-center gap-1.5 font-medium">
                                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                                执行途中异常中断，严禁自动重发或自动重试，请人工核实外部结果后结案
+                                请核实邮箱服务商记录后人工结案
                               </p>
                               <p className="mt-1">
                                 中断阶段：{formatExecutionStage(p.execution?.stage)}
                               </p>
                               <p className="mt-0.5">
                                 {isDelete
-                                  ? "核对指引：请先登录 QQ 邮箱检查远端「已删除 / 垃圾箱」与原文件夹状态，确认后再选择结案动作。"
-                                  : "核对指引：请先登录 QQ 邮箱检查「已发送」文件夹确认邮件是否已实际发出，确认后再选择结案动作（切勿在核实前重发）。"}
+                                  ? "请登录对应邮箱，检查「已删除 / 垃圾箱」及原文件夹，并核对本地邮件状态。"
+                                  : "请登录发件邮箱，检查「已发送」中是否有此邮件。核实后再结案。"}
                               </p>
+                              {p.execution?.gmail_trash_in_flight && (
+                                <p className="mt-0.5">还有一封 Gmail 邮件的远端结果待确认。</p>
+                              )}
                             </div>
                           )}
 
                           {completedBatches.length > 0 &&
                             (item.status === "needs_reconciliation" ||
-                              item.status === "failed") && (
+                              item.status === "failed" ||
+                              p.execution?.gmail_receipt_after_resolution) && (
                               <div className="rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                                 <p className="font-medium text-foreground">
                                   已完成远端移入垃圾箱批次（累计{" "}
                                   {p.remote_trashed_count ?? totalBatchMoved} 封）：
                                 </p>
+                                {p.execution?.gmail_receipt_after_resolution && !p.execution.gmail_trash_rejected && (
+                                  <p>结案后收到 Gmail 回执，已补记到下方结果。</p>
+                                )}
                                 <ul className="mt-1 list-disc space-y-0.5 pl-4">
                                   {completedBatches.map((batch, idx) => (
                                     <li
                                       key={`${batch.account_id}-${batch.folder_remote_id}-${idx}`}
                                     >
-                                      文件夹{" "}
-                                      <span className="font-mono text-foreground">
-                                        {batch.folder_remote_id}
-                                      </span>
-                                      ：已移入 {batch.moved_count} 封（UIDVALIDITY{" "}
-                                      {batch.uid_validity}）
+                                      {batch.gmail_ids
+                                        ? `Gmail 已确认 ${batch.gmail_ids.length} 封，其中移入垃圾箱 ${batch.moved_count} 封`
+                                        : `${batch.folder_remote_id} 已移入 ${batch.moved_count} 封（UIDVALIDITY ${batch.uid_validity}）`}
                                     </li>
                                   ))}
                                 </ul>
                               </div>
                             )}
+
+                          {p.execution?.gmail_trash_rejected && (
+                            <p className="text-xs text-muted-foreground">
+                              {p.execution.gmail_receipt_after_resolution
+                                ? "结案后收到 Gmail 回执，确认最后一次移信请求被拒绝。"
+                                : "Gmail 已拒绝最后一次移信请求。"}
+                            </p>
+                          )}
 
                           {p.error_code && item.status === "failed" && (
                             <p className="text-xs text-rose-600 dark:text-rose-400">
@@ -491,10 +510,10 @@ export default function ApprovalsAuditPage() {
                                 {reconcileDraft.resolution === "mark_executed"
                                   ? isDelete
                                     ? "二次确认：您已核实远端垃圾箱/邮件状态，确认将该删信审批单标记为「已执行」？"
-                                    : "二次确认：您已核实 QQ 邮箱「已发送」记录，确认将该发信审批单标记为「已执行」？"
+                                    : "是否标记为「已执行」？请确认发件邮箱的「已发送」里有此邮件。"
                                   : isDelete
                                     ? "二次确认：您已核实远端与本地状态，确认将该删信审批单标记为「执行失败」？"
-                                    : "二次确认：您已核实 QQ 邮箱「已发送」中无此邮件，确认标记为「执行失败」（结案后可重新编辑再发）？"}
+                                    : "是否标记为「执行失败」？请确认发件邮箱的「已发送」里没有此邮件。"}
                               </p>
                               <Input
                                 value={reconcileDraft.note}
@@ -506,7 +525,7 @@ export default function ApprovalsAuditPage() {
                                   )
                                 }
                                 maxLength={500}
-                                placeholder="可选：填写人工核对备注（如：已查 QQ 发件箱确认未发出）"
+                                placeholder="可选：填写人工核对备注"
                                 className="h-8 text-xs"
                               />
                               <div className="flex items-center gap-2">
@@ -580,6 +599,7 @@ export default function ApprovalsAuditPage() {
                                     approvalId: item.id,
                                     resolution: "mark_executed",
                                     note: "",
+                                    expectedUpdatedAt: item.updated_at,
                                   })
                                 }
                               >
@@ -595,6 +615,7 @@ export default function ApprovalsAuditPage() {
                                     approvalId: item.id,
                                     resolution: "mark_failed",
                                     note: "",
+                                    expectedUpdatedAt: item.updated_at,
                                   })
                                 }
                               >

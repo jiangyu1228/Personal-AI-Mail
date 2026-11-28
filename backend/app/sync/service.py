@@ -1,8 +1,9 @@
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 import logging
 import threading
+from typing import Any
 import uuid
 
 from sqlalchemy import select, update
@@ -24,7 +25,7 @@ from app.models.sync import SyncRun, SyncState
 from app.providers.base import FetchBatchResult, FetchedRawMessage, FolderStatus
 from app.providers.credentials import CredentialEnvelope
 from app.providers.factory import MailProviderBuilder
-from app.providers.gmail_api import GmailApiProvider
+from app.providers.gmail_api import GmailApiProvider, GmailPageTokenError
 from app.providers.gmail_oauth import (
     GoogleOAuthClient,
     ensure_fresh_gmail_oauth_token,
@@ -65,6 +66,82 @@ class _PreparedItem:
     parsed: ParsedEmail
     raw_storage_key: str
     attachment_storage_keys: list[str]
+
+
+@dataclass
+class _GmailSyncCheckpoint:
+    """保留一页的待处理邮件、下一页位置和同一次查询的时间窗口。"""
+
+    mode: str
+    cutoff_date: date
+    remaining_ids: list[str]
+    next_page_token: str | None = None
+    target_cursor: str | None = None
+    more_pages: bool = True
+    reconcile_after_history: bool = False
+
+    @classmethod
+    def restore(
+        cls, resume: dict[str, Any], cursor: str | None, requested_mode: str, cutoff_date: date
+    ) -> "_GmailSyncCheckpoint":
+        """继续分页或以旧游标为界执行一次对账，修复旧版截断可能遗漏的邮件。"""
+        paginated = resume.get("gmail_paging_version") == 1
+        saved_mode = resume.get("mode")
+        remaining_ids = list(dict.fromkeys(resume.get("remaining_gmail_ids") or []))
+        if paginated and saved_mode and (requested_mode != "initial" or saved_mode == "initial"):
+            return cls(
+                mode=saved_mode,
+                cutoff_date=date.fromisoformat(resume["cutoff_date"]),
+                remaining_ids=remaining_ids,
+                next_page_token=resume.get("next_page_token"),
+                target_cursor=resume.get("target_cursor"),
+                more_pages=bool(resume.get("more_pages")),
+                reconcile_after_history=bool(resume.get("reconcile_after_history")),
+            )
+        recover_legacy = not paginated and bool(cursor) and requested_mode != "initial"
+        if recover_legacy or (cursor and requested_mode in {"auto", "incremental"}):
+            mode = "incremental"
+        elif requested_mode == "reconcile":
+            mode = "reconcile"
+        else:
+            mode = "initial"
+        return cls(
+            mode=mode,
+            cutoff_date=cutoff_date,
+            remaining_ids=remaining_ids if not paginated and requested_mode != "initial" else [],
+            reconcile_after_history=recover_legacy,
+        )
+
+    def save(
+        self, db: Session, *, workspace_id: uuid.UUID, account_id: uuid.UUID, folder_id: uuid.UUID
+    ) -> None:
+        """与本批邮件同事务提交断点，仅在末页处理完后推进历史游标。"""
+        state = db.scalar(
+            select(SyncState).where(
+                SyncState.workspace_id == workspace_id,
+                SyncState.account_id == account_id,
+                SyncState.folder_id == folder_id,
+            )
+        )
+        if state is None:
+            state = SyncState(
+                workspace_id=workspace_id, account_id=account_id, folder_id=folder_id
+            )
+            db.add(state)
+        resume: dict[str, Any] = {"gmail_paging_version": 1}
+        if self.remaining_ids or self.more_pages:
+            resume.update(
+                mode=self.mode,
+                cutoff_date=self.cutoff_date.isoformat(),
+                remaining_gmail_ids=self.remaining_ids,
+                next_page_token=self.next_page_token,
+                target_cursor=self.target_cursor,
+                more_pages=self.more_pages,
+                reconcile_after_history=self.reconcile_after_history,
+            )
+        elif self.target_cursor:
+            state.remote_cursor = self.target_cursor
+        state.resume_state = resume
 
 
 def _load_known_remote_keys(
@@ -443,6 +520,7 @@ def execute_sync_run(
                 with session_factory() as db:
                     sync_state = db.scalar(
                         select(SyncState).where(
+                            SyncState.workspace_id == workspace_id,
                             SyncState.account_id == account_id,
                             SyncState.folder_id == inbox_target.folder_id,
                         )
@@ -458,85 +536,84 @@ def execute_sync_run(
                         else {}
                     )
 
-                resume_gmail_ids = [
-                    str(gid)
-                    for gid in (existing_resume.get("remaining_gmail_ids") or [])
-                    if str(gid).strip()
-                ]
-                if resume_gmail_ids and requested_mode != "initial":
-                    folder_mode = str(existing_resume.get("mode") or "incremental")
-                    pending_gmail_ids = list(dict.fromkeys(resume_gmail_ids))
-                    target_cursor = (
-                        str(existing_resume.get("target_cursor")).strip()
-                        if existing_resume.get("target_cursor")
-                        else existing_cursor
-                    )
-                elif requested_mode in {"auto", "incremental"} and existing_cursor:
-                    inc_ids, latest_cursor, history_expired = (
-                        gmail_provider.list_history_added_message_ids(existing_cursor)
-                    )
-                    if history_expired:
-                        logger.info(
-                            "Gmail historyId expired, falling back to date window account_id=%s",
-                            account_id,
-                        )
-                        folder_mode = "reconcile"
-                        pending_gmail_ids, target_cursor = (
-                            gmail_provider.list_inbox_message_ids_since(cutoff_date)
-                        )
-                    else:
-                        folder_mode = "incremental"
-                        pending_gmail_ids = inc_ids
-                        target_cursor = latest_cursor or existing_cursor
-                else:
-                    folder_mode = "reconcile" if requested_mode == "reconcile" else "initial"
-                    pending_gmail_ids, target_cursor = (
-                        gmail_provider.list_inbox_message_ids_since(cutoff_date)
-                    )
+                checkpoint = _GmailSyncCheckpoint.restore(
+                    existing_resume, existing_cursor, requested_mode, cutoff_date
+                )
+                resolved_run_mode = checkpoint.mode
+                total_planned = len(checkpoint.remaining_ids)
+                requested_page_tokens: set[str] = set()
+                restarted_pages = False
 
-                resolved_run_mode = folder_mode
-                total_planned = len(pending_gmail_ids)
+                while checkpoint.remaining_ids or checkpoint.more_pages:
+                    if not checkpoint.remaining_ids:
+                        page_token = checkpoint.next_page_token
+                        if page_token:
+                            requested_page_tokens.add(page_token)
+                        try:
+                            if checkpoint.mode == "incremental" and existing_cursor:
+                                page = gmail_provider.list_history_added_message_ids_page(
+                                    existing_cursor, page_token=page_token
+                                )
+                                if page is None:
+                                    logger.info(
+                                        "Gmail historyId expired, falling back to date window account_id=%s",
+                                        account_id,
+                                    )
+                                    checkpoint.mode = "reconcile"
+                                    checkpoint.next_page_token = checkpoint.target_cursor = None
+                                    checkpoint.reconcile_after_history = False
+                                    requested_page_tokens.clear()
+                                    restarted_pages = False
+                                    continue
+                            else:
+                                if not page_token and not checkpoint.target_cursor:
+                                    _, checkpoint.target_cursor = gmail_provider.get_profile()
+                                page = gmail_provider.list_inbox_message_ids_page(
+                                    checkpoint.cutoff_date, page_token=page_token
+                                )
+                            if page.next_page_token in requested_page_tokens:
+                                raise GmailPageTokenError()
+                        except GmailPageTokenError:
+                            if not page_token or restarted_pages:
+                                raise
+                            checkpoint.next_page_token = None
+                            requested_page_tokens.clear()
+                            restarted_pages = True
+                            continue
 
-                with session_factory() as db:
-                    sync_state = db.scalar(
-                        select(SyncState).where(
-                            SyncState.account_id == account_id,
-                            SyncState.folder_id == inbox_target.folder_id,
-                        )
-                    )
-                    if sync_state is None:
-                        sync_state = SyncState(
-                            workspace_id=workspace_id,
-                            account_id=account_id,
-                            folder_id=inbox_target.folder_id,
-                        )
-                        db.add(sync_state)
-                    if pending_gmail_ids:
-                        sync_state.resume_state = {
-                            "mode": folder_mode,
-                            "remaining_gmail_ids": pending_gmail_ids,
-                            "target_cursor": target_cursor,
-                        }
-                    else:
-                        if target_cursor:
-                            sync_state.remote_cursor = target_cursor
-                        sync_state.resume_state = {}
+                        checkpoint.remaining_ids = page.message_ids
+                        checkpoint.next_page_token = page.next_page_token
+                        checkpoint.more_pages = bool(page.next_page_token)
+                        if checkpoint.mode == "incremental" and not checkpoint.more_pages:
+                            checkpoint.target_cursor = page.history_id or existing_cursor
+                            if checkpoint.reconcile_after_history:
+                                checkpoint.mode = "reconcile"
+                                checkpoint.more_pages = True
+                                checkpoint.reconcile_after_history = False
+                        resolved_run_mode = checkpoint.mode
+                        total_planned += len(checkpoint.remaining_ids)
+                        with session_factory() as db:
+                            checkpoint.save(
+                                db,
+                                workspace_id=workspace_id,
+                                account_id=account_id,
+                                folder_id=inbox_target.folder_id,
+                            )
+                            run = db.get(SyncRun, run_id)
+                            progress = {
+                                "total": total_planned,
+                                "processed": total_processed,
+                                "saved": total_saved,
+                            }
+                            if run is not None:
+                                run.mode = resolved_run_mode
+                                run.progress = progress
+                            db.commit()
+                        committed_progress = progress
+                        if not checkpoint.remaining_ids:
+                            continue
 
-                    run = db.get(SyncRun, run_id)
-                    progress = {
-                        "total": total_planned,
-                        "processed": total_processed,
-                        "saved": total_saved,
-                    }
-                    if run is not None:
-                        run.mode = resolved_run_mode
-                        run.progress = progress
-                    db.commit()
-                committed_progress = progress
-
-                offset = 0
-                while offset < len(pending_gmail_ids):
-                    batch_ids = pending_gmail_ids[offset : offset + safe_batch_size]
+                    batch_ids = checkpoint.remaining_ids[:safe_batch_size]
                     batch_key_map = {gid: f"gmail:{gid}" for gid in batch_ids}
                     pre_known = _load_known_remote_keys(
                         session_factory,
@@ -581,8 +658,6 @@ def execute_sync_run(
                                 attachment_storage_keys=att_keys,
                             )
                         )
-
-                    remaining_after_batch = pending_gmail_ids[offset + len(batch_ids) :]
 
                     with get_workspace_storage_lock(workspace_id):
                         with session_factory() as db:
@@ -698,24 +773,13 @@ def execute_sync_run(
                             total_processed += len(batch_ids)
                             total_saved += batch_saved
 
-                            sync_state = db.scalar(
-                                select(SyncState).where(
-                                    SyncState.account_id == account_id,
-                                    SyncState.folder_id == inbox_target.folder_id,
-                                )
+                            checkpoint.remaining_ids = checkpoint.remaining_ids[len(batch_ids) :]
+                            checkpoint.save(
+                                db,
+                                workspace_id=workspace_id,
+                                account_id=account_id,
+                                folder_id=inbox_target.folder_id,
                             )
-                            if sync_state is not None:
-                                if remaining_after_batch:
-                                    sync_state.resume_state = {
-                                        "mode": folder_mode,
-                                        "remaining_gmail_ids": remaining_after_batch,
-                                        "target_cursor": target_cursor,
-                                    }
-                                else:
-                                    if target_cursor:
-                                        sync_state.remote_cursor = target_cursor
-                                    sync_state.resume_state = {}
-
                             run = db.get(SyncRun, run_id)
                             progress = {
                                 "total": total_planned,
@@ -723,6 +787,7 @@ def execute_sync_run(
                                 "saved": total_saved,
                             }
                             if run is not None:
+                                run.mode = resolved_run_mode
                                 run.progress = progress
                             db.commit()
 
@@ -740,7 +805,6 @@ def execute_sync_run(
                             },
                         )
                     publish_status("running")
-                    offset += len(batch_ids)
         else:
             # 阶段 2~4：在 IMAP 会话内逐个文件夹确定游标并分批拉取
             provider = provider_builder(provider_type, email_address, auth_code)

@@ -78,6 +78,7 @@ export function DeleteApprovalConfirmModal({
         received_at: m.received_at,
       }));
   const isTerminalFailed = approval?.status === "failed";
+  const needsReconciliation = approval?.status === "needs_reconciliation";
   const remoteFlag = isPendingConfirm
     ? Boolean(approval.payload.sync_remote_trash)
     : syncRemoteTrash;
@@ -102,7 +103,7 @@ export function DeleteApprovalConfirmModal({
   }
 
   async function handleApproveDelete() {
-    if (!approval || submitting || rejecting || isTerminalFailed) return;
+    if (approval?.status !== "pending" || submitting || rejecting) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -128,7 +129,7 @@ export function DeleteApprovalConfirmModal({
   }
 
   async function handleReject() {
-    if (!approval || submitting || rejecting) return;
+    if (approval?.status !== "pending" || submitting || rejecting) return;
     setRejecting(true);
     setError(null);
     try {
@@ -269,6 +270,15 @@ export function DeleteApprovalConfirmModal({
                 {submitting ? "正在生成审批单…" : "下一步：核对并确认删除"}
               </Button>
             </>
+          ) : needsReconciliation ? (
+            <>
+              <span className="text-xs text-muted-foreground">
+                请核对邮箱与本地邮件状态，然后前往审批记录结案。
+              </span>
+              <Button size="sm" variant="outline" onClick={() => onClose(statusMutated)}>
+                关闭
+              </Button>
+            </>
           ) : isTerminalFailed ? (
             <>
               <span className="text-xs text-rose-600 dark:text-rose-400">
@@ -301,7 +311,7 @@ export function DeleteApprovalConfirmModal({
               <Button
                 variant="outline"
                 size="sm"
-                disabled={submitting || rejecting}
+                disabled={submitting || rejecting || approval.status !== "pending"}
                 onClick={() => void handleReject()}
               >
                 {rejecting ? "正在驳回…" : "取消并驳回审批"}
@@ -309,7 +319,7 @@ export function DeleteApprovalConfirmModal({
               <Button
                 variant="destructive"
                 size="sm"
-                disabled={submitting || rejecting}
+                disabled={submitting || rejecting || approval.status !== "pending"}
                 onClick={() => void handleApproveDelete()}
               >
                 <Trash2 className="h-3.5 w-3.5" />

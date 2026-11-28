@@ -242,18 +242,34 @@ export default function AccountsPage() {
     return () => window.clearInterval(timer);
   }, [activeRun, loadAccounts]);
 
-  async function handleStartGmailOAuth(options?: {
-    aiEnabledOverride?: boolean;
-    syncMonthsOverride?: number;
-  }) {
+  /** 通过顶层表单导航建立本次授权的 API 会话，兼容前后端跨站部署。 */
+  async function handleStartGmailOAuth(accountId?: string) {
     setFeedback(null);
     setStartingOAuth(true);
     try {
-      const result = await apiClient.getGmailOAuthAuthorizeUrl({
-        ai_enabled: options?.aiEnabledOverride ?? aiEnabled,
-        sync_months: options?.syncMonthsOverride ?? syncMonths,
-      });
-      window.location.assign(result.authorize_url);
+      const browserProof = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+        byte.toString(16).padStart(2, "0")
+      ).join("");
+      const result = await apiClient.getGmailOAuthAuthorizeUrl(
+        browserProof,
+        accountId ? { account_id: accountId } : { ai_enabled: aiEnabled, sync_months: syncMonths }
+      );
+      const form = document.createElement("form");
+      form.method = "POST";
+      form.action = result.authorize_url;
+      form.hidden = true;
+      for (const [name, value] of Object.entries({
+        launch_ticket: result.launch_ticket,
+        browser_proof: browserProof,
+      })) {
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = name;
+        input.value = value;
+        form.append(input);
+      }
+      document.body.append(form);
+      form.submit();
     } catch (err) {
       setFeedback({
         type: "err",
@@ -713,16 +729,13 @@ export default function AccountsPage() {
                         <Pencil className="h-3.5 w-3.5" />
                         编辑设置
                       </Button>
-                      {acc.connection_status === "reauth_required" && (
+                      {acc.provider === "gmail_oauth" &&
+                        ["reauth_required", "disconnected"].includes(acc.connection_status) && (
                         <Button
                           type="button"
                           size="sm"
                           disabled={startingOAuth || !gmailOAuthEnabled}
-                          onClick={() =>
-                            void handleStartGmailOAuth({
-                              aiEnabledOverride: acc.ai_enabled,
-                            })
-                          }
+                          onClick={() => void handleStartGmailOAuth(acc.id)}
                         >
                           <KeyRound className="h-3.5 w-3.5" />
                           重新授权 Google

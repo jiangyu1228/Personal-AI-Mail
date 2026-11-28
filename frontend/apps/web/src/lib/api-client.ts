@@ -32,6 +32,7 @@ export interface AccountCapabilities {
 
 export interface GmailOAuthAuthorizeResult {
   authorize_url: string;
+  launch_ticket: string;
   state_expires_in: number;
 }
 
@@ -204,6 +205,7 @@ export interface ApprovalCompletedRemoteBatch {
   uid_validity: number;
   uids: number[];
   moved_count: number;
+  gmail_ids?: string[];
 }
 
 export interface ApprovalExecutionInfo {
@@ -218,6 +220,9 @@ export interface ApprovalExecutionInfo {
     | string;
   started_at?: string;
   completed_remote_batches?: ApprovalCompletedRemoteBatch[];
+  gmail_trash_in_flight?: { account_id: string; gmail_id: string } | null;
+  gmail_trash_rejected?: { account_id: string; gmail_id: string; error_code: string };
+  gmail_receipt_after_resolution?: boolean;
 }
 
 export interface ApprovalReconcileFields {
@@ -740,9 +745,10 @@ export function createApiClient(options?: {
       return requestJson<AccountCapabilities>("/accounts/capabilities");
     },
 
-    getGmailOAuthAuthorizeUrl(params?: {
+    getGmailOAuthAuthorizeUrl(browserProof: string, params?: {
       ai_enabled?: boolean;
       sync_months?: number;
+      account_id?: string;
     }): Promise<GmailOAuthAuthorizeResult> {
       const qs = new URLSearchParams();
       if (params?.ai_enabled !== undefined) {
@@ -751,9 +757,13 @@ export function createApiClient(options?: {
       if (params?.sync_months !== undefined) {
         qs.set("sync_months", String(params.sync_months));
       }
+      if (params?.account_id) {
+        qs.set("account_id", params.account_id);
+      }
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       return requestJson<GmailOAuthAuthorizeResult>(
-        `/accounts/gmail/oauth/authorize${suffix}`
+        `/accounts/gmail/oauth/authorize${suffix}`,
+        { headers: { "X-OAuth-Browser-Proof": browserProof } }
       );
     },
 
@@ -1117,6 +1127,7 @@ export function createApiClient(options?: {
       payload: {
         resolution: ReconcileResolution;
         note?: string | null;
+        expected_updated_at?: string;
       }
     ): Promise<ApprovalItem> {
       return requestJson<ApprovalItem>(`/approvals/${approvalId}/reconcile`, {
@@ -1125,6 +1136,7 @@ export function createApiClient(options?: {
         body: JSON.stringify({
           resolution: payload.resolution,
           note: payload.note?.trim() || undefined,
+          expected_updated_at: payload.expected_updated_at,
         }),
       });
     },

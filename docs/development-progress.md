@@ -14,7 +14,7 @@
 | **M3** | SMTP 发信与人工审批闭环（AI 拟稿、审批状态机幂等、QQ SMTP 执行、发送前二次确认弹窗） | **已完成** | 2026-11-26 |
 | **M4** | 二阶段：高效查询、批量管理与永久删除审批闭环（`pg_trgm` 检索、回收站、墓碑防复活、`delete_mail` 审批） | **已完成** | 2026-11-27 |
 | **M5** | 二阶段：多账户统一体验与准实时收信（多邮箱聚合、别名色标、全部同步、1 分钟轮询 + SSE、多用户工作区与改密令牌吊销） | **已完成** | 2026-11-28 |
-| **M6** | 二阶段：Gmail 接入与多服务商协议层演进（协议基类抽象、Gmail IMAP/SMTP 优先落地、OAuth2 + Gmail API 预留） | **已完成** | 2026-11-28 |
+| **M6** | 二阶段：Gmail 接入与多服务商协议层演进（协议基类、Gmail IMAP/SMTP、OAuth2 + Gmail API） | **已完成** | 2026-11-28 |
 
 ---
 
@@ -69,10 +69,17 @@
 - [x] 抽象 `GenericImapProvider` / `GenericSmtpProvider` 与 `CredentialEnvelope`，新增 Alembic 迁移 `0007_gmail_provider_creds`（`credential_format`、`token_expires_at`、`sync_states.remote_cursor`；注：`0003`–`0006` 已用于 M0–M4 审计整改与 M5 交付）
 - [x] M6.1：实现 `GmailImapProvider` / `GmailSmtpProvider`（465 SSL + 587 STARTTLS 安全升级），兼容扩展 `POST /accounts/imap` 支持 `imap_gmail`、`\Noselect` 跳过与 `[Gmail]/All Mail` 防重规则，前端支持 QQ/Gmail 分服务商引导绑定与标识展示
 - [x] M6.2（按需演进）：实现 Google OAuth 2.0 PKCE/state 回调、加密令牌自动刷新、`OUTBOUND_HTTP_PROXY` 代理支持、`GmailApiProvider` / `GmailApiSender` 与 `reauth_required` 状态提示
+- [x] M6 审查整改：Gmail 可恢复分页、OAuth 浏览器绑定与目标账号校验、凭据并发保护、回调日志脱敏、发信与远端移信结果核对
 
 ---
 
 ## 更新记录
+
+- **2026-11-29** 完成 M6 审查八项整改及独立复审。Gmail 首次同步、增量及 404 对账均保存续页令牌和未入库邮件。既有账号先读取仍可用的历史，再对配置日期窗口做一次对账，全部提交后推进游标。OAuth 启动绑定已鉴权浏览器和可信 Web 来源，回调复核用户、工作区和重授权目标。新增迁移 `0008_gmail_oauth_revision`，以数据库授权版本处理断开和重新授权的先后顺序，覆盖时钟回拨导致旧回调恢复连接的复审问题。令牌刷新仅回写发起时使用的凭据版本。Gmail 发信结果不明时转人工核对，删信逐封核验审批状态并保存已确认和迟到的远端回执。Uvicorn 回调访问日志去除查询串，代理日志约束见 [部署说明](../README.md#gmail-oauth-部署)。
+  - 后端 `pytest -v` 172 项、前端 `npm test` 57 项通过。`npm run typecheck`、`npm run build`、`alembic upgrade head --sql`、`docker compose config --quiet` 和 `git diff --check` 均通过。
+  - 一次性 PostgreSQL 17.12 上的 M6 专项 27 项通过。在线验证 `0007 → 0008 → 0007 → 0008`，既有账号及加密凭据记录保留。配合 Redis 7.4.12 和模拟 Google，浏览器跨站验证了首次绑定、缺少会话 Cookie 拒绝、选错账号拒绝和原账号重授权，确认四次 Uvicorn 回调访问日志均省略查询串。
+  - 后续验收为真实 Google OAuth、Gmail API 和生产代理联调。升级前已打开的授权流程需重新发起，历史对账范围受账号配置的初始回填窗口约束。
+
 - **2026-11-28**：完成 **M6.2 Google OAuth 2.0 + Gmail REST API 与出站代理支持**（M6 里程碑全量达成）。后端新增 `providers/gmail_oauth.py`（RFC 7636 PKCE S256、基于 Redis `SET EX` + `GETDEL` 的一次性防重放 `OAuthStateStore`、`OUTBOUND_HTTP_PROXY` 代理支持、按 `account_id` 细粒度锁的无事务令牌自动刷新及遇 `invalid_grant` 自动降级 `reauth_required`）与 `providers/gmail_api.py`（`GmailApiProvider` 支持 `format=raw` 拉信、`users.history.list` `historyId` 增量与 HTTP 404 时间窗口降级对账、`messages.trash` 远端移入垃圾箱；`GmailApiSender` 复用 `build_mime_email` 防头注入并发信）；新增 `GET /accounts/capabilities`、`GET /accounts/gmail/oauth/authorize`、`GET /accounts/gmail/oauth/callback`（重定向 URL 零 Token/密钥暴露，重授权时自动保留既有 `refresh_token` 并修复 SQLite/UTC `initial_cutoff_at` 比较）；同步与审批引擎无缝扩展支持 `gmail_oauth`（含墓碑防复活、`send_mail` / `delete_mail` 审批闭环与 `gmail_reauth_required` 跳过拦截）；前端 `/accounts` 升级支持 Gmail OAuth 2.0 授权引导、回调状态提示与 `reauth_required` 一键重新授权，首页侧边栏同步展示「需重授权」提醒。实测验证：后端 `pytest -v` 148/148 通过、`alembic upgrade head --sql` 通过、`docker compose config --quiet` 通过、前端 `npm.cmd test` 57/57、`npm.cmd run typecheck`、`npm.cmd run build` 均通过。未运行项：真实 PostgreSQL 17 / Redis 7 在线联调、外网真实 Google Cloud OAuth 2.0 / Gmail REST API（含代理）实测及浏览器手工 E2E 验收。二阶段 M4–M6 全部里程碑已达成。
 - **2026-11-28**：完成 **M6 协议层演进与 M6.1 Gmail IMAP/SMTP 接入**。抽取 `GenericImapProvider`（保留 `BODY.PEEK[]`、`MOVE`/`UIDPLUS` 前置探测与不完整/缺失 UID 区分）、`GenericSmtpProvider`（支持 465 SSL 与 587 STARTTLS，均强制 TLS 证书链与主机名校验）与零回显 `CredentialEnvelope`（兼容 `raw_secret` 与 `oauth2_json`）；新增 Alembic 迁移 `0007_gmail_provider_creds`（为 `account_credentials` 追加 `credential_format`、`token_expires_at`，为 `sync_states` 追加 `remote_cursor`）；实现 `GmailImapProvider` / `GmailSmtpProvider` 并扩展服务商工厂与 `POST /accounts/imap`（默认 `"imap_qq"` 100% 向后兼容，`imap_gmail` 校验 16 位去空格应用专用密码、拦截同邮箱跨服务商误覆写、跳过 `\Noselect` 容器且仅对 `INBOX` 开启默认同步，防 `[Gmail]/All Mail` 重复拉信与重复 AI 消耗）；前端 `/accounts` 升级为 QQ/Gmail 分服务商引导绑定与服务商徽章展示并适配首页文案。实测验证：后端 `pytest -v` 144/144 通过、`alembic upgrade head --sql`（`0001 -> 0007_gmail_provider_creds`）通过、`docker compose config --quiet` 通过、前端 `npm.cmd test` 55/55、`npm.cmd run typecheck`、`npm.cmd run build` 均通过。未运行项：真实 PostgreSQL 17 在线迁移联调、外网真实 Gmail IMAP/SMTP 与云端 LLM 实测及浏览器手工交互验收。下一步按需推进 M6.2（Google OAuth 2.0 + Gmail REST API + 出站代理）。
 - **2026-11-28** 完成 M5 代码审查全量整改（9 项：1 项 P1 + 3 项 P2 + 5 项 P3/测试隔离）。核心加固包括：手动与批量后台同步取消 `BackgroundTasks` 长等待改为非阻塞提交专用线程池并兜底派发失败回写 `failed`，消除 HTTP/1.1 Keep-Alive 队头阻塞；新增 Alembic 迁移 `0006_user_token_version` 实现改密后原子吊销全部旧 Access/Refresh Token 与旧 SSE 长连接，并由 `POST /auth/change-password` 返回新令牌对供前端无缝轮换（前端同时兼容 `204`）；修复历史混合大小写邮箱小写登录与多条冲突歧义防护；在 `/accounts`、`/approvals`、`/settings/ai-rules` 顶栏统一接入含当前工作区标识的 `UserMenu`；首页消费 `sync.status` 事件、消除首次 `onOpen` 冗余请求与 `aiRefreshTarget` 重复拉取；补齐未知色标展示兜底、CLI `init_owner` 补建工作区 `slug` 去重及 `backend/tests/conftest.py` 调度开关隔离。实测验证：后端 `pytest -v` 137/137（`backend/` 与仓库根目录双向均通过）、`alembic upgrade head --sql`（`0001 -> 0006`）、`docker compose config --quiet`、前端 `npm test` 53/53、`npm run typecheck`、`npm run build` 均通过。未运行项：真实 PostgreSQL 17/Redis 7 在线联调、外网 QQ IMAP/SMTP/云端 LLM 实测及浏览器实机多标签交互复测。下一步为 M6.1 Gmail 接入（迁移编号顺延为 `0007`）。
