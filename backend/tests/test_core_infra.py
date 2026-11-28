@@ -1,3 +1,4 @@
+from io import StringIO
 import logging
 
 from cryptography.fernet import Fernet
@@ -5,10 +6,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 import pytest
+from uvicorn.logging import AccessFormatter
 
 from app.core.config import Settings
 from app.core.exceptions import ExternalServiceError, register_exception_handlers
-from app.core.logging import RedactingFilter, RequestIdFilter, redact_text
+from app.core.logging import RedactingFilter, RequestIdFilter, configure_logging, redact_text
 from app.core.middleware import RequestContextMiddleware
 
 
@@ -49,6 +51,32 @@ def test_redact_text_and_filter_with_percent_formatting() -> None:
     rendered2 = record2.getMessage()
     assert "my.jwt.token" not in rendered2
     assert rendered2 == "header: Bearer ***REDACTED***"
+
+
+def test_uvicorn_access_logger_redacts_oauth_callback_query() -> None:
+    """Uvicorn 独立日志处理器保留状态码和路径，回调查询串不进入日志。"""
+    configure_logging()
+    access_log = logging.getLogger("uvicorn.access")
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(AccessFormatter("%(request_line)s %(status_code)s", use_colors=False))
+    access_log.addHandler(handler)
+    try:
+        for path in ("/accounts/gmail/oauth/callback", "/api/accounts/gmail/oauth/callback/"):
+            access_log.warning(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:12345", "GET", path + "?code=one-time-code&state=mock-state", "1.1", 302,
+            )
+        access_log.warning(
+            '%s - "%s %s HTTP/%s" %d',
+            "127.0.0.1:12345", "GET", "/accounts?view=recent", "1.1", 200,
+        )
+    finally:
+        access_log.removeHandler(handler)
+    lines = stream.getvalue().splitlines()
+    assert lines[0] == "GET /accounts/gmail/oauth/callback HTTP/1.1 302 Found"
+    assert lines[1] == "GET /api/accounts/gmail/oauth/callback/ HTTP/1.1 302 Found"
+    assert lines[2] == "GET /accounts?view=recent HTTP/1.1 200 OK"
 
 
 def test_production_env_rejects_default_secrets() -> None:

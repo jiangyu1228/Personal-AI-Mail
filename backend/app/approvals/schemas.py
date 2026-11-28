@@ -57,6 +57,7 @@ class ReconcileApprovalRequest(BaseModel):
 
     resolution: Literal["mark_executed", "mark_failed"]
     note: str | None = Field(default=None, max_length=500)
+    expected_updated_at: datetime | None = None
 
 
 class ApprovalOut(BaseModel):

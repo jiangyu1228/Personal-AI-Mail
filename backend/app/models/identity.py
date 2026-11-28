@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -54,6 +55,9 @@ class Workspace(Base):
     slug: Mapped[str] = mapped_column(String(120), unique=True, index=True, nullable=False)
     default_ai_rules_initialized: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa.false(), nullable=False
+    )
+    oauth_authorization_revision: Mapped[int] = mapped_column(
+        BigInteger, server_default=sa.text("0"), nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
@@ -111,6 +115,9 @@ class EmailAccount(Base):
     auth_type: Mapped[str] = mapped_column(String(32), default="app_password", nullable=False)
     connection_status: Mapped[str] = mapped_column(
         String(32), default="disconnected", nullable=False
+    )
+    oauth_authorization_revision: Mapped[int] = mapped_column(
+        BigInteger, server_default=sa.text("0"), nullable=False
     )
     ai_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     display_name: Mapped[str | None] = mapped_column(String(120), nullable=True)

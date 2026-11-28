@@ -696,24 +696,30 @@ test("bindImapAccount supports optional provider for Gmail and preserves legacy 
   assert.equal("provider" in bodies[1], false);
 });
 
-test("apiClient fetches account capabilities and Gmail OAuth authorize URL", async () => {
+test("apiClient requests Gmail launch tickets in the current workspace and supports targeted reauthorization", async () => {
   const store = new MemorySessionStore({
     accessToken: "token-ok",
     workspaceId: "ws-001",
   });
   const requestedUrls: string[] = [];
+  const proof = "b".repeat(64);
 
   const client = createApiClient({
     baseUrl: "http://localhost:8000",
     sessionStore: store,
-    fetchImpl: async (input) => {
+    fetchImpl: async (input, init) => {
       const url = String(input);
       requestedUrls.push(url);
       if (url.endsWith("/accounts/capabilities")) {
         return Response.json({ gmail_oauth_enabled: true });
       }
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("Authorization"), "Bearer token-ok");
+      assert.equal(headers.get("X-Workspace-Id"), "ws-001");
+      assert.equal(headers.get("X-OAuth-Browser-Proof"), proof);
       return Response.json({
-        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth?state=abc",
+        authorize_url: "http://localhost:8000/accounts/gmail/oauth/launch",
+        launch_ticket: "one-time-ticket",
         state_expires_in: 600,
       });
     },
@@ -722,14 +728,20 @@ test("apiClient fetches account capabilities and Gmail OAuth authorize URL", asy
   const cap = await client.getAccountCapabilities();
   assert.equal(cap.gmail_oauth_enabled, true);
 
-  const auth = await client.getGmailOAuthAuthorizeUrl({
+  const auth = await client.getGmailOAuthAuthorizeUrl(proof, {
     ai_enabled: false,
     sync_months: 6,
   });
-  assert.match(auth.authorize_url, /^https:\/\/accounts\.google\.com/);
+  assert.equal(auth.authorize_url, "http://localhost:8000/accounts/gmail/oauth/launch");
+  assert.equal(auth.launch_ticket, "one-time-ticket");
   assert.equal(auth.state_expires_in, 600);
   assert.equal(
     requestedUrls[1],
     "http://localhost:8000/accounts/gmail/oauth/authorize?ai_enabled=false&sync_months=6"
+  );
+  await client.getGmailOAuthAuthorizeUrl(proof, { account_id: "gmail-account" });
+  assert.equal(
+    requestedUrls[2],
+    "http://localhost:8000/accounts/gmail/oauth/authorize?account_id=gmail-account"
   );
 });

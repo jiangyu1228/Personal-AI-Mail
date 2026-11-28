@@ -114,6 +114,12 @@ npm.cmd run typecheck
 npm.cmd run build
 ```
 
+### Gmail OAuth 部署
+
+将 `GOOGLE_OAUTH_REDIRECT_URI` 指向浏览器可访问的 API 回调，并提交到 Google OAuth 客户端配置。在同一 API 域名和路径前缀下代理 `POST /accounts/gmail/oauth/launch` 和 `GET /accounts/gmail/oauth/callback`，生产环境使用 HTTPS。前端与 API 分开部署时，将 Web 来源加入 `CORS_ORIGINS`。若前端设置了 `form-action` 内容安全策略，请允许向 API 域名提交授权启动表单。升级时若授权页面已打开，请从账号页重新发起授权。
+
+OAuth 回调的反向代理、网关和 APM 访问日志只记录请求路径及状态码。Nginx 可对回调使用基于 `$uri` 的日志格式，省略包含查询串的 `$request_uri`、`$request` 和 `$args`。日志还应排除 OAuth 启动表单、`X-OAuth-Browser-Proof` 请求头和回调 Cookie。
+
 ## 相关文档
 
 - 工程设计基线：[`docs/engineering-design-v0.2.md`](docs/engineering-design-v0.2.md)

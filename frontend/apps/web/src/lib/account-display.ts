@@ -134,6 +134,9 @@ export function formatOAuthCallbackFeedback(
     invalid_state: "授权会话已过期或无效，请重新发起 Google OAuth 授权。",
     account_provider_mismatch:
       "该 Gmail 地址已通过其他方式（如应用专用密码）绑定，请沿用原方式连接。",
+    oauth_account_mismatch: "选择的 Google 邮箱与待重新授权的账号不同，请选择原邮箱。",
+    oauth_target_unavailable: "待重新授权的账号已不可用，请刷新账号列表后重试。",
+    oauth_target_changed: "账号连接已变更，请从账号列表重新发起授权。",
     workspace_forbidden: "当前用户已无权访问发起授权时的工作区，已中止绑定。",
     oauth_connection_failed:
       "连接 Google OAuth 服务超时，请检查后端网络或 OUTBOUND_HTTP_PROXY 代理配置。",
