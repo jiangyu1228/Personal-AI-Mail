@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { SessionWatcher } from "@/components/session-watcher";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -31,6 +32,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="relative min-h-screen bg-background text-foreground">
+        <SessionWatcher />
         {/* 全局弥散极光环境背景层 */}
         <div
           aria-hidden="true"

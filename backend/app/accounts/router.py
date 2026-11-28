@@ -1,10 +1,7 @@
-from collections.abc import Callable, Coroutine
-from typing import Annotated, Any
+from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, Depends, Request, Response, status
-from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
 from app.accounts.dependencies import get_provider_builder
@@ -23,32 +20,12 @@ from app.accounts.service import (
 )
 from app.auth.dependencies import get_current_workspace
 from app.core.database import get_db
+from app.core.exceptions import RedactedValidationRoute
 from app.models.identity import Workspace
 from app.providers.factory import MailProviderBuilder
 
 
-class _AccountRoute(APIRoute):
-    """统一清除账号请求校验错误中的原始输入，避免回显授权码。"""
-
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        """保留 FastAPI 的校验错误结构与字段位置。"""
-        handle_request = super().get_route_handler()
-
-        async def handle_redacted(request: Request) -> Response:
-            """传递剔除原始输入值的校验错误。"""
-            try:
-                return await handle_request(request)
-            except RequestValidationError as exc:
-                errors = [
-                    {key: value for key, value in error.items() if key != "input"}
-                    for error in exc.errors()
-                ]
-                raise RequestValidationError(errors) from None
-
-        return handle_redacted
-
-
-router = APIRouter(prefix="/accounts", tags=["accounts"], route_class=_AccountRoute)
+router = APIRouter(prefix="/accounts", tags=["accounts"], route_class=RedactedValidationRoute)
 
 
 @router.get("", response_model=list[EmailAccountOut])

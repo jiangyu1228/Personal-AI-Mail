@@ -3,8 +3,11 @@ import { parseFilenameFromDisposition } from "./format.ts";
 import { subscribeToWorkspaceEventStream } from "./workspace-events.ts";
 import type { WorkspaceEventSubscriptionOptions } from "./workspace-events.ts";
 
+import { BrowserSessionStore, EMPTY_SESSION, type SessionSnapshot, type SessionStore } from "./session-store.ts";
+
 export type { AccountColorTag } from "./account-display.ts";
 export type { WorkspaceEvent } from "./workspace-events.ts";
+export { BrowserSessionStore, MemorySessionStore, type SessionStore } from "./session-store.ts";
 
 export interface WorkspaceInfo {
   id: string;
@@ -288,87 +291,6 @@ export interface MailMessageDetail {
   deleted_at?: string | null;
 }
 
-export interface SessionStore {
-  getAccessToken(): string | null;
-  getRefreshToken(): string | null;
-  getWorkspaceId(): string | null;
-  setTokens(accessToken: string, refreshToken: string): void;
-  setWorkspaceId(workspaceId: string): void;
-  clear(): void;
-}
-
-export class MemorySessionStore implements SessionStore {
-  private accessToken: string | null;
-  private refreshToken: string | null;
-  private workspaceId: string | null;
-
-  constructor(init?: {
-    accessToken?: string | null;
-    refreshToken?: string | null;
-    workspaceId?: string | null;
-  }) {
-    this.accessToken = init?.accessToken ?? null;
-    this.refreshToken = init?.refreshToken ?? null;
-    this.workspaceId = init?.workspaceId ?? null;
-  }
-
-  getAccessToken(): string | null {
-    return this.accessToken;
-  }
-  getRefreshToken(): string | null {
-    return this.refreshToken;
-  }
-  getWorkspaceId(): string | null {
-    return this.workspaceId;
-  }
-  setTokens(accessToken: string, refreshToken: string): void {
-    this.accessToken = accessToken;
-    this.refreshToken = refreshToken;
-  }
-  setWorkspaceId(workspaceId: string): void {
-    this.workspaceId = workspaceId;
-  }
-  clear(): void {
-    this.accessToken = null;
-    this.refreshToken = null;
-    this.workspaceId = null;
-  }
-}
-
-export class BrowserSessionStore implements SessionStore {
-  private readonly accessKey = "mailos_access_token";
-  private readonly refreshKey = "mailos_refresh_token";
-  private readonly workspaceKey = "mailos_workspace_id";
-
-  getAccessToken(): string | null {
-    if (typeof window === "undefined") return null;
-    return window.localStorage.getItem(this.accessKey);
-  }
-  getRefreshToken(): string | null {
-    if (typeof window === "undefined") return null;
-    return window.localStorage.getItem(this.refreshKey);
-  }
-  getWorkspaceId(): string | null {
-    if (typeof window === "undefined") return null;
-    return window.localStorage.getItem(this.workspaceKey);
-  }
-  setTokens(accessToken: string, refreshToken: string): void {
-    if (typeof window === "undefined") return;
-    window.localStorage.setItem(this.accessKey, accessToken);
-    window.localStorage.setItem(this.refreshKey, refreshToken);
-  }
-  setWorkspaceId(workspaceId: string): void {
-    if (typeof window === "undefined") return;
-    window.localStorage.setItem(this.workspaceKey, workspaceId);
-  }
-  clear(): void {
-    if (typeof window === "undefined") return;
-    window.localStorage.removeItem(this.accessKey);
-    window.localStorage.removeItem(this.refreshKey);
-    window.localStorage.removeItem(this.workspaceKey);
-  }
-}
-
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
@@ -381,16 +303,38 @@ export class ApiClientError extends Error {
   }
 }
 
-/**
- * 创建统一后端 API 客户端：自动注入 JWT 与 X-Workspace-Id，支持 401 自动刷新令牌。
- */
 type RefreshResult = "refreshed" | "denied" | "retry" | "superseded";
 
+interface RequestScope {
+  version: number;
+  key: string;
+}
+
+interface IdentityScope {
+  version: number;
+  sessionId: string | null;
+}
+
+interface TokenPair {
+  access_token: string;
+  refresh_token: string;
+}
+
+/** 标识工作区与登录会话，例行刷新令牌时保持稳定。 */
+function sessionScope(snapshot: SessionSnapshot): string {
+  return JSON.stringify([
+    snapshot.sessionId ?? Boolean(snapshot.refreshToken || snapshot.accessToken),
+    snapshot.workspaceId,
+  ]);
+}
+
+/** 创建统一后端 API 客户端，按当前会话注入 JWT 并支持 401 自动刷新。 */
 export function createApiClient(options?: {
   baseUrl?: string;
   sessionStore?: SessionStore;
   fetchImpl?: typeof fetch;
   onAuthExpired?: () => void;
+  onWorkspaceChanged?: () => void;
 }) {
   const baseUrl = (
     options?.baseUrl ||
@@ -398,22 +342,75 @@ export function createApiClient(options?: {
     "http://localhost:8000"
   ).replace(/\/+$/, "");
   const store = options?.sessionStore ?? new BrowserSessionStore();
+  const browserStore = typeof window !== "undefined" && store instanceof BrowserSessionStore
+    ? store : null;
   const fetchFn = options?.fetchImpl ?? fetch;
   let sessionVersion = 0;
+  let identityVersion = 0;
+  let browserScope: string | undefined;
+  let scopeController = new AbortController();
   let refreshPromise: Promise<RefreshResult> | null = null;
 
-  /** 会话结束或被替换后，忽略旧请求迟到的刷新结果。 */
-  function invalidatePendingRefresh(): void {
+  /** 读取同一会话快照，兼容现有的自定义会话存储。 */
+  function snapshot(): SessionSnapshot {
+    return browserStore?.snapshot() ?? {
+      accessToken: store.getAccessToken(),
+      refreshToken: store.getRefreshToken(),
+      workspaceId: store.getWorkspaceId(),
+      sessionId: null,
+    };
+  }
+
+  /** 页面绑定到启动时的会话，直到同页登录成功或重新加载。 */
+  function captureScope(): RequestScope {
+    const key = sessionScope(snapshot());
+    if (browserStore) browserScope ??= key;
+    return { version: sessionVersion, key: browserScope ?? key };
+  }
+
+  /** 令牌更新不改变请求所属的工作区和登录身份。 */
+  function isScopeCurrent(scope: RequestScope, current = snapshot()): boolean {
+    return scope.version === sessionVersion && scope.key === sessionScope(current);
+  }
+
+  /** 在发送和消费响应前确认工作区和登录身份仍然有效。 */
+  function requireScope(scope: RequestScope): SessionSnapshot {
+    const current = snapshot();
+    if (!isScopeCurrent(scope, current)) {
+      throw new DOMException("登录会话或工作区已切换", "AbortError");
+    }
+    return current;
+  }
+
+  /** 会话结束或切换工作区时，终止旧事件流并忽略迟到的刷新结果。 */
+  function invalidateScope(): void {
     sessionVersion += 1;
     refreshPromise = null;
+    scopeController.abort();
+    scopeController = new AbortController();
+  }
+
+  /** 身份改变时终止旧请求，只有成功登录才把本页绑定到新的会话。 */
+  function invalidateIdentity(): void {
+    identityVersion += 1;
+    invalidateScope();
+  }
+
+  /** 注销只影响原会话，其他标签页新建立的会话继续有效。 */
+  function endSession(sessionId: string | null): void {
+    if (browserStore) {
+      if (sessionId) browserStore.endSession(sessionId);
+    } else {
+      store.clear();
+    }
+    invalidateIdentity();
   }
 
   /** 只有刷新令牌明确被拒绝时才结束会话，临时故障允许后续请求重试。 */
-  async function tryRefresh(): Promise<RefreshResult> {
+  async function tryRefresh(scope: RequestScope): Promise<RefreshResult> {
     if (refreshPromise) return refreshPromise;
-    const refreshToken = store.getRefreshToken();
+    const { refreshToken, sessionId } = requireScope(scope);
     if (!refreshToken) return "denied";
-    const version = sessionVersion;
 
     const pending = (async (): Promise<RefreshResult> => {
       try {
@@ -426,13 +423,15 @@ export function createApiClient(options?: {
           void resp.body?.cancel().catch(() => undefined);
           return [400, 401, 403, 422].includes(resp.status) ? "denied" : "retry";
         }
-        const data = (await resp.json()) as {
-          access_token: string;
-          refresh_token: string;
-        };
-        if (version !== sessionVersion || store.getRefreshToken() !== refreshToken) return "superseded";
+        const data = (await resp.json()) as TokenPair;
+        const current = snapshot();
+        if (!isScopeCurrent(scope, current) || current.refreshToken !== refreshToken) return "superseded";
         if (!data.access_token || !data.refresh_token) return "retry";
-        store.setTokens(data.access_token, data.refresh_token);
+        if (browserStore && sessionId) {
+          browserStore.rotateTokens(sessionId, data.access_token, data.refresh_token);
+        } else {
+          store.setTokens(data.access_token, data.refresh_token);
+        }
         return "refreshed";
       } catch {
         return "retry";
@@ -448,13 +447,13 @@ export function createApiClient(options?: {
   }
 
   /** 单个请求取消时结束等待，继续让其他请求共享正在执行的刷新。 */
-  async function waitForRefresh(signal?: AbortSignal | null): Promise<RefreshResult> {
-    if (!signal) return tryRefresh();
+  async function waitForRefresh(scope: RequestScope, signal?: AbortSignal | null): Promise<RefreshResult> {
+    if (!signal) return tryRefresh(scope);
     signal.throwIfAborted();
     return new Promise<RefreshResult>((resolve, reject) => {
       const abort = () => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
-      void tryRefresh()
+      void tryRefresh(scope)
         .then(resolve, reject)
         .finally(() => signal.removeEventListener("abort", abort));
     });
@@ -464,16 +463,15 @@ export function createApiClient(options?: {
   async function requestRaw(
     path: string,
     init: RequestInit = {},
+    scope: RequestScope | null = captureScope(),
     allowRetry = true
   ): Promise<Response> {
     init.signal?.throwIfAborted();
-    const requestSessionVersion = sessionVersion;
+    const { accessToken, workspaceId } = scope ? requireScope(scope) : EMPTY_SESSION;
     const headers = new Headers(init.headers);
-    const token = store.getAccessToken();
-    if (token && !headers.has("Authorization")) {
-      headers.set("Authorization", `Bearer ${token}`);
+    if (accessToken && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${accessToken}`);
     }
-    const workspaceId = store.getWorkspaceId();
     if (workspaceId && !headers.has("X-Workspace-Id")) {
       headers.set("X-Workspace-Id", workspaceId);
     }
@@ -483,38 +481,47 @@ export function createApiClient(options?: {
       headers,
     });
 
-    if (
-      resp.status === 401 && allowRetry && path !== "/auth/token" &&
-      requestSessionVersion === sessionVersion
-    ) {
-      const refreshToken = store.getRefreshToken();
+    let current: SessionSnapshot;
+    try {
+      init.signal?.throwIfAborted();
+      current = scope ? requireScope(scope) : EMPTY_SESSION;
+    } catch (error) {
+      void resp.body?.cancel().catch(() => undefined);
+      throw error;
+    }
+
+    let sessionExpired = false;
+    if (resp.status === 401 && allowRetry && scope) {
       let result: RefreshResult;
+      const refreshToken = current.refreshToken;
       try {
-        result = await waitForRefresh(init.signal);
+        result = current.accessToken && current.accessToken !== accessToken
+          ? "refreshed" : await waitForRefresh(scope, init.signal);
         init.signal?.throwIfAborted();
+        current = requireScope(scope);
       } catch (error) {
         void resp.body?.cancel().catch(() => undefined);
         throw error;
       }
-      if (result === "refreshed" && requestSessionVersion === sessionVersion) {
+      if (result === "refreshed" || (current.accessToken && current.accessToken !== accessToken)) {
         void resp.body?.cancel().catch(() => undefined);
         const retryHeaders = new Headers(init.headers);
         retryHeaders.delete("Authorization");
-        return requestRaw(path, { ...init, headers: retryHeaders }, false);
+        return requestRaw(path, { ...init, headers: retryHeaders }, scope, false);
       }
       if (
-        result === "retry" && requestSessionVersion === sessionVersion &&
-        store.getRefreshToken() === refreshToken
+        result === "retry" &&
+        current.refreshToken === refreshToken
       ) {
         void resp.body?.cancel().catch(() => undefined);
         throw new ApiClientError("会话刷新暂时不可用", 503, "auth_refresh_unavailable");
       }
       if (
-        result === "denied" && requestSessionVersion === sessionVersion &&
-        store.getRefreshToken() === refreshToken
+        result === "denied" &&
+        current.refreshToken === refreshToken
       ) {
-        invalidatePendingRefresh();
-        store.clear();
+        endSession(current.sessionId);
+        sessionExpired = true;
         if (options?.onAuthExpired) {
           options.onAuthExpired();
         } else if (
@@ -541,48 +548,161 @@ export function createApiClient(options?: {
         // 忽略非 JSON 错误体解析异常
       }
       init.signal?.throwIfAborted();
+      if (!sessionExpired && scope) requireScope(scope);
       throw new ApiClientError(message, resp.status, code);
     }
 
     return resp;
   }
 
-  async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const resp = await requestRaw(path, init);
-    return (await resp.json()) as T;
+  async function requestJson<T>(
+    path: string, init: RequestInit = {}, scope: RequestScope | null = captureScope()
+  ): Promise<T> {
+    const resp = await requestRaw(path, init, scope);
+    const data = (await resp.json()) as T;
+    init.signal?.throwIfAborted();
+    if (scope) requireScope(scope);
+    return data;
+  }
+
+  /** 登录和注册不受原工作区选择影响，换了登录身份时才丢弃迟到的自动登录。 */
+  function captureIdentity(): IdentityScope {
+    return { version: identityVersion, sessionId: snapshot().sessionId };
+  }
+
+  /** 用新令牌查询成员工作区，确认后启用新会话。 */
+  async function startSession(tokens: TokenPair, identity: IdentityScope): Promise<UserProfile> {
+    const me = await requestJson<UserProfile>("/auth/me", {
+      headers: { Authorization: `Bearer ${tokens.access_token}` },
+    }, null);
+    const current = snapshot();
+    if (identity.version !== identityVersion || identity.sessionId !== current.sessionId) {
+      throw new DOMException("登录会话已切换，请重试", "AbortError");
+    }
+    const workspaceId = me.workspaces.find((workspace) => workspace.id === current.workspaceId)?.id
+      ?? me.workspaces[0]?.id ?? null;
+    if (browserStore) {
+      const session = browserStore.startSession(
+        tokens.access_token, tokens.refresh_token, workspaceId, current.sessionId
+      );
+      browserScope = sessionScope(session);
+    } else {
+      store.clear();
+      store.setTokens(tokens.access_token, tokens.refresh_token);
+      if (workspaceId) store.setWorkspaceId(workspaceId);
+    }
+    invalidateIdentity();
+    return me;
   }
 
   return {
     session: store,
 
+    /** 其他标签页切换会话时重新加载本页，丢弃旧页面里的邮件和草稿。 */
+    watchBrowserSession(): () => void {
+      if (!browserStore) return () => {};
+      const scope = captureScope();
+      let reloading = false;
+      function reloadIfChanged() {
+        const currentScope = sessionScope(snapshot());
+        if (reloading || browserScope === currentScope) return;
+        if (window.location.pathname === "/login") {
+          browserScope = currentScope;
+          invalidateScope();
+          return;
+        }
+        reloading = true;
+        invalidateScope();
+        window.location.reload();
+      }
+      window.addEventListener("storage", reloadIfChanged);
+      window.addEventListener("pageshow", reloadIfChanged);
+      if (!isScopeCurrent(scope)) reloadIfChanged();
+      return () => {
+        window.removeEventListener("storage", reloadIfChanged);
+        window.removeEventListener("pageshow", reloadIfChanged);
+      };
+    },
+
+    /** 读取登录页可用的公开操作。 */
+    getAuthCapabilities(signal?: AbortSignal): Promise<{ self_register_enabled: boolean }> {
+      return requestJson("/auth/capabilities", { signal, cache: "no-store" }, null);
+    },
+
+    /** 密码登录成功后载入工作区，再启用新会话。 */
     async login(email: string, password: string): Promise<UserProfile> {
+      const identity = captureIdentity();
       const form = new URLSearchParams();
       form.set("username", email.trim());
       form.set("password", password);
-      const tokens = await requestJson<{
-        access_token: string;
-        refresh_token: string;
-      }>("/auth/token", {
+      const tokens = await requestJson<TokenPair>("/auth/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: form.toString(),
-      });
-      invalidatePendingRefresh();
-      store.setTokens(tokens.access_token, tokens.refresh_token);
-      const me = await requestJson<UserProfile>("/auth/me");
-      if (me.workspaces.length > 0 && !store.getWorkspaceId()) {
-        store.setWorkspaceId(me.workspaces[0].id);
+      }, null);
+      return startSession(tokens, identity);
+    },
+
+    /** 注册新用户，载入其专属工作区并登录。 */
+    async register(email: string, password: string): Promise<UserProfile> {
+      const identity = captureIdentity();
+      const response = await requestRaw("/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim(), password }),
+      }, null);
+      try {
+        const tokens = (await response.json()) as TokenPair;
+        return await startSession(tokens, identity);
+      } catch {
+        throw new ApiClientError("账号已创建，请使用新账号登录", 201, "registration_login_required");
       }
-      return me;
+    },
+
+    /** 使用当前身份提交改密请求。 */
+    async changePassword(oldPassword: string, newPassword: string): Promise<void> {
+      await requestRaw("/auth/change-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+      });
+    },
+
+    /** 服务端确认成员权限后再持久化选择，拒绝时保留当前工作区。 */
+    async selectWorkspace(workspaceId: string): Promise<void> {
+      const scope = captureScope();
+      if (requireScope(scope).workspaceId === workspaceId) return;
+      const workspace = await requestJson<WorkspaceInfo>("/auth/workspace", {
+        headers: { "X-Workspace-Id": workspaceId },
+        cache: "no-store",
+      }, scope);
+      const current = requireScope(scope);
+      if (workspace.id !== workspaceId) {
+        throw new ApiClientError("工作区校验失败", 403, "workspace_access_denied");
+      }
+      if (browserStore && current.sessionId) {
+        browserStore.selectWorkspace(current.sessionId, workspaceId);
+      } else {
+        store.setWorkspaceId(workspaceId);
+      }
+      invalidateScope();
+      options?.onWorkspaceChanged?.();
     },
 
     logout(): void {
-      invalidatePendingRefresh();
-      store.clear();
+      const scope = captureScope();
+      const current = snapshot();
+      if (isScopeCurrent(scope, current)) endSession(current.sessionId);
     },
 
-    getMe(): Promise<UserProfile> {
-      return requestJson<UserProfile>("/auth/me");
+    /** 对工作区绑定的延迟回调和订阅提供统一的失效信号。 */
+    workspaceActivity() {
+      const scope = captureScope();
+      return { signal: scopeController.signal, isCurrent: () => isScopeCurrent(scope) };
+    },
+
+    getMe(signal?: AbortSignal): Promise<UserProfile> {
+      return requestJson<UserProfile>("/auth/me", { signal });
     },
 
     listAccounts(): Promise<EmailAccountItem[]> {
@@ -651,20 +771,39 @@ export function createApiClient(options?: {
     },
 
     /** 以当前会话订阅事件，取消或鉴权被拒绝时结束订阅。 */
-    subscribeWorkspaceEvents(options: WorkspaceEventSubscriptionOptions): Promise<void> {
-      return subscribeToWorkspaceEventStream(async (signal) => {
-        try {
-          return await requestRaw("/events/stream", {
-            headers: { Accept: "text/event-stream" },
-            signal,
-          });
-        } catch (error) {
-          if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)) {
-            return null;
+    async subscribeWorkspaceEvents(options: WorkspaceEventSubscriptionOptions): Promise<void> {
+      const scope = captureScope();
+      const controller = new AbortController();
+      const sources = [options.signal, scopeController.signal];
+      if (sources.some((signal) => signal.aborted)) return;
+      const stop = () => controller.abort();
+      for (const signal of sources) signal.addEventListener("abort", stop, { once: true });
+      try {
+        await subscribeToWorkspaceEventStream(async (signal) => {
+          if (!isScopeCurrent(scope)) return null;
+          try {
+            return await requestRaw("/events/stream", {
+              headers: { Accept: "text/event-stream" },
+              signal,
+            }, scope);
+          } catch (error) {
+            if (error instanceof ApiClientError && (error.status === 401 || error.status === 403)) {
+              return null;
+            }
+            throw error;
           }
-          throw error;
-        }
-      }, options);
+        }, {
+          signal: controller.signal,
+          onOpen: () => {
+            if (isScopeCurrent(scope)) options.onOpen?.();
+          },
+          onEvent: (event) => {
+            if (isScopeCurrent(scope)) options.onEvent(event);
+          },
+        });
+      } finally {
+        for (const signal of sources) signal.removeEventListener("abort", stop);
+      }
     },
 
     getSyncRun(runId: string): Promise<SyncRunItem> {
@@ -757,10 +896,11 @@ export function createApiClient(options?: {
       attachmentId: string,
       fallbackFilename: string
     ): Promise<void> {
-      const resp = await requestRaw(
-        `/mail/messages/${messageId}/attachments/${attachmentId}/download`
-      );
+      const scope = captureScope();
+      const path = `/mail/messages/${messageId}/attachments/${attachmentId}/download`;
+      const resp = await requestRaw(path, {}, scope);
       const blob = await resp.blob();
+      requireScope(scope);
       const filename = parseFilenameFromDisposition(
         resp.headers.get("Content-Disposition"),
         fallbackFilename
@@ -942,4 +1082,6 @@ export function createApiClient(options?: {
   };
 }
 
-export const apiClient = createApiClient();
+export const apiClient = createApiClient({
+  onWorkspaceChanged: () => window.location.reload(),
+});

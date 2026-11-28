@@ -1,7 +1,10 @@
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.middleware import get_request_id
@@ -15,6 +18,27 @@ _HTTP_STATUS_CODE_MAP: dict[int, str] = {
     422: "validation_error",
     502: "external_service_error",
 }
+
+
+class RedactedValidationRoute(APIRoute):
+    """保留校验错误结构，移除可能包含凭据的原始输入。"""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        """只调整请求校验错误，沿用框架的响应状态和字段位置。"""
+        handle_request = super().get_route_handler()
+
+        async def handle_redacted(request: Request) -> Response:
+            """移除校验错误中的字段值和请求体。"""
+            try:
+                return await handle_request(request)
+            except RequestValidationError as exc:
+                errors = [
+                    {key: value for key, value in error.items() if key != "input"}
+                    for error in exc.errors()
+                ]
+                raise RequestValidationError(errors) from None
+
+        return handle_redacted
 
 
 class AppError(Exception):
