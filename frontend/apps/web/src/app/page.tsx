@@ -12,7 +12,6 @@ import {
   ClipboardCheck,
   Download,
   Inbox,
-  LogOut,
   Mail,
   MailOpen,
   Paperclip,
@@ -47,6 +46,7 @@ import {
   type DeleteTargetPreview,
 } from "@/components/mail/delete-approval-modal";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { UserMenu } from "@/components/user-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { getAccountColorClasses } from "@/lib/account-display";
@@ -323,7 +323,7 @@ export default function InboxHomePage() {
       return;
     }
     const controller = new AbortController();
-    void apiClient.getMe().then((me) => {
+    void apiClient.getMe(controller.signal).then((me) => {
       if (!controller.signal.aborted) setProfile(me);
     }).catch(() => {});
     void apiClient.listAccounts().then((items) => {
@@ -345,15 +345,22 @@ export default function InboxHomePage() {
     if (!profileId) return;
     const controller = new AbortController();
     const { signal } = controller;
+    const workspaceActivity = apiClient.workspaceActivity();
     let refreshTimer: number | undefined;
     let incomingMailCount = 0;
     let refreshOpenMail = false;
     const analyzedMessages = new Set<string>();
 
+    /** 关闭尚未执行的旧工作区刷新，也丢弃延期显示的通知。 */
+    function cancelRefresh() {
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+    }
+
     function refreshInbox() {
       /** 将同一时间窗口内的通知合并，并读取刷新时仍选中的邮件。 */
       refreshTimer = undefined;
-      if (signal.aborted) return;
+      if (signal.aborted || !workspaceActivity.isCurrent()) return;
       void loadCurrentMessagesRef.current(true, signal);
       void loadStats(signal);
       if (incomingMailCount > 0) {
@@ -371,7 +378,8 @@ export default function InboxHomePage() {
 
     function scheduleRefresh() {
       /** 合并短时间内的收信和分析事件，限制列表查询频率。 */
-      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      if (signal.aborted || !workspaceActivity.isCurrent()) return;
+      cancelRefresh();
       refreshTimer = window.setTimeout(refreshInbox, MAIL_REFRESH_DEBOUNCE_MS);
     }
 
@@ -403,9 +411,11 @@ export default function InboxHomePage() {
       },
     }).catch(() => {});
     document.addEventListener("visibilitychange", refreshAfterVisibilityChange);
+    workspaceActivity.signal.addEventListener("abort", cancelRefresh, { once: true });
     return () => {
       controller.abort();
-      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      cancelRefresh();
+      workspaceActivity.signal.removeEventListener("abort", cancelRefresh);
       document.removeEventListener("visibilitychange", refreshAfterVisibilityChange);
     };
   }, [profileId, loadStats]);
@@ -715,11 +725,14 @@ export default function InboxHomePage() {
   }
 
   function handleLogout() {
-    setProfile(null);
     apiClient.logout();
-    router.replace("/login");
+    window.location.replace("/login");
   }
 
+  const activeWorkspaceId = apiClient.session.getWorkspaceId();
+  const activeWorkspace = activeWorkspaceId
+    ? profile?.workspaces.find(({ id }) => id === activeWorkspaceId)
+    : profile?.workspaces[0];
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const syncingAccountIds = new Set([
     ...syncAccountsSubmitting,
@@ -750,7 +763,7 @@ export default function InboxHomePage() {
                 AI Mail OS
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                {profile?.workspaces?.[0]?.name || "个人工作区"}
+                {activeWorkspace?.name || "工作区"}
               </p>
             </div>
           </div>
@@ -1030,17 +1043,6 @@ export default function InboxHomePage() {
             邮箱账号与授权码
           </Button>
         </Link>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="w-full justify-start text-muted-foreground"
-          onClick={handleLogout}
-        >
-          <LogOut className="h-4 w-4" />
-          <span className="truncate">
-            退出登录 {profile?.email ? `(${profile.email})` : ""}
-          </span>
-        </Button>
       </div>
     </div>
   );
@@ -1071,6 +1073,9 @@ export default function InboxHomePage() {
 
       {/* 右侧工作空间（包含顶部状态横幅 + 悬浮双岛：列表岛与阅读岛） */}
       <div className="flex min-w-0 flex-1 flex-col gap-3">
+        <header className="flex min-w-0 justify-end">
+          <UserMenu profile={profile} onLogout={handleLogout} />
+        </header>
         {/* 同步进度、成功或错误横幅（仅在存在通知时悬浮显示） */}
         {syncBannerOpen && activeRuns.length > 0 && (
           <div className="glass-island flex items-center justify-between rounded-2xl px-4 py-2 text-xs">
