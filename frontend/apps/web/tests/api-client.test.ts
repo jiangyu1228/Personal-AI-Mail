@@ -641,3 +641,57 @@ test("apiClient supports needs_reconciliation listing and manual reconcileApprov
     note: "已核对 QQ 发件箱确认已发出",
   });
 });
+
+test("bindImapAccount supports optional provider for Gmail and preserves legacy QQ payload", async () => {
+  const store = new MemorySessionStore({
+    accessToken: "token-ok",
+    workspaceId: "ws-001",
+  });
+  const bodies: Array<Record<string, unknown>> = [];
+
+  const client = createApiClient({
+    baseUrl: "http://localhost:8000",
+    sessionStore: store,
+    fetchImpl: async (input, init) => {
+      assert.equal(String(input), "http://localhost:8000/accounts/imap");
+      assert.equal(init?.method, "POST");
+      const parsed = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      bodies.push(parsed);
+      return Response.json(
+        {
+          id: "acc-gmail-1",
+          workspace_id: "ws-001",
+          provider: (parsed.provider as string) || "imap_qq",
+          email_address: parsed.email_address,
+          auth_type: "app_password",
+          connection_status: "connected",
+          ai_enabled: parsed.ai_enabled,
+          initial_cutoff_at: null,
+          last_synced_at: null,
+          created_at: "2026-11-28T00:00:00Z",
+          updated_at: "2026-11-28T00:00:00Z",
+        },
+        { status: 201 }
+      );
+    },
+  });
+
+  const gmail = await client.bindImapAccount({
+    provider: "imap_gmail",
+    email_address: "alice@gmail.com",
+    auth_code: "abcd efgh ijkl mnop",
+    ai_enabled: true,
+    sync_months: 3,
+  });
+  assert.equal(gmail.provider, "imap_gmail");
+  assert.equal(bodies[0].provider, "imap_gmail");
+
+  const legacy = await client.bindImapAccount({
+    email_address: "bob@qq.com",
+    auth_code: "1234567890abcdef",
+    ai_enabled: true,
+    sync_months: 3,
+  });
+  assert.equal(legacy.provider, "imap_qq");
+  assert.equal("provider" in bodies[1], false);
+});

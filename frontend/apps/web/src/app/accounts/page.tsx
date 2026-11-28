@@ -29,13 +29,17 @@ import { Label } from "@/components/ui/label";
 import {
   ACCOUNT_COLOR_LABELS,
   ACCOUNT_COLOR_TAGS,
+  IMAP_PROVIDER_CONFIGS,
   getAccountColorClasses,
+  getProviderBadgeClasses,
+  getProviderLabel,
 } from "@/lib/account-display";
 import {
   apiClient,
   ApiClientError,
   type AccountColorTag,
   type EmailAccountItem,
+  type ImapAccountProvider,
   type SyncRunItem,
 } from "@/lib/api-client";
 import { formatMailDate, isTerminalSyncStatus, LatestRequestGate } from "@/lib/format";
@@ -158,11 +162,15 @@ export default function AccountsPage() {
   );
   const [savingSettings, setSavingSettings] = useState(false);
 
+  const [selectedProvider, setSelectedProvider] =
+    useState<ImapAccountProvider>("imap_qq");
   const [emailAddress, setEmailAddress] = useState("");
   const [authCode, setAuthCode] = useState("");
   const [syncMonths, setSyncMonths] = useState(3);
   const [aiEnabled, setAiEnabled] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+
+  const providerConfig = IMAP_PROVIDER_CONFIGS[selectedProvider];
 
   const [feedback, setFeedback] = useState<{
     type: "ok" | "err";
@@ -220,6 +228,7 @@ export default function AccountsPage() {
     setSubmitting(true);
     try {
       const created = await apiClient.bindImapAccount({
+        provider: selectedProvider,
         email_address: emailAddress,
         auth_code: authCode,
         ai_enabled: aiEnabled,
@@ -229,7 +238,7 @@ export default function AccountsPage() {
       setEmailAddress("");
       setFeedback({
         type: "ok",
-        text: `成功绑定 ${created.email_address}，正在后台启动首次同步…`,
+        text: `成功绑定 ${getProviderLabel(created.provider)}（${created.email_address}），正在后台启动首次同步…`,
       });
       await loadAccounts();
       const run = await apiClient.triggerSync(created.id, "auto");
@@ -327,10 +336,10 @@ export default function AccountsPage() {
           </Link>
           <div>
             <h1 className="text-base font-semibold leading-none">
-              QQ 邮箱账号管理
+              邮箱账号管理
             </h1>
             <p className="mt-1 text-xs text-muted-foreground">
-              授权码采用 Fernet 加密存储，全链路零明文回显
+              支持 QQ 邮箱与 Gmail 接入，凭据采用 Fernet 加密存储，全链路零明文回显
             </p>
           </div>
         </div>
@@ -343,17 +352,11 @@ export default function AccountsPage() {
       <div className="glass-alert-warn flex items-start gap-3 rounded-2xl p-4 text-xs backdrop-blur-md">
         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
         <div className="space-y-1">
-          <p className="font-semibold">QQ 邮箱接入前必读：</p>
+          <p className="font-semibold">{providerConfig.guideTitle}</p>
           <ol className="list-decimal space-y-0.5 pl-4">
-            <li>
-              前往 QQ 邮箱网页版「设置 → 账户」，开启{" "}
-              <strong>IMAP/SMTP 服务</strong> 并生成{" "}
-              <strong>16 位授权码</strong>（非 QQ 登录密码）。
-            </li>
-            <li>
-              在同一页面检查「收取选项」，将客户端收取邮件范围改为{" "}
-              <strong>全部</strong>（否则服务器默认只返回最近 30 天邮件）。
-            </li>
+            {providerConfig.guideSteps.map((step) => (
+              <li key={step}>{step}</li>
+            ))}
           </ol>
         </div>
       </div>
@@ -404,7 +407,7 @@ export default function AccountsPage() {
       <div className="grid gap-6 md:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">绑定 / 更新 QQ 邮箱</CardTitle>
+            <CardTitle className="text-base">{providerConfig.cardTitle}</CardTitle>
             <CardDescription>
               验证连通性通过后才会保存加密凭据并初始化文件夹
             </CardDescription>
@@ -412,11 +415,46 @@ export default function AccountsPage() {
           <CardContent>
             <form onSubmit={handleBind} className="space-y-4">
               <div className="space-y-2">
-                <Label htmlFor="qq-email">QQ 邮箱地址</Label>
+                <Label>邮箱服务商</Label>
+                <div
+                  role="group"
+                  aria-label="选择邮箱服务商"
+                  className="grid grid-cols-2 gap-2"
+                >
+                  {(["imap_qq", "imap_gmail"] as const).map((providerKey) => {
+                    const cfg = IMAP_PROVIDER_CONFIGS[providerKey];
+                    const active = selectedProvider === providerKey;
+                    return (
+                      <button
+                        key={providerKey}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          setSelectedProvider(providerKey);
+                          setFeedback(null);
+                        }}
+                        className={`rounded-xl border px-3 py-2 text-left text-xs font-medium transition-all ${
+                          active
+                            ? "border-primary bg-primary/12 text-primary shadow-sm dark:bg-primary/20 dark:text-indigo-200"
+                            : "border-border/70 bg-white/50 text-muted-foreground hover:bg-white/80 dark:border-white/10 dark:bg-slate-900/40 dark:hover:bg-slate-900/70"
+                        }`}
+                      >
+                        <div className="font-semibold">{cfg.label}</div>
+                        <div className="mt-0.5 text-[11px] opacity-80">
+                          {cfg.connectingHost}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="imap-email">{providerConfig.emailLabel}</Label>
                 <Input
-                  id="qq-email"
+                  id="imap-email"
                   type="email"
-                  placeholder="your_number@qq.com"
+                  placeholder={providerConfig.emailPlaceholder}
                   required
                   value={emailAddress}
                   onChange={(e) => setEmailAddress(e.target.value)}
@@ -424,11 +462,11 @@ export default function AccountsPage() {
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="qq-auth-code">16 位 IMAP/SMTP 授权码</Label>
+                <Label htmlFor="imap-auth-code">{providerConfig.secretLabel}</Label>
                 <Input
-                  id="qq-auth-code"
+                  id="imap-auth-code"
                   type="password"
-                  placeholder="xxxx xxxx xxxx xxxx"
+                  placeholder={providerConfig.secretPlaceholder}
                   required
                   value={authCode}
                   onChange={(e) => setAuthCode(e.target.value)}
@@ -461,7 +499,9 @@ export default function AccountsPage() {
 
               <Button type="submit" className="w-full" disabled={submitting}>
                 <KeyRound className="h-4 w-4" />
-                {submitting ? "正在连接 imap.qq.com 验证…" : "验证并加密绑定"}
+                {submitting
+                  ? `正在连接 ${providerConfig.connectingHost} 验证…`
+                  : "验证并加密绑定"}
               </Button>
             </form>
           </CardContent>
@@ -502,6 +542,9 @@ export default function AccountsPage() {
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge className={getProviderBadgeClasses(acc.provider)}>
+                          {getProviderLabel(acc.provider)}
+                        </Badge>
                         {acc.color_tag && (
                           <Badge className={getAccountColorClasses(acc.color_tag)}>
                             {ACCOUNT_COLOR_LABELS[acc.color_tag] ?? acc.color_tag}
@@ -510,11 +553,21 @@ export default function AccountsPage() {
                         {acc.is_default_sender && (
                           <Badge variant="outline">默认发件</Badge>
                         )}
-                        <Badge variant={connected ? "success" : "secondary"}>
+                        <Badge
+                          variant={
+                            connected
+                              ? "success"
+                              : acc.connection_status === "reauth_required"
+                                ? "destructive"
+                                : "secondary"
+                          }
+                        >
                           {connected ? (
                             <span className="flex items-center gap-1">
                               <CheckCircle2 className="h-3 w-3" /> 已连接
                             </span>
+                          ) : acc.connection_status === "reauth_required" ? (
+                            "需重新授权"
                           ) : (
                             "已断开"
                           )}

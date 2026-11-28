@@ -33,7 +33,6 @@ from app.core.exceptions import (
     ExternalServiceError,
     NotFoundError,
 )
-from app.core.security import decrypt_secret
 from app.models.ai_approval import AIAnalysis, Approval
 from app.models.identity import AccountCredential, EmailAccount, utc_now
 from app.models.mail import (
@@ -44,8 +43,9 @@ from app.models.mail import (
     StorageCleanupTask,
 )
 from app.providers.base import OutboundEmailMessage
+from app.providers.credentials import CredentialEnvelope
 from app.providers.factory import MailProviderBuilder, MailSenderBuilder
-from app.providers.smtp_qq import build_mime_email
+from app.providers.smtp_base import build_mime_email
 from app.storage.base import StorageBackend
 from app.storage.dependencies import get_workspace_storage_lock
 
@@ -815,7 +815,7 @@ def _execute_send_mail_approval(
         provider_type = account.provider
         sender_email = account.email_address
         try:
-            auth_code = decrypt_secret(cred.ciphertext)
+            auth_code = CredentialEnvelope.from_model(cred).require_raw_secret()
         except ValueError as exc:
             next_now = _next_monotonic_utc(rec.updated_at)
             next_payload = _merge_execution_stage(
@@ -837,7 +837,7 @@ def _execute_send_mail_approval(
             else:
                 db.rollback()
             raise AppError(
-                "邮箱授权凭据解密失败，请重新绑定 QQ 邮箱授权码",
+                "邮箱授权凭据解密失败，请重新绑定邮箱授权码或应用专用密码",
                 code="credential_decrypt_failed",
                 status_code=400,
             ) from exc
@@ -1085,7 +1085,7 @@ def _execute_delete_mail_approval(
                         status_code=400,
                     )
                 try:
-                    auth_code = decrypt_secret(cred.ciphertext)
+                    auth_code = CredentialEnvelope.from_model(cred).require_raw_secret()
                 except ValueError as exc:
                     next_now = _next_monotonic_utc(rec.updated_at)
                     next_payload = _merge_execution_stage(

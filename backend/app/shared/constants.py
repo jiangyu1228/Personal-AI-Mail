@@ -47,6 +47,11 @@ DEFAULT_AI_FILTER_RULES: tuple[dict[str, str], ...] = (
 
 SYNC_MODES: tuple[str, ...] = ("initial", "incremental", "reconcile")
 
+MAIL_PROVIDERS: tuple[str, ...] = ("imap_qq", "imap_gmail", "gmail_oauth")
+IMAP_MAIL_PROVIDERS: tuple[str, ...] = ("imap_qq", "imap_gmail")
+AUTH_TYPES: tuple[str, ...] = ("app_password", "oauth2")
+CREDENTIAL_FORMATS: tuple[str, ...] = ("raw_secret", "oauth2_json")
+
 APPROVAL_ACTION_TYPES: tuple[str, ...] = (
     "send_mail",
     "delete_mail",

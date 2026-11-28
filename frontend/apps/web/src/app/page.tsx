@@ -49,7 +49,10 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { UserMenu } from "@/components/user-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { getAccountColorClasses } from "@/lib/account-display";
+import {
+  getAccountColorClasses,
+  getProviderShortLabel,
+} from "@/lib/account-display";
 import {
   apiClient,
   type BatchMailAction,
@@ -1009,7 +1012,7 @@ export default function InboxHomePage() {
           {accounts.map((acc) => {
             const accStat = accountStatsMap.get(acc.id);
             const label = acc.display_name || acc.email_address;
-            const provider = acc.provider === "imap_qq" ? "QQ" : acc.provider.includes("gmail") ? "Gmail" : acc.provider;
+            const provider = getProviderShortLabel(acc.provider);
             const connected = acc.connection_status === "connected";
             const syncing = syncingAccountIds.has(acc.id);
             return (
@@ -1068,7 +1071,7 @@ export default function InboxHomePage() {
             <Link href="/accounts" className="block pt-1">
               <Button variant="outline" size="sm" className="w-full text-xs">
                 <PlusCircle className="h-3.5 w-3.5" />
-                绑定 QQ 邮箱
+                绑定邮箱账号
               </Button>
             </Link>
           )}
@@ -1368,7 +1371,7 @@ export default function InboxHomePage() {
                     (accounts.length === 0 ? (
                       <Link href="/accounts">
                         <Button size="sm" variant="outline">
-                          前往绑定 QQ 邮箱
+                          前往绑定邮箱账号
                         </Button>
                       </Link>
                     ) : (
@@ -1879,7 +1882,7 @@ export default function InboxHomePage() {
           setComposeOpen(false);
           const rcpts = (executed.payload.to_recipients || []).join(", ");
           setBannerSuccess(
-            `邮件已通过人工二次确认并由 QQ SMTP 成功发出（收件人：${rcpts}）`
+            `邮件已通过人工二次确认并由 SMTP 成功发出（收件人：${rcpts}）`
           );
         }}
       />

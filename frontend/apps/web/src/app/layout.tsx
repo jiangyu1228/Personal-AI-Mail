@@ -4,7 +4,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Personal AI Mail OS",
-  description: "个人智能收件箱与 QQ 邮箱安全整理助手",
+  description: "个人智能收件箱与多邮箱（QQ / Gmail）安全整理助手",
 };
 
 const THEME_INIT_SCRIPT = `

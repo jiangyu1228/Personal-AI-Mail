@@ -148,6 +148,15 @@ class AccountCredential(Base):
     )
     ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
     key_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    credential_format: Mapped[str] = mapped_column(
+        String(32),
+        default="raw_secret",
+        server_default=sa.text("'raw_secret'"),
+        nullable=False,
+    )
+    token_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )

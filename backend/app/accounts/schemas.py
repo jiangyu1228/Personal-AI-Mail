@@ -6,11 +6,13 @@ import uuid
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, field_validator
 
 AccountColorTag = Literal["blue", "violet", "emerald", "amber", "rose", "slate"]
+ImapProviderType = Literal["imap_qq", "imap_gmail"]
 
 
 class BindImapAccountRequest(BaseModel):
-    """绑定 QQ 邮箱 IMAP 账号请求体。"""
+    """绑定 IMAP 邮箱账号请求体（默认 imap_qq，兼容扩展支持 imap_gmail）。"""
 
+    provider: ImapProviderType = "imap_qq"
     email_address: EmailStr
     auth_code: str = Field(min_length=4, max_length=128)
     ai_enabled: bool = True
