@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import AuthenticationError, PermissionDeniedError
-from app.core.security import decode_token
+from app.core.security import decode_token, extract_token_version
 from app.models.identity import User, Workspace, WorkspaceMember
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
@@ -19,19 +19,20 @@ def get_current_user(
     token: Annotated[str, Depends(oauth2_scheme)],
     db: Annotated[Session, Depends(get_db)],
 ) -> User:
-    """校验 Bearer JWT 访问令牌并返回当前活跃用户。"""
+    """校验 Bearer JWT 访问令牌及其版本号并返回当前活跃用户。"""
     try:
         payload = decode_token(token, expected_type="access")
         sub = payload.get("sub")
-        if not sub:
+        token_ver = extract_token_version(payload)
+        if not sub or token_ver is None:
             raise AuthenticationError("无效的访问令牌", code="unauthorized")
         user_id = uuid.UUID(sub)
     except (jwt.InvalidTokenError, ValueError) as exc:
         raise AuthenticationError("无效或已过期的访问令牌", code="unauthorized") from exc
 
     user = db.get(User, user_id)
-    if user is None or not user.is_active:
-        raise AuthenticationError("用户不存在或已停用", code="unauthorized")
+    if user is None or not user.is_active or user.token_version != token_ver:
+        raise AuthenticationError("用户不存在、已停用或令牌已失效", code="unauthorized")
     return user
 
 

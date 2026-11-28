@@ -22,6 +22,17 @@ def _slugify(value: str) -> str:
     return slug or "personal"
 
 
+def _allocate_unique_workspace_slug(db: Session, workspace_name: str) -> str:
+    """基于工作区名称生成唯一的 slug，避免与其他工作区撞名。"""
+    base_slug = _slugify(workspace_name)
+    slug = base_slug
+    suffix = 1
+    while db.scalar(select(Workspace).where(Workspace.slug == slug)) is not None:
+        suffix += 1
+        slug = f"{base_slug}-{suffix}"
+    return slug
+
+
 def init_owner(
     db: Session,
     email: str,
@@ -44,7 +55,10 @@ def init_owner(
         )
         workspace = db.get(Workspace, membership.workspace_id) if membership else None
         if workspace is None:
-            workspace = Workspace(name=workspace_name, slug=_slugify(workspace_name))
+            workspace = Workspace(
+                name=workspace_name,
+                slug=_allocate_unique_workspace_slug(db, workspace_name),
+            )
             db.add(workspace)
             db.flush()
             db.add(
@@ -75,14 +89,10 @@ def init_owner(
             raise ConflictError("该邮箱已被使用", code="email_already_registered") from None
         raise
 
-    base_slug = _slugify(workspace_name)
-    slug = base_slug
-    suffix = 1
-    while db.scalar(select(Workspace).where(Workspace.slug == slug)) is not None:
-        suffix += 1
-        slug = f"{base_slug}-{suffix}"
-
-    workspace = Workspace(name=workspace_name, slug=slug)
+    workspace = Workspace(
+        name=workspace_name,
+        slug=_allocate_unique_workspace_slug(db, workspace_name),
+    )
     db.add(workspace)
     db.flush()
 

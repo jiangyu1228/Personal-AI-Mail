@@ -329,14 +329,16 @@ def test_registered_users_data_and_workspaces_are_isolated(registration_enabled,
 
 
 def test_change_password_is_bound_to_the_authenticated_user(client, db_session):
-    """保持旧版登录兼容，验证改密权限、校验脱敏及新旧密码登录。"""
+    """保持旧版登录兼容，验证改密后旧令牌失效、新令牌生效及新旧密码登录。"""
     user = User(email="Legacy@Example.com", hashed_password=hash_password("short"))
     db_session.add(user)
     db_session.commit()
     login_data = {"username": "Legacy@Example.com", "password": "short"}
     login = client.post("/auth/token", data=login_data)
     assert login.status_code == 200
-    headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+    old_access = login.json()["access_token"]
+    old_refresh = login.json()["refresh_token"]
+    headers = {"Authorization": f"Bearer {old_access}"}
     payload = {"old_password": "short", "new_password": "ChangedPass123!"}
     assert client.post("/auth/change-password", json=payload).status_code == 401
     wrong = client.post("/auth/change-password", headers=headers, json={**payload, "old_password": "wrong"})
@@ -349,12 +351,104 @@ def test_change_password_is_bound_to_the_authenticated_user(client, db_session):
     assert invalid.status_code == 422
     assert "test-secret" not in invalid.text
 
-    assert client.post("/auth/change-password", headers=headers, json=payload).status_code == 204
+    changed = client.post("/auth/change-password", headers=headers, json=payload)
+    assert changed.status_code == 200
+    rotated = changed.json()
+    assert rotated["access_token"] != old_access
+    assert rotated["refresh_token"] != old_refresh
+
+    # 改密后旧 Access / Refresh Token 立即全部失效，新令牌对立即可用
+    assert client.get("/auth/me", headers=headers).status_code == 401
+    assert client.post("/auth/refresh", json={"refresh_token": old_refresh}).status_code == 401
+    new_headers = {"Authorization": f"Bearer {rotated['access_token']}"}
+    assert client.get("/auth/me", headers=new_headers).json()["id"] == str(user.id)
+    assert client.post("/auth/refresh", json={"refresh_token": rotated["refresh_token"]}).status_code == 200
+
+    # 旧密码拒绝，新密码支持历史原大小写及全小写/全大写登录
     assert client.post("/auth/token", data=login_data).status_code == 401
-    updated = client.post("/auth/token", data={**login_data, "password": payload["new_password"]})
-    assert updated.status_code == 200
+    for variant in ("Legacy@Example.com", "legacy@example.com", "LEGACY@EXAMPLE.COM"):
+        updated = client.post("/auth/token", data={"username": variant, "password": payload["new_password"]})
+        assert updated.status_code == 200
     assert client.post("/auth/token", data={**login_data, "password": "x" * 100}).status_code == 401
-    assert client.get("/auth/me", headers=headers).json()["id"] == str(user.id)
+
+
+def test_legacy_duplicate_case_emails_never_login_ambiguously(client, db_session):
+    """若历史库中存在两条仅大小写不同的邮箱，非精确大小写输入拒绝歧义登录。"""
+    u1 = User(email="DupA@Example.com", hashed_password=hash_password("PassForFirst1!"))
+    u2 = User(email="dupa@EXAMPLE.com", hashed_password=hash_password("PassForSecond2!"))
+    db_session.add_all([u1, u2])
+    db_session.commit()
+
+    # 精确匹配各自成功
+    assert client.post("/auth/token", data={"username": "DupA@Example.com", "password": "PassForFirst1!"}).status_code == 200
+    assert client.post("/auth/token", data={"username": "dupa@EXAMPLE.com", "password": "PassForSecond2!"}).status_code == 200
+    # 存在两条大小写冲突记录时，小写非精确输入绝不误匹配
+    assert client.post("/auth/token", data={"username": "dupa@example.com", "password": "PassForFirst1!"}).status_code == 401
+    assert client.post("/auth/token", data={"username": "dupa@example.com", "password": "PassForSecond2!"}).status_code == 401
+
+
+def test_init_owner_orphan_workspace_allocates_unique_slug(db_session):
+    """既有管理员缺失工作区且默认 slug 已被占用时，自动分配唯一 slug 避免唯一约束冲突。"""
+    occupied = Workspace(name="Personal", slug="personal")
+    orphan = User(email="orphan@example.com", hashed_password=hash_password("StrongPass123!"), is_superuser=True)
+    db_session.add_all([occupied, orphan])
+    db_session.commit()
+
+    _, ws, created = init_owner(db_session, "orphan@example.com", "StrongPass123!", workspace_name="Personal")
+    assert created is False
+    assert ws.slug == "personal-2"
+
+
+def test_migration_0006_user_token_version_upgrade_and_downgrade():
+    """验证 0006 迁移对既有用户默认填充 token_version=1 且可安全降级。"""
+    from pathlib import Path
+    import sqlalchemy as sa
+    from alembic.config import Config
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from alembic.script import ScriptDirectory
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    config = Config(str(backend_dir / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_dir / "alembic"))
+    config.set_main_option("path_separator", "os")
+    scripts = ScriptDirectory.from_config(config)
+    migration = next(
+        (script for script in scripts.walk_revisions() if script.revision == "0006_user_token_version"),
+        None,
+    )
+    assert migration is not None
+    assert migration.down_revision == "0005_multi_account_metadata"
+
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        for script in reversed(list(scripts.iterate_revisions(migration.down_revision, "base"))):
+            script.module.upgrade()
+
+        pre = sa.MetaData()
+        users_table = sa.Table("users", pre, autoload_with=conn)
+        now = datetime.now(UTC)
+        conn.execute(
+            users_table.insert(),
+            dict(
+                id=uuid.uuid4().hex,
+                email="legacy@example.com",
+                hashed_password="hash",
+                is_active=True,
+                is_superuser=False,
+                created_at=now,
+                updated_at=now,
+            ),
+        )
+        migration.module.upgrade()
+        upgraded = sa.Table("users", sa.MetaData(), autoload_with=conn)
+        assert conn.scalars(sa.select(upgraded.c.token_version)).all() == [1]
+
+        migration.module.downgrade()
+        restored = sa.Table("users", sa.MetaData(), autoload_with=conn)
+        assert "token_version" not in restored.c
+        assert conn.scalars(sa.select(restored.c.email)).all() == ["legacy@example.com"]
+    engine.dispose()
 
 
 def test_stale_password_update_cannot_overwrite_new_password(db_session):

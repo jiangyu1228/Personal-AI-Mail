@@ -1,6 +1,6 @@
 "use client";
 
-import { type FormEvent, useId, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, KeyRound, LogOut, UserRound } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -8,27 +8,49 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { apiClient, type UserProfile } from "@/lib/api-client";
 
-/** 显示身份和工作区，成员权限由服务端确认后才应用新的选择。 */
-export function UserMenu({ profile, onLogout }: {
-  profile: UserProfile | null;
-  onLogout: () => void;
-}) {
+/** 显示当前身份和工作区；未外部传入 profile 时自动拉取，切工作区须经服务端成员验权。 */
+export function UserMenu({ profile: externalProfile, onLogout }: {
+  profile?: UserProfile | null;
+  onLogout?: () => void;
+} = {}) {
   const fieldPrefix = useId();
   const dialog = useRef<HTMLDialogElement>(null);
+  const [loadedProfile, setLoadedProfile] = useState<UserProfile | null>(null);
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState("");
   const [saving, setSaving] = useState(false);
   const [passwordError, setPasswordError] = useState("");
   const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    if (externalProfile !== undefined) return;
+    if (!apiClient.session.getAccessToken()) return;
+    const controller = new AbortController();
+    void apiClient.getMe(controller.signal).then((me) => {
+      if (!controller.signal.aborted) setLoadedProfile(me);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [externalProfile]);
+
+  const profile = externalProfile !== undefined ? externalProfile : loadedProfile;
   const workspaces = profile?.workspaces ?? [];
   const selectedId = apiClient.session.getWorkspaceId();
   const workspace = selectedId
     ? workspaces.find(({ id }) => id === selectedId)
     : workspaces[0];
 
+  function handleLogoutClick() {
+    if (onLogout) {
+      onLogout();
+      return;
+    }
+    apiClient.logout();
+    window.location.replace("/login");
+  }
+
   /** 保留当前视图直到目标工作区通过验权。 */
   async function switchWorkspace(workspaceId: string) {
-    if (!workspaceId || switching) return;
+    if (!workspaceId || switching || workspaceId === selectedId) return;
     setSwitching(true);
     setSwitchError("");
     try {
@@ -77,6 +99,11 @@ export function UserMenu({ profile, onLogout }: {
           aria-label="用户菜单"
         >
           <UserRound aria-hidden="true" className="h-4 w-4 shrink-0" />
+          {workspace && (
+            <span className="hidden max-w-28 truncate rounded-md bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary sm:inline-block">
+              {workspace.name}
+            </span>
+          )}
           <span className="max-w-40 truncate sm:max-w-56">{profile?.email || "用户"}</span>
           <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
         </summary>
@@ -124,7 +151,7 @@ export function UserMenu({ profile, onLogout }: {
               size="sm"
               className="w-full justify-start"
               disabled={switching}
-              onClick={onLogout}
+              onClick={handleLogoutClick}
             >
               <LogOut aria-hidden="true" className="h-4 w-4" />
               退出登录

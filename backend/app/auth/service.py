@@ -33,22 +33,28 @@ def find_email_owner(db: Session, email: str) -> User | None:
 
 
 def find_login_user(db: Session, email: str) -> User | None:
-    """优先匹配历史邮箱原值，再按新建账号的邮箱格式匹配。"""
+    """优先匹配邮箱原值与规范化小写值，未命中时对唯一的历史混合大小写账号做兼容兜底。"""
     user = db.scalar(select(User).where(User.email == email))
     if user is not None:
         return user
     normalized = normalize_login_email(email)
-    if normalized == email:
-        return None
-    return db.scalar(select(User).where(User.email == normalized))
+    if normalized != email:
+        user = db.scalar(select(User).where(User.email == normalized))
+        if user is not None:
+            return user
+    matches = list(db.scalars(select(User).where(func.lower(User.email) == normalized).limit(2)))
+    if len(matches) == 1:
+        return matches[0]
+    return None
 
 
-def issue_tokens(user: User) -> TokenResponse:
-    """为已通过身份校验或刚创建的用户签发令牌对。"""
+def issue_tokens(user: User, *, token_version: int | None = None) -> TokenResponse:
+    """为已通过身份校验或刚创建的用户签发绑定当前 token_version 的令牌对。"""
     subject = str(user.id)
+    ver = user.token_version if token_version is None else token_version
     return TokenResponse(
-        access_token=create_access_token(subject=subject),
-        refresh_token=create_refresh_token(subject=subject),
+        access_token=create_access_token(subject=subject, token_version=ver),
+        refresh_token=create_refresh_token(subject=subject, token_version=ver),
     )
 
 
@@ -97,21 +103,34 @@ def register_personal_user(db: Session, request: RegisterRequest) -> TokenRespon
     return tokens
 
 
-def change_user_password(db: Session, user: User, old_password: str, new_password: str) -> None:
-    """验证旧密码，按原哈希条件更新以防止并发改密覆盖较新的密码。"""
+def change_user_password(
+    db: Session, user: User, old_password: str, new_password: str
+) -> TokenResponse:
+    """验证旧密码，原子更新哈希并递增 token_version 以失效全部旧令牌，再返回新令牌对。"""
     previous_hash = user.hashed_password
     if not verify_password(old_password, previous_hash):
         raise AppError("当前密码错误", code="invalid_current_password", status_code=400)
-    result = db.execute(
-        update(User)
-        .where(
-            User.id == user.id,
-            User.is_active.is_(True),
-            User.hashed_password == previous_hash,
+    try:
+        new_version = db.scalar(
+            update(User)
+            .where(
+                User.id == user.id,
+                User.is_active.is_(True),
+                User.hashed_password == previous_hash,
+            )
+            .values(
+                hashed_password=hash_password(new_password),
+                token_version=User.token_version + 1,
+            )
+            .returning(User.token_version)
         )
-        .values(hashed_password=hash_password(new_password))
-    )
-    if result.rowcount != 1:
+        if new_version is None:
+            db.rollback()
+            raise ConflictError("账号状态已改变，请重试", code="password_change_conflict")
+        tokens = issue_tokens(user, token_version=int(new_version))
+        db.commit()
+    except Exception:
         db.rollback()
-        raise ConflictError("账号状态已改变，请重试", code="password_change_conflict")
-    db.commit()
+        raise
+    db.refresh(user)
+    return tokens

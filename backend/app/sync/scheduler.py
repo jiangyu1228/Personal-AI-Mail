@@ -119,6 +119,7 @@ class SyncSchedulerManager:
 
         llm_client = build_default_llm_client()
         for account_id, workspace_id in account_pairs:
+            run_id: uuid.UUID | None = None
             try:
                 with session_factory() as db:
                     run = create_sync_run(
@@ -153,6 +154,15 @@ class SyncSchedulerManager:
                     account_id,
                     getattr(exc, "code", type(exc).__name__),
                 )
+                if run_id is not None:
+                    try:
+                        fail_unfinished_sync_run(session_factory, run_id)
+                    except Exception as record_exc:
+                        logger.warning(
+                            "Failed to record scheduled sync dispatch failure run_id=%s err=%s",
+                            run_id,
+                            type(record_exc).__name__,
+                        )
 
     def start(self) -> None:
         """启动手动与自动同步共用的执行器，并按配置启用轮询。"""

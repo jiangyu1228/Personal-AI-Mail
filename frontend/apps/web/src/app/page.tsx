@@ -349,6 +349,7 @@ export default function InboxHomePage() {
     let refreshTimer: number | undefined;
     let incomingMailCount = 0;
     let refreshOpenMail = false;
+    let hasOpenedOnce = false;
     const analyzedMessages = new Set<string>();
 
     /** 关闭尚未执行的旧工作区刷新，也丢弃延期显示的通知。 */
@@ -397,6 +398,10 @@ export default function InboxHomePage() {
     void apiClient.subscribeWorkspaceEvents({
       signal,
       onOpen: () => {
+        if (!hasOpenedOnce) {
+          hasOpenedOnce = true;
+          return;
+        }
         refreshOpenMail = true;
         scheduleRefresh();
       },
@@ -407,6 +412,46 @@ export default function InboxHomePage() {
         } else if (event.type === "ai.analyzed") {
           analyzedMessages.add(event.data.message_id);
           scheduleRefresh();
+        } else if (event.type === "sync.status") {
+          const { account_id, run_id, status, progress, timestamp } = event.data;
+          setActiveRuns((runs) => {
+            const matched = runs.some((run) => run.id === run_id || run.account_id === account_id);
+            if (matched) {
+              return runs.map((run) =>
+                run.id === run_id || run.account_id === account_id
+                  ? {
+                      ...run,
+                      id: run_id,
+                      status,
+                      progress,
+                      finished_at: isTerminalSyncStatus(status) ? timestamp : null,
+                    }
+                  : run
+              );
+            }
+            if (isTerminalSyncStatus(status)) return runs;
+            return [
+              ...runs,
+              {
+                id: run_id,
+                workspace_id: apiClient.session.getWorkspaceId() ?? "",
+                account_id,
+                mode: "incremental",
+                status,
+                progress,
+                error_code: null,
+                created_at: timestamp,
+                finished_at: null,
+              },
+            ];
+          });
+          if (isTerminalSyncStatus(status)) {
+            void apiClient.listAccounts().then((items) => {
+              if (!signal.aborted && workspaceActivity.isCurrent()) {
+                setAccounts(items);
+              }
+            }).catch(() => {});
+          }
         }
       },
     }).catch(() => {});
@@ -423,7 +468,8 @@ export default function InboxHomePage() {
   useEffect(() => {
     if (loadingDetail || !aiRefreshTarget || aiRefreshTarget.id !== selectedMessageId) return;
     const controller = new AbortController();
-    const messageId = aiRefreshTarget.id;
+    const currentTarget = aiRefreshTarget;
+    const messageId = currentTarget.id;
     void apiClient.getMessageDetail(messageId, controller.signal).then((latest) => {
       if (controller.signal.aborted || selectedMessageIdRef.current !== messageId) return;
       setDetail((current) => current?.id === messageId ? {
@@ -434,7 +480,11 @@ export default function InboxHomePage() {
         ai_action_items: latest.ai_action_items,
         ai_model_name: latest.ai_model_name,
       } : current);
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => {
+      if (!controller.signal.aborted) {
+        setAiRefreshTarget((prev) => (prev === currentTarget ? null : prev));
+      }
+    });
     return () => controller.abort();
   }, [aiRefreshTarget, loadingDetail, selectedMessageId]);
 
@@ -471,6 +521,7 @@ export default function InboxHomePage() {
 
   async function handleSelectMessage(item: MailMessageListItem) {
     const ticket = detailGateRef.current.next();
+    setAiRefreshTarget(null);
     setSelectedMessageId(item.id);
     setLoadingDetail(true);
     try {

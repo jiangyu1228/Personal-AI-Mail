@@ -1,11 +1,10 @@
-import asyncio
 from collections.abc import Callable
 from functools import partial
 import logging
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.accounts.dependencies import get_provider_builder
@@ -25,6 +24,7 @@ from app.sync.service import (
     create_sync_run,
     create_workspace_sync_runs,
     execute_sync_run,
+    fail_unfinished_sync_run,
     get_sync_run,
     list_sync_runs,
 )
@@ -70,7 +70,6 @@ def _get_sync_runner(
 @router.post("/accounts/{account_id}/trigger", response_model=SyncRunOut)
 def trigger_account_sync_endpoint(
     account_id: uuid.UUID,
-    background_tasks: BackgroundTasks,
     workspace: Annotated[Workspace, Depends(get_current_workspace)],
     db: Annotated[Session, Depends(get_db)],
     session_factory: Annotated[sessionmaker[Session], Depends(get_sync_session_factory)],
@@ -78,7 +77,7 @@ def trigger_account_sync_endpoint(
     mode: SyncModeParam = Query(default="auto"),
     background: bool = Query(default=True),
 ) -> SyncRunOut:
-    """触发指定邮箱账号的邮件同步（默认后台异步执行，支持查询实时进度）。"""
+    """触发指定邮箱账号的邮件同步（默认非阻塞提交至专用后台线程池，支持查询实时进度）。"""
     workspace_id = workspace.id
     sync_run = create_sync_run(
         db,
@@ -94,7 +93,7 @@ def trigger_account_sync_endpoint(
     db.expunge_all()
 
     if background:
-        background_tasks.add_task(_execute_sync_batch, run_sync, [run_id], session_factory, mode)
+        _dispatch_sync_batch(run_sync, [run_id], session_factory, mode)
         return initial_out
 
     run_sync(run_id, mode)
@@ -102,39 +101,45 @@ def trigger_account_sync_endpoint(
     return SyncRunOut.model_validate(updated_run)
 
 
-async def _execute_sync_batch(
+def _dispatch_sync_batch(
     run_sync: Callable[[uuid.UUID, str], None],
     run_ids: list[uuid.UUID],
     session_factory: sessionmaker[Session],
     mode: str = "auto",
 ) -> None:
-    """在后台同步线程池执行账号任务，隔离账号间的失败。"""
-    async def run_one(run_id: uuid.UUID) -> None:
-        """执行一个账号的任务并记录非预期错误的类型。"""
+    """非阻塞将已入队任务提交至专用同步线程池，避免拖长 HTTP 请求与 Keep-Alive 连接。
+
+    若提交阶段失败（如服务正在停机），立即回写对应 SyncRun 为 failed 防止任务悬挂。
+    """
+    for run_id in run_ids:
         try:
-            future = sync_scheduler.submit_sync(
+            sync_scheduler.submit_sync(
                 partial(run_sync, run_id, mode), run_id=run_id, session_factory=session_factory
             )
-            await asyncio.shield(asyncio.wrap_future(future))
         except Exception as exc:
-            logger.warning("Background sync failed run_id=%s err=%s", run_id, type(exc).__name__)
-
-    await asyncio.gather(*(run_one(run_id) for run_id in run_ids))
+            logger.warning("Background sync dispatch failed run_id=%s err=%s", run_id, type(exc).__name__)
+            try:
+                fail_unfinished_sync_run(session_factory, run_id)
+            except Exception as record_exc:
+                logger.warning(
+                    "Failed to record sync dispatch failure run_id=%s err=%s",
+                    run_id,
+                    type(record_exc).__name__,
+                )
 
 
 @router.post("/trigger-all", response_model=TriggerAllSyncOut)
 def trigger_all_sync_endpoint(
-    background_tasks: BackgroundTasks,
     workspace: Annotated[Workspace, Depends(get_current_workspace)],
     db: Annotated[Session, Depends(get_db)],
     session_factory: Annotated[sessionmaker[Session], Depends(get_sync_session_factory)],
     run_sync: Annotated[Callable[[uuid.UUID, str], None], Depends(_get_sync_runner)],
 ) -> TriggerAllSyncOut:
-    """为本工作区的可用账号入队，已有待处理任务的账号返回跳过原因。"""
+    """为本工作区的可用账号入队并立即提交后台线程池，已有待处理任务的账号返回跳过原因。"""
     result = create_workspace_sync_runs(db, workspace_id=workspace.id)
     if result.triggered:
-        background_tasks.add_task(
-            _execute_sync_batch, run_sync, [run.id for run in result.triggered], session_factory
+        _dispatch_sync_batch(
+            run_sync, [run.id for run in result.triggered], session_factory
         )
     return result
 

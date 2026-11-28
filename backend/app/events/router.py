@@ -19,7 +19,7 @@ from app.auth.dependencies import get_current_user, get_current_workspace, oauth
 from app.core.database import get_db, get_session_factory
 from app.core.events import workspace_event_bus
 from app.core.exceptions import AuthenticationError
-from app.core.security import decode_token
+from app.core.security import decode_token, extract_token_version
 from app.models.identity import User, Workspace, WorkspaceMember
 
 HEARTBEAT_SECONDS = 25
@@ -28,9 +28,12 @@ router = APIRouter(prefix="/events", tags=["events"])
 
 
 def _can_receive_workspace_events(
-    session_factory: sessionmaker[Session], user_id: uuid.UUID, workspace_id: uuid.UUID
+    session_factory: sessionmaker[Session],
+    user_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    token_version: int,
 ) -> bool:
-    """转发业务事件前短暂复核权限，遇数据库异常也停止转发。"""
+    """转发业务事件前短暂复核成员权限与令牌版本，遇数据库异常或改密后均停止转发。"""
     try:
         with session_factory() as db:
             return db.scalar(
@@ -39,6 +42,7 @@ def _can_receive_workspace_events(
                 .where(
                     User.id == user_id,
                     User.is_active.is_(True),
+                    User.token_version == token_version,
                     WorkspaceMember.workspace_id == workspace_id,
                 )
             ) is not None
@@ -104,12 +108,22 @@ def stream_workspace_events(
     """在首帧前归还鉴权连接，事件发送与等待期间均不持有会话。"""
     workspace_id = workspace.id
     user_id = user.id
+    user_token_version = user.token_version
     db.close()
     try:
-        expires_at = decode_token(token, expected_type="access").get("exp")
+        payload = decode_token(token, expected_type="access")
+        expires_at = payload.get("exp")
+        token_ver = extract_token_version(payload)
     except InvalidTokenError as exc:
         raise AuthenticationError("无效或已过期的访问令牌", code="unauthorized") from exc
-    if not isinstance(expires_at, int):
-        raise AuthenticationError("无效的访问令牌", code="unauthorized")
-    can_receive = partial(_can_receive_workspace_events, session_factory, user_id, workspace_id)
+    if (
+        isinstance(expires_at, bool)
+        or not isinstance(expires_at, int)
+        or token_ver is None
+        or token_ver != user_token_version
+    ):
+        raise AuthenticationError("无效或已失效的访问令牌", code="unauthorized")
+    can_receive = partial(
+        _can_receive_workspace_events, session_factory, user_id, workspace_id, token_ver
+    )
     return _EventStreamResponse(_event_frames(workspace_id, expires_at, can_receive))
