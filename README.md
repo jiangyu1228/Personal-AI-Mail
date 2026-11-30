@@ -126,3 +126,7 @@ OAuth 回调的反向代理、网关和 APM 访问日志只记录请求路径及
 - 工程约束与架构规范：[`docs/architecture-constraints.md`](docs/architecture-constraints.md)
 - 开发进度跟踪：[`docs/development-progress.md`](docs/development-progress.md)
 - 项目协作规则：[`AGENTS.md`](AGENTS.md)
+
+## License
+
+本项目基于 [MIT License](LICENSE) 开源。
