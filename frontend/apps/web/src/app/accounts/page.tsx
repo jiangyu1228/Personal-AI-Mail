@@ -156,6 +156,7 @@ function AccountSettingsForm({
 export default function AccountsPage() {
   const router = useRouter();
   const [accounts, setAccounts] = useState<EmailAccountItem[]>([]);
+  const [bindingOpen, setBindingOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const accountRequests = useRef(new LatestRequestGate());
   const [editingAccount, setEditingAccount] = useState<EmailAccountItem | null>(
@@ -296,6 +297,7 @@ export default function AccountsPage() {
         sync_months: syncMonths,
       });
       setAuthCode("");
+      setBindingOpen(false);
       setEmailAddress("");
       setFeedback({
         type: "ok",
@@ -385,8 +387,7 @@ export default function AccountsPage() {
     }
   }
 
-  return (
-    <main className="mx-auto max-w-4xl space-y-5 p-4 sm:p-6">
+  const pageHeader = (
       <div className="glass-island flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 sm:px-5">
         <div className="flex items-center gap-3">
           <Link href="/">
@@ -410,7 +411,9 @@ export default function AccountsPage() {
         </div>
       </div>
 
-      <div className="glass-alert-warn flex items-start gap-3 rounded-2xl p-4 text-xs backdrop-blur-md">
+  );
+  const bindingGuide = (
+      <div className="flex items-start gap-3 rounded-lg bg-muted p-4 text-xs leading-relaxed">
         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
         <div className="space-y-1">
           <p className="font-semibold">
@@ -442,6 +445,9 @@ export default function AccountsPage() {
         </div>
       </div>
 
+  );
+  const syncFeedback = (
+    <>
       {feedback && (
         <div
           role="alert"
@@ -485,8 +491,10 @@ export default function AccountsPage() {
         </Card>
       )}
 
-      <div className="grid gap-6 md:grid-cols-2">
-        <Card>
+    </>
+  );
+  const bindingForm = (
+        <section id="account-binding" hidden={!bindingOpen} className="rounded-xl border bg-background">
           <CardHeader>
             <CardTitle className="text-base">
               {providerConfig
@@ -553,6 +561,7 @@ export default function AccountsPage() {
                 </div>
               </div>
 
+              {bindingGuide}
               {providerConfig && (
                 <>
                   <div className="space-y-2">
@@ -637,21 +646,26 @@ export default function AccountsPage() {
               )}
             </form>
           </CardContent>
-        </Card>
-
+        </section>
+  );
+  return (
+    <main className="mx-auto max-w-4xl space-y-5 p-4 sm:p-6">
+      {pageHeader}
+      {syncFeedback}
         <Card>
-          <CardHeader>
+          <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
             <CardTitle className="text-base">已绑定账号</CardTitle>
-            <CardDescription>
-              支持一键手动同步或彻底断开并清除凭据
-            </CardDescription>
+            <Button size="sm" aria-expanded={bindingOpen} aria-controls="account-binding" onClick={() => setBindingOpen(!bindingOpen)}>
+              {bindingOpen ? "收起绑定表单" : "绑定邮箱"}
+            </Button>
           </CardHeader>
           <CardContent className="space-y-3">
+            {bindingForm}
             {loading ? (
               <p className="text-sm text-muted-foreground">正在加载账号列表…</p>
             ) : accounts.length === 0 ? (
               <p className="text-sm text-muted-foreground">
-                当前工作区尚未绑定任何邮箱，请在左侧填写授权码完成绑定。
+                当前工作区尚未绑定邮箱。选择「绑定邮箱」连接 QQ 邮箱或 Gmail。
               </p>
             ) : (
               accounts.map((acc) => {
@@ -660,16 +674,16 @@ export default function AccountsPage() {
                 return (
                   <div
                     key={acc.id}
-                    className="glass-subcard space-y-3 rounded-xl p-3.5 text-sm"
+                    className="space-y-3 border-t py-4 text-sm"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0">
                         <p className="break-all font-medium">
-                          {acc.display_name || acc.email_address}
+                          {acc.email_address}
                         </p>
                         {acc.display_name && (
                           <p className="break-all text-xs text-muted-foreground">
-                            {acc.email_address}
+                            {acc.display_name}
                           </p>
                         )}
                       </div>
@@ -706,7 +720,7 @@ export default function AccountsPage() {
                         </Badge>
                       </div>
                     </div>
-                    <div className="text-xs text-muted-foreground space-y-0.5">
+                    <div className="grid gap-1 text-xs text-muted-foreground sm:grid-cols-3 sm:gap-4">
                       <p>AI 分类与摘要：{acc.ai_enabled ? "已启用" : "已停用"}</p>
                       <p>上次同步：{formatMailDate(acc.last_synced_at)}</p>
                       <p>
@@ -776,7 +790,6 @@ export default function AccountsPage() {
             )}
           </CardContent>
         </Card>
-      </div>
     </main>
   );
 }
