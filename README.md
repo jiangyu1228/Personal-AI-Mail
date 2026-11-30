@@ -1,6 +1,32 @@
 # Personal AI Mail OS
 
-面向个人与小团队的自托管智能邮箱助手（已完成 **M0–M6** 全阶段里程碑）：支持 **QQ 邮箱** 与 **Gmail（应用专用密码 / Google OAuth 2.0 + REST API）** 多账户聚合收发、**云端 AI 自动整理与本地敏感前置拦截**、**准实时收信推送（SSE）**、**高效检索与回收站防复活**，以及 **发信 / 永久删信人工二次确认审批闭环**。
+把 QQ 邮箱和 Gmail 放进一个自托管收件箱。你可以一起搜索几个账号的邮件，让 AI 提取摘要和待办，也可以给工资单、验证码等内容设置本地拦截规则。发送邮件或永久删除前，由你确认。
+
+[快速开始](#快速开始) · [Gmail OAuth 部署](#gmail-oauth-部署) · [开发进度与实测范围](docs/development-progress.md)
+
+## 一封邮件如何经过 AI 整理
+
+```mermaid
+%%{init: {
+  "flowchart": {
+    "nodeSpacing": 14,
+    "rankSpacing": 18,
+    "padding": 5,
+    "curve": "basis"
+  }
+}}%%
+flowchart TD
+    mail["QQ 邮箱 / Gmail"] --> inbox["同步到工作区收件箱"]
+    inbox --> read["阅读、搜索、加星标"]
+    inbox -->|账号开启自动整理| filter{"命中本地拦截规则？"}
+    filter -->|是| blocked["记录拦截状态，跳过云端分析"]
+    filter -->|否| model["发送待分析内容至配置的云端模型"]
+    model --> result["在邮件旁展示分类、摘要和待办"]
+```
+
+例如，给发件人 `payroll@example.com` 添加拦截规则后，匹配的工资单仍可在本地收件箱阅读；后续分析会跳过这些邮件。规则变更不会撤回已经发给模型的内容。自动整理不上传附件文件。
+
+首次体验可以先绑定一个邮箱，关闭该账号的 AI 自动整理，手动同步并搜索一封邮件。熟悉收件箱后，再设置拦截规则、配置模型并开启自动整理。
 
 ## 核心特性
 
@@ -8,7 +34,7 @@
   - **QQ 邮箱**：IMAP (`imap.qq.com:993` SSL) + SMTP (`smtp.qq.com:465` SSL)，16 位授权码经 Fernet 加密存储，全链路零明文回显；支持 Modified UTF-7 文件夹解码。
   - **Gmail 应用专用密码**：IMAP (`imap.gmail.com:993` SSL) + SMTP (`smtp.gmail.com:465` SSL / `587` STARTTLS)，自动跳过 `\Noselect` 容器目录且默认仅同步 `INBOX`（排除 `[Gmail]/All Mail`、`Spam`、`Trash` 防重复拉信与重复消耗 AI 额度）。
   - **Google OAuth 2.0 + Gmail REST API**：RFC 7636 PKCE S256、浏览器绑定与 Redis 一次性防重放 `state`、数据库授权版本号防并发回调竞态、`historyId` 可恢复分页增量同步与 HTTP 404 时间窗口对账、加密令牌自动刷新与 `reauth_required` 重新授权提示，支持 `OUTBOUND_HTTP_PROXY` 出站代理。
-  - **只读拉取与本地归档**：统一使用 `BODY.PEEK[]`（不改服务器已读状态）与断点续传；原始 `.eml` 默认 zstd 压缩落盘，附件按 SHA-256 去重存储。
+  - **邮件拉取与本地归档**：IMAP 使用 `BODY.PEEK[]`，拉取时保留服务器已读状态。Gmail API 通过 REST 接口读取邮件。原始 `.eml` 默认使用 zstd 压缩落盘，附件按 SHA-256 去重存储。
 
 - **云端 AI 自动整理与本地敏感前置拦截（M2）**
   - 对接统一 **OpenAI 兼容接口**（OpenAI / DeepSeek / 通义千问等），自动输出固定 6 类标签（`工作`、`通知`、`账单`、`订阅推广`、`安全验证`、`其他`）、一句话摘要与待办清单，并支持结合上下文的 AI 辅助拟稿。
@@ -112,13 +138,14 @@ docker compose up -d --build
 待后端启动就绪后，初始化首个管理员账号与默认工作区（后续拉取新迁移时也可随时执行 `docker compose run --rm migrate`）：
 
 ```powershell
-docker compose exec backend python -m app.cli init-owner --email your@example.com --password YourPassword123!
+$ownerPassword = Read-Host "设置管理员密码" -AsSecureString
+docker compose exec backend python -m app.cli init-owner --email your@example.com --password ([System.Net.NetworkCredential]::new('', $ownerPassword).Password)
 ```
 
 在默认关闭公网自注册（`AUTH_ALLOW_SELF_REGISTER=false`）时，管理员可通过 CLI 为家人或成员创建独立账号与专属工作区：
 
 ```powershell
-docker compose exec backend python -m app.cli create-user --email member@example.com --password MemberPass123! --workspace-name "Member Workspace"
+docker compose exec backend python -m app.cli create-user --email member@example.com --workspace-name "Member Workspace"
 ```
 
 启动后可访问：
