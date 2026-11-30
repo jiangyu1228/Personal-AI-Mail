@@ -36,6 +36,29 @@ class GmailRawMessage:
     internal_date: datetime | None = None
 
 
+@dataclass(frozen=True)
+class GmailMessagePage:
+    """Gmail 邮件 ID 单页及续页令牌，历史接口末页可提供提交游标。"""
+
+    message_ids: list[str]
+    next_page_token: str | None
+    history_id: str | None = None
+
+
+class GmailApiOutcomeUnknownError(ExternalServiceError):
+    """Gmail 写请求可能已生效，需要核对远端结果。"""
+
+    def __init__(self, *, code: str) -> None:
+        super().__init__("Gmail 操作结果未确认，请先核对远端邮箱", code=code)
+
+
+class GmailPageTokenError(ExternalServiceError):
+    """Gmail 拒绝已有续页令牌，调用方可以从已提交游标重新枚举。"""
+
+    def __init__(self) -> None:
+        super().__init__("Gmail 同步续页令牌已失效", code="gmail_page_token_invalid")
+
+
 def _decode_base64url(data: str) -> bytes:
     """安全解码 Gmail API 返回的 URL-safe Base64（自动补齐缺失的 '=' 填充）。"""
     cleaned = data.strip().encode("ascii")
@@ -129,8 +152,9 @@ class _GmailHttpBase:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         allow_404: bool = False,
+        unknown_outcome_code: str | None = None,
     ) -> httpx.Response:
-        """发送带 Bearer Token 的 Gmail REST 请求；遇 401 时最多触发一次回调刷新重试。"""
+        """发送 Gmail 请求，区分明确拒绝和可能已经生效的写操作。"""
         client = self._ensure_client()
         retried = False
         while True:
@@ -144,6 +168,10 @@ class _GmailHttpBase:
                     headers=headers,
                 )
             except httpx.HTTPError as exc:
+                if unknown_outcome_code and not isinstance(
+                    exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                ):
+                    raise GmailApiOutcomeUnknownError(code=unknown_outcome_code) from exc
                 raise ExternalServiceError(
                     "连接 Gmail REST API 失败或超时，请检查网络或 OUTBOUND_HTTP_PROXY 配置",
                     code="gmail_api_connection_failed",
@@ -161,6 +189,9 @@ class _GmailHttpBase:
             if resp.status_code == 404 and allow_404:
                 return resp
 
+            if resp.status_code == 400 and params and params.get("pageToken"):
+                raise GmailPageTokenError()
+
             if resp.status_code == 429:
                 raise ExternalServiceError(
                     "Gmail API 触发频率限制，请稍后重试",
@@ -168,7 +199,9 @@ class _GmailHttpBase:
                     status_code=502,
                 )
 
-            if resp.status_code >= 400:
+            if unknown_outcome_code and (resp.status_code == 408 or resp.status_code >= 500):
+                raise GmailApiOutcomeUnknownError(code=unknown_outcome_code)
+            if not resp.is_success:
                 raise ExternalServiceError(
                     f"Gmail REST API 请求失败（HTTP {resp.status_code}）",
                     code="gmail_api_request_failed",
@@ -207,92 +240,112 @@ class GmailApiProvider(_GmailHttpBase):
         history_id = str(raw_history).strip() if raw_history is not None and str(raw_history).strip() else None
         return email, history_id
 
+    def list_inbox_message_ids_page(
+        self,
+        since_date: date,
+        *,
+        page_token: str | None = None,
+        page_size: int = 100,
+    ) -> GmailMessagePage:
+        """查询时间窗口内的一页 INBOX 邮件，续页时沿用相同起始日期。"""
+        since_dt = datetime(since_date.year, since_date.month, since_date.day, tzinfo=UTC)
+        params: dict[str, Any] = {
+            "labelIds": "INBOX",
+            "q": f"after:{int(since_dt.timestamp())}",
+            "maxResults": max(1, min(page_size, 500)),
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        data = self._request("GET", "/users/me/messages", params=params).json()
+        ids = [
+            str(item["id"]).strip()
+            for item in (data.get("messages") or [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        return GmailMessagePage(list(dict.fromkeys(filter(None, ids))), data.get("nextPageToken"))
+
+    def list_history_added_message_ids_page(
+        self,
+        start_history_id: str,
+        *,
+        page_token: str | None = None,
+    ) -> GmailMessagePage | None:
+        """查询一页 INBOX 新增记录；历史游标过期时返回 None 以启动对账。"""
+        params: dict[str, Any] = {
+            "startHistoryId": start_history_id,
+            "labelId": "INBOX",
+            "historyTypes": "messageAdded",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        resp = self._request("GET", "/users/me/history", params=params, allow_404=True)
+        if resp.status_code == 404:
+            return None
+        data = resp.json()
+        ids: list[str] = []
+        for record in data.get("history") or []:
+            if not isinstance(record, dict):
+                continue
+            for added in record.get("messagesAdded") or []:
+                if not isinstance(added, dict):
+                    continue
+                msg = added.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                label_ids = msg.get("labelIds")
+                if isinstance(label_ids, list) and "INBOX" not in label_ids:
+                    continue
+                mid = str(msg.get("id") or "").strip()
+                if mid:
+                    ids.append(mid)
+        return GmailMessagePage(
+            list(dict.fromkeys(ids)),
+            data.get("nextPageToken"),
+            str(data.get("historyId") or "").strip() or None,
+        )
+
     def list_inbox_message_ids_since(
         self,
         since_date: date,
         *,
         page_size: int = 100,
-        max_pages: int = 20,
+        max_pages: int | None = None,
     ) -> tuple[list[str], str | None]:
-        """查询 since_date 起 INBOX 内的全部 Gmail message ID 列表（最新优先）及当前 historyId。"""
-        _, current_history_id = self.get_profile()
-        since_dt = datetime(since_date.year, since_date.month, since_date.day, tzinfo=UTC)
-        query = f"after:{int(since_dt.timestamp())}"
-
-        ids: list[str] = []
-        seen: set[str] = set()
-        page_token: str | None = None
-        for _ in range(max(1, max_pages)):
-            params: dict[str, Any] = {
-                "labelIds": "INBOX",
-                "q": query,
-                "maxResults": max(1, min(page_size, 500)),
-            }
-            if page_token:
-                params["pageToken"] = page_token
-            resp = self._request("GET", "/users/me/messages", params=params)
-            data = resp.json()
-            for item in data.get("messages") or []:
-                mid = str(item.get("id") or "").strip() if isinstance(item, dict) else ""
-                if mid and mid not in seen:
-                    seen.add(mid)
-                    ids.append(mid)
-            page_token = data.get("nextPageToken")
+        """兼容整批查询，调用方指定页数上限时仅在读完全部页后返回游标。"""
+        _, history_id = self.get_profile()
+        ids: dict[str, None] = {}
+        page_token = None
+        page_count = 0
+        while max_pages is None or page_count < max(1, max_pages):
+            page = self.list_inbox_message_ids_page(
+                since_date, page_token=page_token, page_size=page_size
+            )
+            ids.update(dict.fromkeys(page.message_ids))
+            page_count += 1
+            page_token = page.next_page_token
             if not page_token:
-                break
-        return ids, current_history_id
+                return list(ids), history_id
+        return list(ids), None
 
     def list_history_added_message_ids(
-        self,
-        start_history_id: str,
-        *,
-        max_pages: int = 20,
+        self, start_history_id: str, *, max_pages: int | None = None
     ) -> tuple[list[str], str | None, bool]:
-        """基于 start_history_id 拉取 INBOX 新增邮件 ID。
-
-        返回 `(added_ids, latest_history_id, history_expired)`：
-        当 Google 返回 HTTP 404（historyId 过期失效）时返回 `([], None, True)`，供调用方降级对账。
-        """
-        ids: list[str] = []
-        seen: set[str] = set()
-        latest_history_id: str | None = start_history_id
-        page_token: str | None = None
-
-        for _ in range(max(1, max_pages)):
-            params: dict[str, Any] = {
-                "startHistoryId": start_history_id,
-                "labelId": "INBOX",
-                "historyTypes": "messageAdded",
-            }
-            if page_token:
-                params["pageToken"] = page_token
-            resp = self._request("GET", "/users/me/history", params=params, allow_404=True)
-            if resp.status_code == 404:
+        """兼容整批历史查询，截断时保留原起点，404 时仍通知调用方对账。"""
+        ids: dict[str, None] = {}
+        page_token = None
+        page_count = 0
+        while max_pages is None or page_count < max(1, max_pages):
+            page = self.list_history_added_message_ids_page(
+                start_history_id, page_token=page_token
+            )
+            if page is None:
                 return [], None, True
-            data = resp.json()
-            if data.get("historyId"):
-                latest_history_id = str(data["historyId"]).strip()
-            for record in data.get("history") or []:
-                if not isinstance(record, dict):
-                    continue
-                for added in record.get("messagesAdded") or []:
-                    if not isinstance(added, dict):
-                        continue
-                    msg = added.get("message")
-                    if not isinstance(msg, dict):
-                        continue
-                    mid = str(msg.get("id") or "").strip()
-                    label_ids = msg.get("labelIds")
-                    if isinstance(label_ids, list) and "INBOX" not in label_ids:
-                        continue
-                    if mid and mid not in seen:
-                        seen.add(mid)
-                        ids.append(mid)
-            page_token = data.get("nextPageToken")
+            ids.update(dict.fromkeys(page.message_ids))
+            page_count += 1
+            page_token = page.next_page_token
             if not page_token:
-                break
-
-        return ids, latest_history_id, False
+                return list(ids), page.history_id or start_history_id, False
+        return list(ids), start_history_id, False
 
     def fetch_raw_message(self, gmail_id: str) -> GmailRawMessage | None:
         """按 format=raw 获取单封邮件原始 RFC 2822 字节流；远端已删（404）返回 None。"""
@@ -307,7 +360,9 @@ class GmailApiProvider(_GmailHttpBase):
         data = resp.json()
         raw_b64 = data.get("raw")
         if not isinstance(raw_b64, str) or not raw_b64.strip():
-            return None
+            raise ExternalServiceError(
+                "Gmail 响应缺少原始邮件内容", code="gmail_api_decode_failed", status_code=502
+            )
         try:
             raw_bytes = _decode_base64url(raw_b64)
         except Exception as exc:
@@ -331,6 +386,7 @@ class GmailApiProvider(_GmailHttpBase):
             "POST",
             f"/users/me/messages/{gmail_id}/trash",
             allow_404=True,
+            unknown_outcome_code="gmail_trash_outcome_unknown",
         )
         return resp.status_code != 404
 
@@ -346,5 +402,6 @@ class GmailApiSender(_GmailHttpBase, MailSender):
             "POST",
             "/users/me/messages/send",
             json_body={"raw": raw_encoded},
+            unknown_outcome_code="gmail_send_outcome_unknown",
         )
         return SentMailReceipt(internet_message_id=msg_id)

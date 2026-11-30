@@ -17,7 +17,7 @@ import uuid
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import DateTime, create_engine, delete, func, literal, select, update
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -26,21 +26,31 @@ from app.accounts.dependencies import (
     get_google_oauth_client,
     get_oauth_state_store,
 )
+from app.accounts.service import (
+    complete_gmail_oauth_callback,
+    create_gmail_oauth_launch,
+    disconnect_account,
+    launch_gmail_oauth,
+)
 from app.approvals.schemas import (
     CreateDeleteMailApprovalRequest,
     CreateSendMailApprovalRequest,
+    ReconcileApprovalRequest,
 )
 from app.approvals.service import (
     approve_and_execute,
     create_delete_mail_approval,
     create_send_mail_approval,
+    reconcile_approval,
+    recover_stalled_approvals,
 )
 from app.cli import init_owner
 from app.core.config import Settings, get_settings
 from app.core.database import Base, get_db
 from app.core.exceptions import AppError
 from app.main import app
-from app.models.identity import AccountCredential, EmailAccount
+from app.models.ai_approval import Approval
+from app.models.identity import AccountCredential, EmailAccount, User, WorkspaceMember
 from app.models.mail import MailDeletionTombstone, MailFolder, MailMessage
 from app.models.sync import SyncRun, SyncState
 from app.providers.base import OutboundEmailMessage
@@ -63,6 +73,9 @@ from app.sync.service import (
     execute_sync_run,
 )
 
+_TEST_BROWSER_PROOF = "b" * 64
+_TEST_FRONTEND_ORIGIN = "https://mail.example"
+
 
 def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
@@ -83,6 +96,60 @@ def db_bundle() -> Generator[tuple[sessionmaker[Session], Session], None, None]:
     with TestingSessionLocal() as session:
         yield TestingSessionLocal, session
     Base.metadata.drop_all(bind=engine)
+
+
+def _start_authorization(client: TestClient, data: dict) -> tuple[httpx.Response, dict[str, list[str]]]:
+    """按网页契约将一次性凭证通过顶层表单交给 API，再读取模拟 Google 跳转。"""
+    launch = client.post(
+        data["authorize_url"],
+        data={"launch_ticket": data["launch_ticket"], "browser_proof": _TEST_BROWSER_PROOF},
+        headers={"Origin": _TEST_FRONTEND_ORIGIN},
+        follow_redirects=False,
+    )
+    assert launch.status_code == 303
+    destination = urlparse(launch.headers["location"])
+    assert destination.netloc == "accounts.google.com"
+    return launch, parse_qs(destination.query)
+
+
+def _add_gmail_account(db: Session, workspace_id: uuid.UUID, email: str) -> EmailAccount:
+    """创建带加密凭据的测试账号，模拟 Google 授权已生效。"""
+    account = EmailAccount(
+        workspace_id=workspace_id,
+        provider="gmail_oauth",
+        email_address=email,
+        auth_type="oauth2",
+        connection_status="connected",
+        ai_enabled=False,
+    )
+    db.add(account)
+    db.flush()
+    ciphertext, key_version, credential_format, expires_at = CredentialEnvelope.from_oauth2_tokens(
+        access_token="ya29.valid-api-token",
+        refresh_token="1//api-refresh-token",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    ).to_encrypted()
+    db.add(AccountCredential(
+        account_id=account.id,
+        ciphertext=ciphertext,
+        key_version=key_version,
+        credential_format=credential_format,
+        token_expires_at=expires_at,
+    ))
+    db.add(MailFolder(
+        workspace_id=workspace_id,
+        account_id=account.id,
+        remote_id="INBOX",
+        name="INBOX",
+        is_sync_enabled=True,
+    ))
+    db.commit()
+    return account
+
+
+def _unexpected_imap(*_args):
+    """Gmail API 测试若调用 IMAP 则失败。"""
+    raise AssertionError("gmail_oauth 不应调用 IMAP")
 
 
 def test_m62_settings_proxy_pkce_and_one_time_state_store() -> None:
@@ -144,9 +211,14 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
     _, workspace, _ = init_owner(
         db_session, "owner@example.com", "Pass123456!", workspace_name="WS1"
     )
+    _, foreign_workspace, _ = init_owner(
+        db_session, "foreign@example.com", "Pass123456!", workspace_name="WS2"
+    )
+    foreign_account = _add_gmail_account(db_session, foreign_workspace.id, "alice@gmail.com")
     state_store = InMemoryOAuthStateStore()
     exchange_calls: list[dict[str, str]] = []
     return_refresh_token = {"value": True}
+    google_identity = {"address": "Alice@Gmail.com"}
 
     def oauth_handler(request: httpx.Request) -> httpx.Response:
         assert db_session.in_transaction() is False
@@ -166,7 +238,7 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
         assert request.url.path.endswith("/users/me/profile")
         assert request.headers["Authorization"].startswith("Bearer ya29.access-")
         return httpx.Response(
-            200, json={"emailAddress": "Alice@Gmail.com", "historyId": "9001"}
+            200, json={"emailAddress": google_identity["address"], "historyId": "9001"}
         )
 
     def override_get_db() -> Generator[Session, None, None]:
@@ -176,7 +248,7 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
         return GoogleOAuthClient(
             client_id="google-cid",
             client_secret="google-csecret-never-leak",
-            redirect_uri="http://localhost:8000/accounts/gmail/oauth/callback",
+            redirect_uri="https://api.mail.test/accounts/gmail/oauth/callback",
             transport=httpx.MockTransport(oauth_handler),
         )
 
@@ -198,14 +270,20 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
         # 1. 未配置 OAuth 凭据时 capabilities=false 且 authorize 报 400
         monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "")
         monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "")
+        monkeypatch.setenv("GOOGLE_OAUTH_REDIRECT_URI", "https://api.mail.test/accounts/gmail/oauth/callback")
+        monkeypatch.setenv("GOOGLE_OAUTH_FRONTEND_REDIRECT", "https://mail.example/accounts")
         get_settings.cache_clear()
 
-        with TestClient(app) as client:
+        with TestClient(app, base_url="https://api.mail.test") as client:
             tok = client.post(
                 "/auth/token",
                 data={"username": "owner@example.com", "password": "Pass123456!"},
             ).json()["access_token"]
-            headers = {"Authorization": f"Bearer {tok}"}
+            headers = {
+                "Authorization": f"Bearer {tok}",
+                "X-OAuth-Browser-Proof": _TEST_BROWSER_PROOF,
+                "Origin": _TEST_FRONTEND_ORIGIN,
+            }
 
             assert client.get("/accounts/capabilities", headers=headers).json() == {
                 "gmail_oauth_enabled": False
@@ -223,15 +301,66 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
                 "gmail_oauth_enabled": True
             }
             assert client.get("/accounts/gmail/oauth/authorize").status_code == 401
+            assert client.get(
+                "/accounts/gmail/oauth/authorize",
+                headers={**headers, "X-Workspace-Id": str(foreign_workspace.id)},
+            ).status_code == 403
+            assert client.get(
+                "/accounts/gmail/oauth/authorize",
+                params={"account_id": str(foreign_account.id)},
+                headers=headers,
+            ).status_code == 404
 
             auth_resp = client.get(
                 "/accounts/gmail/oauth/authorize?ai_enabled=true&sync_months=6",
-                headers=headers,
+                headers={**headers, "Origin": "https://mail.example"},
             )
             assert auth_resp.status_code == 200
+            assert auth_resp.headers["cache-control"] == "no-store"
             auth_data = auth_resp.json()
             assert auth_data["state_expires_in"] == 600
-            state_val = parse_qs(urlparse(auth_data["authorize_url"]).query)["state"][0]
+            assert "browser_proof" not in auth_data
+            for origin, proof, expected_code in (
+                ("https://untrusted.example", _TEST_BROWSER_PROOF, 403),
+                (_TEST_FRONTEND_ORIGIN, "c" * 64, 303),
+                (_TEST_FRONTEND_ORIGIN, "", 303),
+            ):
+                wrong_launch = client.post(
+                    auth_data["authorize_url"],
+                    headers={"Origin": origin},
+                    data={"launch_ticket": auth_data["launch_ticket"], "browser_proof": proof},
+                    follow_redirects=False,
+                )
+                assert wrong_launch.status_code == expected_code
+                assert "set-cookie" not in wrong_launch.headers
+                if expected_code == 303:
+                    assert wrong_launch.headers["location"].endswith("reason=invalid_state")
+            launch, google_params = _start_authorization(client, auth_data)
+            state_val = google_params["state"][0]
+            assert google_params["code_challenge_method"] == ["S256"]
+            assert launch.headers["referrer-policy"] == "no-referrer"
+            cookie, = client.cookies.jar
+            assert cookie.name.startswith("__Host-mailos-gmail-")
+            assert "HttpOnly" in launch.headers["set-cookie"]
+            assert "SameSite=lax" in launch.headers["set-cookie"]
+            assert cookie.secure and cookie.path == "/"
+            with TestClient(app, base_url="https://api.mail.test") as other_browser:
+                launch_replay = other_browser.post(
+                    auth_data["authorize_url"],
+                    headers={"Origin": _TEST_FRONTEND_ORIGIN},
+                    data={"launch_ticket": auth_data["launch_ticket"], "browser_proof": _TEST_BROWSER_PROOF},
+                    follow_redirects=False,
+                )
+                assert launch_replay.headers["location"].endswith("reason=invalid_state")
+                for cookie_header in ({}, {"Cookie": f"{cookie.name}={'a' * 43}"}):
+                    wrong_browser = other_browser.get(
+                        "/accounts/gmail/oauth/callback",
+                        params={"code": "auth-code-001", "state": state_val},
+                        headers=cookie_header,
+                        follow_redirects=False,
+                    )
+                    assert wrong_browser.headers["location"].endswith("reason=invalid_state")
+                assert exchange_calls == []
 
             cb_resp = client.get(
                 f"/accounts/gmail/oauth/callback?code=auth-code-001&state={state_val}",
@@ -239,13 +368,15 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
             )
             assert cb_resp.status_code == 302
             loc = cb_resp.headers["location"]
-            assert loc == "http://localhost:3000/accounts?oauth=success"
+            assert loc == "https://mail.example/accounts?oauth=success"
             assert "ya29" not in loc
             assert "refresh" not in loc
             assert "google-csecret" not in loc
             assert len(exchange_calls) == 1
             assert exchange_calls[0]["code"] == "auth-code-001"
-            assert exchange_calls[0]["code_verifier"]
+            assert google_params["code_challenge"] == [
+                _b64url(hashlib.sha256(exchange_calls[0]["code_verifier"].encode()).digest())
+            ]
 
             # 核实数据库落库状态与加密信封
             acc = db_session.scalar(
@@ -278,6 +409,7 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
             # 3. 同一 state 重放必须拒绝（invalid_state）
             replay_resp = client.get(
                 f"/accounts/gmail/oauth/callback?code=auth-code-001&state={state_val}",
+                headers={"Cookie": f"{cookie.name}={cookie.value}"},
                 follow_redirects=False,
             )
             assert replay_resp.status_code == 302
@@ -287,8 +419,31 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
             acc.connection_status = "reauth_required"
             db_session.commit()
             return_refresh_token["value"] = False
-            auth_resp2 = client.get("/accounts/gmail/oauth/authorize", headers=headers)
-            state_val2 = parse_qs(urlparse(auth_resp2.json()["authorize_url"]).query)["state"][0]
+            target = {"account_id": str(acc.id), "ai_enabled": "false", "sync_months": "12"}
+            auth_wrong_account = client.get("/accounts/gmail/oauth/authorize", headers=headers, params=target)
+            _, wrong_google = _start_authorization(client, auth_wrong_account.json())
+            google_identity["address"] = "other@gmail.com"
+            wrong_account = client.get(
+                "/accounts/gmail/oauth/callback",
+                params={"code": "wrong-account", "state": wrong_google["state"][0]},
+                follow_redirects=False,
+            )
+            assert wrong_account.headers["location"].endswith("reason=oauth_account_mismatch")
+            db_session.refresh(acc)
+            db_session.refresh(cred)
+            assert acc.connection_status == "reauth_required"
+            assert CredentialEnvelope.from_model(cred).access_token == "ya29.access-1"
+            assert db_session.scalar(
+                select(EmailAccount.id).where(
+                    EmailAccount.workspace_id == workspace.id, EmailAccount.email_address == "other@gmail.com"
+                )
+            ) is None
+
+            google_identity["address"] = "alice@gmail.com"
+            cutoff_before_reauth = acc.initial_cutoff_at
+            auth_resp2 = client.get("/accounts/gmail/oauth/authorize", headers=headers, params=target)
+            _, google_params2 = _start_authorization(client, auth_resp2.json())
+            state_val2 = google_params2["state"][0]
             cb_resp2 = client.get(
                 f"/accounts/gmail/oauth/callback?code=auth-code-002&state={state_val2}",
                 follow_redirects=False,
@@ -298,23 +453,179 @@ def test_gmail_oauth_authorize_and_callback_flow_with_replay_and_reauth_preserva
             db_session.refresh(acc)
             db_session.refresh(cred)
             assert acc.connection_status == "connected"
+            assert acc.ai_enabled is True and acc.initial_cutoff_at == cutoff_before_reauth
             env2 = CredentialEnvelope.from_model(cred)
-            assert env2.access_token == "ya29.access-2"
+            assert env2.access_token == "ya29.access-3"
             assert env2.refresh_token == "1//initial-refresh-token"
+
+            parallel_states = []
+            for _ in range(2):
+                parallel = client.get("/accounts/gmail/oauth/authorize", headers=headers, params=target)
+                _, params = _start_authorization(client, parallel.json())
+                parallel_states.append(params["state"][0])
+            latest = client.get(
+                "/accounts/gmail/oauth/callback",
+                params={"code": "newer-reauth", "state": parallel_states[1]},
+                follow_redirects=False,
+            )
+            assert latest.headers["location"].endswith("oauth=success")
+            stale = client.get(
+                "/accounts/gmail/oauth/callback",
+                params={"code": "older-reauth", "state": parallel_states[0]},
+                follow_redirects=False,
+            )
+            assert stale.headers["location"].endswith("reason=oauth_target_changed")
+            db_session.refresh(cred)
+            assert CredentialEnvelope.from_model(cred).access_token == "ya29.access-4"
+
+            clock = datetime.now(UTC) + timedelta(seconds=20)
+            monkeypatch.setattr("app.accounts.service.utc_now", lambda: clock)
+            monkeypatch.setattr(func, "clock_timestamp", lambda: literal(clock, DateTime(timezone=True)))
+            pending_disconnect = client.get("/accounts/gmail/oauth/authorize", headers=headers, params=target)
+            _, pending_params = _start_authorization(client, pending_disconnect.json())
+            generic = client.get("/accounts/gmail/oauth/authorize", headers=headers)
+            _, generic_params = _start_authorization(client, generic.json())
+            clock -= timedelta(seconds=1)
+            disconnect_account(db_session, workspace_id=workspace.id, account_id=acc.id)
+            for callback_params in (pending_params, generic_params):
+                after_disconnect = client.get(
+                    "/accounts/gmail/oauth/callback",
+                    params={"code": "after-disconnect", "state": callback_params["state"][0]},
+                    follow_redirects=False,
+                )
+                assert after_disconnect.headers["location"].endswith("reason=oauth_target_changed")
+            db_session.refresh(acc)
+            assert acc.connection_status == "disconnected"
+            assert db_session.scalar(select(AccountCredential).where(AccountCredential.account_id == acc.id)) is None
+
+            disconnected_auth = client.get("/accounts/gmail/oauth/authorize", headers=headers, params=target)
+            _, disconnected_params = _start_authorization(client, disconnected_auth.json())
+            fresh_generic = client.get("/accounts/gmail/oauth/authorize", headers=headers)
+            _, fresh_generic_params = _start_authorization(client, fresh_generic.json())
+            other_account = _add_gmail_account(db_session, workspace.id, "other@gmail.com")
+            disconnect_account(db_session, workspace_id=workspace.id, account_id=other_account.id)
+            return_refresh_token["value"] = True
+            reconnected = client.get(
+                "/accounts/gmail/oauth/callback",
+                params={"code": "new-after-disconnect", "state": fresh_generic_params["state"][0]},
+                follow_redirects=False,
+            )
+            assert reconnected.headers["location"].endswith("oauth=success")
+            db_session.refresh(acc)
+            assert acc.connection_status == "connected"
+            disconnect_account(db_session, workspace_id=workspace.id, account_id=acc.id)
+            twice_disconnected = client.get(
+                "/accounts/gmail/oauth/callback",
+                params={"code": "older-from-disconnected", "state": disconnected_params["state"][0]},
+                follow_redirects=False,
+            )
+            assert twice_disconnected.headers["location"].endswith("reason=oauth_target_changed")
+            db_session.refresh(acc)
+            assert acc.connection_status == "disconnected"
 
             # 5. 用户点击取消授权（access_denied）消费 state 并返回清晰错误
             auth_resp3 = client.get("/accounts/gmail/oauth/authorize", headers=headers)
-            state_val3 = parse_qs(urlparse(auth_resp3.json()["authorize_url"]).query)["state"][0]
+            _, google_params3 = _start_authorization(client, auth_resp3.json())
+            state_val3 = google_params3["state"][0]
+            cancel_cookie, = client.cookies.jar
+            pending_auth = client.get("/accounts/gmail/oauth/authorize", headers=headers)
+            _, pending_google_params = _start_authorization(client, pending_auth.json())
             denied = client.get(
                 f"/accounts/gmail/oauth/callback?error=access_denied&state={state_val3}",
                 follow_redirects=False,
             )
             assert denied.status_code == 302
             assert denied.headers["location"].endswith("oauth=error&reason=access_denied")
-            assert state_store.consume(state_val3) is None
+            replay_cancel = client.get(
+                "/accounts/gmail/oauth/callback",
+                params={"error": "access_denied", "state": state_val3},
+                headers={"Cookie": f"{cancel_cookie.name}={cancel_cookie.value}"},
+                follow_redirects=False,
+            )
+            assert replay_cancel.headers["location"].endswith("reason=invalid_state")
+            assert client.get(
+                "/accounts/gmail/oauth/callback",
+                params={"state": pending_google_params["state"][0]},
+                follow_redirects=False,
+            ).headers["location"].endswith("reason=missing_code")
     finally:
         app.dependency_overrides.clear()
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("change", ["remove_membership", "disable_user", "change_password"])
+def test_gmail_callback_rechecks_authorization_after_google_exchange(
+    db_bundle: tuple[sessionmaker[Session], Session],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """换票期间失去成员资格、账号停用或令牌吊销时，回调不写入邮箱凭据。"""
+    session_factory, db_session = db_bundle
+    user, workspace, _ = init_owner(db_session, "owner@example.com", "Pass123456!")
+    user_id, workspace_id = user.id, workspace.id
+    settings = get_settings().model_copy(
+        update={"google_oauth_client_id": "test-client", "google_oauth_client_secret": "test-secret"}
+    )
+    monkeypatch.setattr("app.accounts.service.get_settings", lambda: settings)
+    state_store = InMemoryOAuthStateStore()
+    ticket, _ = create_gmail_oauth_launch(
+        db_session,
+        user_id=user_id,
+        user_token_version=user.token_version,
+        workspace_id=workspace_id,
+        ai_enabled=False,
+        sync_months=3,
+        target_account_id=None,
+        browser_proof=_TEST_BROWSER_PROOF,
+        frontend_origin=_TEST_FRONTEND_ORIGIN,
+        state_store=state_store,
+    )
+    launch = launch_gmail_oauth(
+        ticket, browser_proof=_TEST_BROWSER_PROOF,
+        frontend_origin=_TEST_FRONTEND_ORIGIN, state_store=state_store,
+    )
+    assert launch is not None
+    _, callback_state, nonce = launch
+
+    def exchange_handler(_request: httpx.Request) -> httpx.Response:
+        assert not db_session.in_transaction()
+        with session_factory() as writer:
+            if change == "remove_membership":
+                writer.execute(
+                    delete(WorkspaceMember).where(
+                        WorkspaceMember.user_id == user_id, WorkspaceMember.workspace_id == workspace_id
+                    )
+                )
+            elif change == "disable_user":
+                writer.execute(update(User).where(User.id == user_id).values(is_active=False))
+            else:
+                writer.execute(
+                    update(User).where(User.id == user_id).values(token_version=User.token_version + 1)
+                )
+            writer.commit()
+        return httpx.Response(200, json={"access_token": "mock-access", "refresh_token": "mock-refresh"})
+
+    def profile_handler(_request: httpx.Request) -> httpx.Response:
+        assert not db_session.in_transaction()
+        return httpx.Response(200, json={"emailAddress": "alice@gmail.com", "historyId": "100"})
+
+    assert complete_gmail_oauth_callback(
+        db_session,
+        code="mock-code",
+        state=callback_state,
+        browser_nonce=nonce,
+        error=None,
+        state_store=state_store,
+        oauth_client=GoogleOAuthClient(
+            client_id="test-client", client_secret="test-secret", transport=httpx.MockTransport(exchange_handler)
+        ),
+        gmail_api_builder=lambda email, token: GmailApiProvider(
+            email, token, transport=httpx.MockTransport(profile_handler)
+        ),
+    ) == (False, "workspace_forbidden")
+    assert not db_session.in_transaction()
+    assert db_session.scalar(select(EmailAccount)) is None
+    assert db_session.scalar(select(AccountCredential)) is None
 
 
 def test_gmail_oauth_token_refresh_and_7day_invalid_grant_degradation(
@@ -438,6 +749,392 @@ def test_gmail_oauth_token_refresh_and_7day_invalid_grant_degradation(
     assert exc_sync.value.code == "gmail_reauth_required"
     trigger_all = create_workspace_sync_runs(db_session, workspace_id=workspace.id)
     assert trigger_all.triggered == []
+
+
+@pytest.mark.parametrize("late_result", ["success", "invalid_grant"])
+@pytest.mark.parametrize("change", ["reauthorize", "disconnect"])
+def test_gmail_late_refresh_respects_credential_version(
+    db_bundle: tuple[sessionmaker[Session], Session],
+    late_result: str,
+    change: str,
+) -> None:
+    """旧刷新响应迟到时保留新的授权结果或断开状态，并避免使用已撤销的凭据。"""
+    session_factory, db_session = db_bundle
+    _, workspace, _ = init_owner(db_session, "owner@example.com", "Pass123456!")
+    workspace_id = workspace.id
+    account_id = _add_gmail_account(db_session, workspace_id, "oauth@gmail.com").id
+    replies = []
+
+    def refresh_handler(request: httpx.Request) -> httpx.Response:
+        replies.append(parse_qs(request.content.decode())["refresh_token"])
+        with session_factory() as writer:
+            if change == "disconnect":
+                disconnect_account(writer, workspace_id=workspace_id, account_id=account_id)
+            else:
+                cred = writer.scalar(select(AccountCredential).where(AccountCredential.account_id == account_id))
+                assert cred is not None
+                renewed = CredentialEnvelope.from_oauth2_tokens(
+                    access_token="new-authorization",
+                    refresh_token="new-refresh",
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                )
+                cred.ciphertext, cred.key_version, cred.credential_format, cred.token_expires_at = renewed.to_encrypted()
+                writer.commit()
+        if late_result == "invalid_grant":
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        return httpx.Response(200, json={"access_token": "late-token", "expires_in": 3600})
+
+    client = GoogleOAuthClient(client_id="test", client_secret="test", transport=httpx.MockTransport(refresh_handler))
+    kwargs = {
+        "workspace_id": workspace_id,
+        "account_id": account_id,
+        "oauth_client": client,
+        "force_refresh": True,
+    }
+    if change == "disconnect":
+        with pytest.raises(AppError) as exc:
+            ensure_fresh_gmail_oauth_token(session_factory, **kwargs)
+        assert exc.value.code == "account_disconnected"
+    else:
+        assert ensure_fresh_gmail_oauth_token(session_factory, **kwargs) == ("new-authorization", "oauth@gmail.com")
+    assert replies == [["1//api-refresh-token"]]
+    with session_factory() as check:
+        account = check.get(EmailAccount, account_id)
+        assert account is not None
+        credential = check.scalar(select(AccountCredential).where(AccountCredential.account_id == account_id))
+        if change == "disconnect":
+            assert account.connection_status == "disconnected" and credential is None
+        else:
+            assert account.connection_status == "connected" and credential is not None
+            assert CredentialEnvelope.from_model(credential).access_token == "new-authorization"
+
+
+@pytest.mark.parametrize("mode", ["initial", "incremental", "expired", "legacy", "rejected_token"])
+def test_gmail_pagination_resumes_unprocessed_pages_and_messages(
+    db_bundle: tuple[sessionmaker[Session], Session], tmp_path: Path, mode: str
+) -> None:
+    """从第 21 页及该页未入库邮件分别续跑，只在末页提交后推进游标。"""
+    session_factory, db_session = db_bundle
+    _, workspace, _ = init_owner(db_session, "owner@example.com", "Pass123456!")
+    workspace_id = workspace.id
+    account_id = _add_gmail_account(db_session, workspace_id, "oauth@gmail.com").id
+    folder_id = db_session.scalar(select(MailFolder.id).where(MailFolder.account_id == account_id))
+    old_cursor = None if mode in {"initial", "rejected_token"} else "1000"
+    if old_cursor:
+        resume = {"gmail_paging_version": 1}
+        if mode == "legacy":
+            resume = {"mode": "incremental", "target_cursor": "1001", "remaining_gmail_ids": ["legacy-pending"]}
+        db_session.add(SyncState(
+            workspace_id=workspace_id, account_id=account_id, folder_id=folder_id,
+            remote_cursor=old_cursor, resume_state=resume,
+        ))
+        db_session.commit()
+    page_requests: list[int] = []
+    fetches: list[str] = []
+    profile_queries = []
+    search_window = set()
+
+    def gmail_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/profile"):
+            profile_queries.append(path)
+            return httpx.Response(200, json={"emailAddress": "oauth@gmail.com", "historyId": "9000"})
+        if path.endswith(("/history", "/messages")):
+            history = path.endswith("/history")
+            if history:
+                assert request.url.params["startHistoryId"] == "1000"
+            page_token = request.url.params.get("pageToken")
+            if mode == "legacy" and history:
+                assert page_token is None
+                return httpx.Response(200, json={
+                    "historyId": "9000",
+                    "history": [{"messagesAdded": [{"message": {"id": "legacy-history"}}]}],
+                })
+            if mode == "expired" and history:
+                if page_token == "expired-page":
+                    return httpx.Response(404)
+                return httpx.Response(200, json={
+                    "nextPageToken": "expired-page",
+                    "historyId": "1500",
+                    "history": [{"messagesAdded": [{"message": {"id": "before-expiry"}}]}],
+                })
+            assert history == (mode == "incremental")
+            if not history:
+                search_window.add(request.url.params["q"])
+            page = int(page_token or "1")
+            page_requests.append(page)
+            if page == 21 and page_requests.count(21) == 1:
+                return httpx.Response(429)
+            if mode == "rejected_token" and page == 21 and page_requests.count(21) == 2:
+                return httpx.Response(400)
+            ids = [] if page == 2 else [{"id": f"page-{page}"}]
+            if history:
+                body = {
+                    "historyId": "9000" if page == 21 else "8500",
+                    "history": [{"messagesAdded": [{"message": item} for item in ids]}],
+                }
+            else:
+                body = {"messages": ids}
+            if page < 21:
+                body["nextPageToken"] = str(page + 1)
+            return httpx.Response(200, json=body)
+
+        gmail_id = path.rsplit("/", 1)[-1]
+        fetches.append(gmail_id)
+        if gmail_id == "page-21" and fetches.count(gmail_id) == 1:
+            return httpx.Response(200, json={"id": gmail_id})
+        raw = (
+            f"From: sender@example.com\r\nTo: oauth@gmail.com\r\nSubject: {gmail_id}\r\n"
+            f"Message-ID: <{gmail_id}@example.com>\r\n\r\nMail text."
+        )
+        return httpx.Response(200, json={"raw": _b64url(raw.encode()), "labelIds": ["INBOX"]})
+
+    def run() -> uuid.UUID:
+        record = create_sync_run(db_session, workspace_id=workspace_id, account_id=account_id)
+        execute_sync_run(
+            run_id=record.id, requested_mode="auto", session_factory=session_factory,
+            provider_builder=_unexpected_imap, storage=LocalDiskStorage(tmp_path),
+            gmail_api_builder=lambda email, token, **_: GmailApiProvider(
+                email, token, transport=httpx.MockTransport(gmail_handler)
+            ),
+        )
+        return record.id
+
+    first_run = run()
+    with session_factory() as check:
+        state = check.scalar(select(SyncState).where(SyncState.account_id == account_id))
+        assert state is not None and state.remote_cursor == old_cursor
+        assert state.resume_state["next_page_token"] == "21"
+        assert state.resume_state["remaining_gmail_ids"] == []
+        assert check.get(SyncRun, first_run).error_code == "gmail_api_rate_limited"
+    second_run = run()
+    with session_factory() as check:
+        state = check.scalar(select(SyncState).where(SyncState.account_id == account_id))
+        assert state is not None and state.remote_cursor == old_cursor
+        assert state.resume_state["remaining_gmail_ids"] == ["page-21"]
+        assert check.get(SyncRun, second_run).error_code == "gmail_api_decode_failed"
+    third_run = run()
+    with session_factory() as check:
+        state = check.scalar(select(SyncState).where(SyncState.account_id == account_id))
+        assert state is not None and state.remote_cursor == "9000"
+        assert state.resume_state == {"gmail_paging_version": 1}
+        assert check.get(SyncRun, third_run).status == "completed"
+        expected_ids = {f"gmail:page-{page}" for page in range(1, 22) if page != 2}
+        if mode == "expired":
+            expected_ids.add("gmail:before-expiry")
+        if mode == "legacy":
+            expected_ids.update({"gmail:legacy-pending", "gmail:legacy-history"})
+        assert set(check.scalars(
+            select(MailMessage.remote_key).where(
+                MailMessage.workspace_id == workspace_id, MailMessage.account_id == account_id
+            )
+        )) == expected_ids
+    assert page_requests == [
+        *range(1, 22), 21, *(range(1, 22) if mode == "rejected_token" else [])
+    ]
+    assert fetches.count("page-21") == 2
+    assert fetches.count("page-1") == 1
+    assert len(profile_queries) == (0 if mode in {"incremental", "legacy"} else 1)
+    assert len(search_window) == (0 if mode == "incremental" else 1)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status", "error_code"),
+    [
+        ("read_timeout", "needs_reconciliation", "gmail_send_outcome_unknown"),
+        ("upstream_error", "needs_reconciliation", "gmail_send_outcome_unknown"),
+        ("rejected", "failed", "gmail_api_request_failed"),
+        ("connect_timeout", "failed", "gmail_api_connection_failed"),
+    ],
+)
+def test_gmail_send_uncertainty_is_distinct_from_confirmed_failure(
+    db_bundle: tuple[sessionmaker[Session], Session],
+    outcome: str,
+    expected_status: str,
+    error_code: str,
+) -> None:
+    """Gmail 发信响应不明进入人工核对，明确拒绝进入失败，同一审批均不会重发。"""
+    session_factory, db_session = db_bundle
+    _, workspace, _ = init_owner(db_session, "owner@example.com", "Pass123456!")
+    _, foreign_workspace, _ = init_owner(db_session, "foreign@example.com", "Pass123456!")
+    account = _add_gmail_account(db_session, workspace.id, "oauth@gmail.com")
+    request = CreateSendMailApprovalRequest(
+        idempotency_key="gmail-send-outcome", account_id=account.id,
+        to_recipients=["recipient@example.com"], subject="Send status", body_text="Mail text",
+    )
+    approval, _ = create_send_mail_approval(db_session, workspace_id=workspace.id, request=request)
+    send_requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/messages/send")
+        send_requests.append(request.method)
+        if outcome == "connect_timeout":
+            raise httpx.ConnectTimeout("mock connect deadline", request=request)
+        if outcome == "read_timeout":
+            raise httpx.ReadTimeout("mock response lost after send", request=request)
+        return httpx.Response(503 if outcome == "upstream_error" else 400)
+
+    def builder(_provider: str, email: str, token: str) -> GmailApiSender:
+        return GmailApiSender(email, token, transport=httpx.MockTransport(handler))
+
+    with pytest.raises(AppError) as foreign:
+        approve_and_execute(
+            session_factory, workspace_id=foreign_workspace.id, approval_id=approval.id, sender_builder=builder
+        )
+    assert foreign.value.status_code == 404 and not send_requests
+    with pytest.raises(AppError) as first:
+        approve_and_execute(
+            session_factory, workspace_id=workspace.id, approval_id=approval.id, sender_builder=builder
+        )
+    assert first.value.code == error_code
+    with session_factory() as check:
+        saved = check.get(Approval, approval.id)
+        assert saved is not None and saved.status == expected_status
+        assert saved.payload["error_code"] == error_code
+    with pytest.raises(AppError) as retry:
+        approve_and_execute(
+            session_factory, workspace_id=workspace.id, approval_id=approval.id, sender_builder=builder
+        )
+    assert retry.value.status_code == 409
+    if expected_status == "needs_reconciliation":
+        assert retry.value.code == "approval_needs_reconciliation"
+        with session_factory() as check:
+            settled = reconcile_approval(
+                check, workspace_id=workspace.id, approval_id=approval.id,
+                request=ReconcileApprovalRequest(resolution="mark_executed"),
+            )
+            assert settled.status == "executed"
+    assert send_requests == ["POST"]
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    ["recover", "reconciled", "recover_reject", "reconciled_reject", "rate_limit", "read_timeout", "missing"],
+)
+def test_gmail_trash_preserves_confirmed_progress_and_respects_approval_state(
+    db_bundle: tuple[sessionmaker[Session], Session], tmp_path: Path, interruption: str
+) -> None:
+    """逐封提交 Gmail 移信结果，保留挂起前的确认记录并禁止后续远端及本地删除。"""
+    session_factory, db_session = db_bundle
+    _, workspace, _ = init_owner(db_session, "owner@example.com", "Pass123456!")
+    workspace_id = workspace.id
+    account_id = _add_gmail_account(db_session, workspace_id, "oauth@gmail.com").id
+    folder_id = db_session.scalar(select(MailFolder.id).where(MailFolder.account_id == account_id))
+    messages = [
+        MailMessage(
+            workspace_id=workspace_id, account_id=account_id, folder_id=folder_id,
+            remote_key=f"gmail:message{number}", subject="Delete message", sender="sender@example.com",
+            body_text="body", raw_mime_storage_key=f"{workspace_id}/message{number}.eml",
+            content_hash=f"hash{number}", received_at=datetime.now(UTC),
+        )
+        for number in (1, 2)
+    ]
+    db_session.add_all(messages)
+    db_session.commit()
+    message_ids = [message.id for message in messages]
+    approval, _ = create_delete_mail_approval(
+        db_session, workspace_id=workspace_id,
+        request=CreateDeleteMailApprovalRequest(
+            idempotency_key="gmail-trash-confirmed", message_ids=message_ids, sync_remote_trash=True
+        ),
+    )
+    requests: list[str] = []
+    reviewed_versions: list[datetime] = []
+    interrupted = interruption in {"recover", "reconciled", "recover_reject", "reconciled_reject"}
+    manually_resolved = interruption in {"reconciled", "reconciled_reject"}
+    late_rejection = interruption in {"recover_reject", "reconciled_reject"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and request.url.path.endswith("/trash")
+        gmail_id = request.url.path.split("/")[-2]
+        requests.append(gmail_id)
+        if gmail_id == "message1":
+            if interrupted:
+                assert recover_stalled_approvals(
+                    session_factory, workspace_id=workspace_id, stale_after_seconds=0
+                ) == 1
+                with session_factory() as check:
+                    recovered = check.get(Approval, approval.id)
+                    assert recovered.payload["execution"]["gmail_trash_in_flight"]["gmail_id"] == "message1"
+                    reviewed_versions.append(recovered.updated_at)
+                    if manually_resolved:
+                        settled = reconcile_approval(
+                            check, workspace_id=workspace_id, approval_id=approval.id,
+                            request=ReconcileApprovalRequest(
+                                resolution="mark_failed", expected_updated_at=recovered.updated_at,
+                                note="Operator checked before the response arrived",
+                            ),
+                        )
+                        assert settled.status == "failed"
+            if late_rejection:
+                return httpx.Response(429)
+            return httpx.Response(404 if interruption == "missing" else 200)
+        with session_factory() as check:
+            saved = check.get(Approval, approval.id)
+            assert saved is not None
+            batches = saved.payload["execution"]["completed_remote_batches"]
+            assert batches[0]["gmail_ids"] == ["message1"]
+            assert batches[0]["moved_count"] == (0 if interruption == "missing" else 1)
+        if interruption == "read_timeout":
+            raise httpx.ReadTimeout("mock trash response lost", request=request)
+        return httpx.Response(429 if interruption == "rate_limit" else 200)
+
+    execution = {
+        "workspace_id": workspace_id,
+        "approval_id": approval.id,
+        "sender_builder": build_mail_sender,
+        "provider_builder": _unexpected_imap,
+        "storage": LocalDiskStorage(tmp_path),
+        "gmail_api_builder": lambda email, token: GmailApiProvider(
+            email, token, transport=httpx.MockTransport(handler)
+        ),
+    }
+    if interruption == "missing":
+        executed = approve_and_execute(session_factory, **execution)
+        assert executed.status == "executed"
+        assert executed.payload["remote_trashed_count"] == 1
+        assert requests == ["message1", "message2"]
+        return
+    with pytest.raises(AppError) as error:
+        approve_and_execute(session_factory, **execution)
+    assert error.value.code == {
+        "recover": "approval_state_changed",
+        "reconciled": "approval_state_changed",
+        "recover_reject": "approval_state_changed",
+        "reconciled_reject": "approval_state_changed",
+        "rate_limit": "gmail_api_rate_limited",
+        "read_timeout": "gmail_trash_outcome_unknown",
+    }[interruption]
+    assert requests == (["message1"] if interrupted else ["message1", "message2"])
+    with session_factory() as check:
+        saved = check.get(Approval, approval.id)
+        assert saved is not None
+        assert saved.status == ("failed" if manually_resolved else "needs_reconciliation")
+        assert saved.payload.get("remote_trashed_count", 0) == (0 if late_rejection else 1)
+        execution = saved.payload["execution"]
+        if late_rejection:
+            assert execution["gmail_trash_rejected"]["gmail_id"] == "message1"
+            assert execution["gmail_trash_rejected"]["error_code"] == "gmail_api_rate_limited"
+        else:
+            assert execution["completed_remote_batches"][0]["gmail_ids"] == ["message1"]
+        if interruption == "read_timeout":
+            assert execution["gmail_trash_in_flight"]["gmail_id"] == "message2"
+        else:
+            assert execution["gmail_trash_in_flight"] is None
+        if manually_resolved:
+            assert execution["gmail_receipt_after_resolution"] is True
+            assert saved.payload["reconcile_note"] == "Operator checked before the response arrived"
+        assert all(check.get(MailMessage, message_id) is not None for message_id in message_ids)
+        assert check.scalar(select(MailDeletionTombstone)) is None
+        if interrupted and not manually_resolved:
+            with pytest.raises(AppError) as stale_review:
+                reconcile_approval(
+                    check, workspace_id=workspace_id, approval_id=approval.id,
+                    request=ReconcileApprovalRequest(
+                        resolution="mark_failed", expected_updated_at=reviewed_versions[0]
+                    ),
+                )
+            assert stale_review.value.code == "approval_state_changed"
 
 
 def test_gmail_api_history_incremental_404_fallback_send_and_delete_approval(

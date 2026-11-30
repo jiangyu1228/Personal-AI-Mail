@@ -46,7 +46,7 @@ from app.models.mail import (
 from app.providers.base import OutboundEmailMessage
 from app.providers.credentials import CredentialEnvelope
 from app.providers.factory import MailProviderBuilder, MailSenderBuilder
-from app.providers.gmail_api import GmailApiProvider
+from app.providers.gmail_api import GmailApiOutcomeUnknownError, GmailApiProvider
 from app.providers.gmail_oauth import (
     GoogleOAuthClient,
     ensure_fresh_gmail_oauth_token,
@@ -567,8 +567,9 @@ def _mark_approval_failed(
     workspace_id: uuid.UUID,
     approval_id: uuid.UUID,
     error_code: str,
+    needs_reconciliation: bool = False,
 ) -> bool:
-    """开启短事务并校验 status==approved 原子更新为 failed；若已被挂起或结案则跳过不覆盖。"""
+    """记录已确认失败或交由人工核对，保留已经提交的进度及人工结案结果。"""
     with session_factory() as db:
         rec = _get_approval_detail_raw(
             db, workspace_id=workspace_id, approval_id=approval_id
@@ -583,17 +584,15 @@ def _mark_approval_failed(
             return False
 
         next_now = _next_monotonic_utc(rec.updated_at)
-        next_payload = _merge_execution_stage(
-            rec.payload,
-            stage="failed",
-            extra_payload={"error_code": error_code},
-        )
+        next_payload = {**rec.payload, "error_code": error_code}
+        if not needs_reconciliation:
+            next_payload = _merge_execution_stage(next_payload, stage="failed")
         updated = _cas_update_approved_approval(
             db,
             workspace_id=workspace_id,
             approval_id=approval_id,
             values={
-                "status": "failed",
+                "status": "needs_reconciliation" if needs_reconciliation else "failed",
                 "payload": next_payload,
                 "updated_at": next_now,
             },
@@ -608,6 +607,93 @@ def _mark_approval_failed(
 
         db.commit()
         return True
+
+
+def _begin_gmail_approval_request(
+    session_factory: sessionmaker[Session],
+    *,
+    workspace_id: uuid.UUID,
+    approval_id: uuid.UUID,
+    trash_target: dict[str, str] | None = None,
+) -> None:
+    """紧邻 Gmail 写请求续租审批，移信时先记下这次在途的邮件。"""
+    with session_factory() as db:
+        rec = _get_approval_detail_raw(db, workspace_id=workspace_id, approval_id=approval_id)
+        values: dict[str, Any] = {"updated_at": _next_monotonic_utc(rec.updated_at)}
+        if trash_target is not None:
+            values["payload"] = {
+                **rec.payload,
+                "execution": {**rec.payload["execution"], "gmail_trash_in_flight": trash_target},
+            }
+        if rec.status == "approved" and _cas_update_approved_approval(
+            db,
+            workspace_id=workspace_id,
+            approval_id=approval_id,
+            values=values,
+        ):
+            db.commit()
+            return
+    raise ConflictError("审批单已被挂起或人工结案，已中止后续操作", code="approval_state_changed")
+
+
+def _record_gmail_trash_receipt(
+    session_factory: sessionmaker[Session],
+    *,
+    workspace_id: uuid.UUID,
+    approval_id: uuid.UUID,
+    batches: list[dict[str, Any]],
+    moved_count: int,
+    trash_target: dict[str, str],
+    rejection_code: str | None = None,
+) -> None:
+    """录入已确认的移信或拒绝回执，挂起或结案后保留原决定。"""
+    for _ in range(3):
+        with session_factory() as db:
+            rec = _get_approval_detail_raw(db, workspace_id=workspace_id, approval_id=approval_id)
+            status = rec.status
+            execution = rec.payload.get("execution") or {}
+            if (
+                status not in {"approved", "needs_reconciliation", "executed", "failed"}
+                or execution.get("gmail_trash_in_flight") != trash_target
+            ):
+                break
+            resolved = status in {"executed", "failed"}
+            stage = execution["stage"]
+            extra_execution: dict[str, Any] = {"gmail_trash_in_flight": None}
+            extra_payload: dict[str, Any] = {}
+            if rejection_code is not None:
+                extra_execution["gmail_trash_rejected"] = {
+                    **trash_target, "error_code": rejection_code
+                }
+            else:
+                extra_execution["completed_remote_batches"] = batches
+                extra_payload["remote_trashed_count"] = moved_count
+                if not resolved:
+                    stage = "remote_partial"
+            if resolved:
+                extra_execution["gmail_receipt_after_resolution"] = True
+            payload = _merge_execution_stage(
+                rec.payload,
+                stage=stage,
+                extra_execution=extra_execution,
+                extra_payload=extra_payload,
+            )
+            result = db.execute(
+                update(Approval)
+                .where(
+                    Approval.id == approval_id,
+                    Approval.workspace_id == workspace_id,
+                    Approval.status == status,
+                    Approval.updated_at == rec.updated_at,
+                )
+                .values(payload=payload, updated_at=_next_monotonic_utc(rec.updated_at))
+            )
+            if result.rowcount == 1:
+                db.commit()
+                if status == "approved":
+                    return
+                break
+    raise ConflictError("审批单已被挂起或人工结案，已中止后续操作", code="approval_state_changed")
 
 
 def _recover_stalled_approvals_in_session(
@@ -714,6 +800,12 @@ def reconcile_approval(
             f"当前审批单状态为 {existing.status}，仅待人工核对记录允许执行人工结案",
             code="invalid_approval_transition",
         )
+    if request.expected_updated_at is not None and (
+        _normalize_utc(existing.updated_at) != _normalize_utc(request.expected_updated_at)
+    ):
+        raise ConflictError(
+            "审批记录已更新，请查看最新进度后再结案", code="approval_state_changed"
+        )
 
     now = _next_monotonic_utc(existing.updated_at)
     clean_note = (request.note or "").strip() or None
@@ -742,6 +834,7 @@ def reconcile_approval(
             Approval.id == approval_id,
             Approval.workspace_id == workspace_id,
             Approval.status == "needs_reconciliation",
+            Approval.updated_at == existing.updated_at,
         )
         .values(
             status=target_status,
@@ -919,6 +1012,10 @@ def _execute_send_mail_approval(
             )
         sender = sender_builder(provider_type, sender_email, send_secret)
         with sender:
+            if provider_type == "gmail_oauth":
+                _begin_gmail_approval_request(
+                    session_factory, workspace_id=workspace_id, approval_id=approval_id
+                )
             receipt = sender.send_message(outbound)
     except AppError as exc:
         logger.warning(
@@ -932,6 +1029,7 @@ def _execute_send_mail_approval(
             workspace_id=workspace_id,
             approval_id=approval_id,
             error_code=exc.code,
+            needs_reconciliation=isinstance(exc, GmailApiOutcomeUnknownError),
         )
         raise
     except Exception as exc:
@@ -940,14 +1038,15 @@ def _execute_send_mail_approval(
             approval_id,
             raw_acc_id,
         )
+        error_code = "gmail_send_unexpected_error" if provider_type == "gmail_oauth" else "smtp_unexpected_error"
         _mark_approval_failed(
             session_factory,
             workspace_id=workspace_id,
             approval_id=approval_id,
-            error_code="smtp_unexpected_error",
+            error_code=error_code,
         )
         raise ExternalServiceError(
-            "发送邮件时发生未知外部异常", code="smtp_unexpected_error"
+            "发送邮件时发生未知外部异常", code=error_code
         ) from exc
 
     with session_factory() as db:
@@ -1242,6 +1341,8 @@ def _execute_delete_mail_approval(
     # 阶段 2（无长事务）：校验所有权与远端 UIDVALIDITY 并按文件夹分批移入垃圾箱；每批后 CAS 记录进度
     remote_trashed_count = 0
     completed_remote_batches: list[dict[str, Any]] = []
+    confirmed_gmail_move = False
+    gmail_request_in_flight = False
     if sync_remote_trash and (
         (remote_plan and provider_builder is not None) or gmail_remote_plan
     ):
@@ -1259,73 +1360,52 @@ def _execute_delete_mail_approval(
                     access_token=fresh_token,
                 )
                 with api_provider:
-                    with session_factory() as guard_db:
-                        cur_status = guard_db.scalar(
-                            select(Approval.status).where(
-                                Approval.id == approval_id,
-                                Approval.workspace_id == workspace_id,
-                            )
-                        )
-                    if cur_status != "approved":
-                        raise ConflictError(
-                            "审批单已被挂起或人工结案，已中止后续远端与本地删除",
-                            code="approval_state_changed",
-                        )
-                    moved_gmail = 0
+                    gmail_batch: dict[str, Any] = {
+                        "account_id": str(acc_id),
+                        "folder_remote_id": "INBOX",
+                        "uid_validity": 0,
+                        "uids": [],
+                        "gmail_ids": [],
+                        "moved_count": 0,
+                    }
+                    completed_remote_batches.append(gmail_batch)
                     for gid in gmail_ids:
-                        if api_provider.trash_message(gid):
-                            moved_gmail += 1
-                    remote_trashed_count += moved_gmail
-                    completed_remote_batches.append(
-                        {
-                            "account_id": str(acc_id),
-                            "folder_remote_id": "INBOX",
-                            "uid_validity": 0,
-                            "uids": [],
-                            "gmail_ids": list(gmail_ids),
-                            "moved_count": moved_gmail,
-                        }
-                    )
-                    with session_factory() as progress_db:
-                        rec_prog = _get_approval_detail_raw(
-                            progress_db,
+                        trash_target = {"account_id": str(acc_id), "gmail_id": gid}
+                        _begin_gmail_approval_request(
+                            session_factory,
                             workspace_id=workspace_id,
                             approval_id=approval_id,
+                            trash_target=trash_target,
                         )
-                        if rec_prog.status != "approved":
-                            progress_db.rollback()
-                            raise ConflictError(
-                                "审批单已被挂起或人工结案，已中止后续远端与本地删除",
-                                code="approval_state_changed",
-                            )
-                        prog_now = _next_monotonic_utc(rec_prog.updated_at)
-                        prog_payload = _merge_execution_stage(
-                            rec_prog.payload,
-                            stage="remote_partial",
-                            extra_execution={
-                                "completed_remote_batches": list(
-                                    completed_remote_batches
+                        gmail_request_in_flight = True
+                        try:
+                            moved = api_provider.trash_message(gid)
+                        except AppError as exc:
+                            if not isinstance(exc, GmailApiOutcomeUnknownError):
+                                _record_gmail_trash_receipt(
+                                    session_factory,
+                                    workspace_id=workspace_id,
+                                    approval_id=approval_id,
+                                    batches=completed_remote_batches,
+                                    moved_count=remote_trashed_count,
+                                    trash_target=trash_target,
+                                    rejection_code=exc.code,
                                 )
-                            },
-                            extra_payload={
-                                "remote_trashed_count": remote_trashed_count
-                            },
-                        )
-                        if not _cas_update_approved_approval(
-                            progress_db,
+                                gmail_request_in_flight = False
+                            raise
+                        gmail_batch["gmail_ids"].append(gid)
+                        gmail_batch["moved_count"] += int(moved)
+                        remote_trashed_count += int(moved)
+                        confirmed_gmail_move = confirmed_gmail_move or moved
+                        _record_gmail_trash_receipt(
+                            session_factory,
                             workspace_id=workspace_id,
                             approval_id=approval_id,
-                            values={
-                                "payload": prog_payload,
-                                "updated_at": prog_now,
-                            },
-                        ):
-                            progress_db.rollback()
-                            raise ConflictError(
-                                "审批单已被挂起或人工结案，已中止后续远端与本地删除",
-                                code="approval_state_changed",
-                            )
-                        progress_db.commit()
+                            batches=completed_remote_batches,
+                            moved_count=remote_trashed_count,
+                            trash_target=trash_target,
+                        )
+                        gmail_request_in_flight = False
 
             for _acc_id, prov_type, acc_email, secret, folder_map in (
                 remote_plan if provider_builder is not None else []
@@ -1432,12 +1512,18 @@ def _execute_delete_mail_approval(
                 approval_id,
                 exc.code,
             )
+            uncertain = isinstance(exc, GmailApiOutcomeUnknownError)
             _mark_approval_failed(
                 session_factory,
                 workspace_id=workspace_id,
                 approval_id=approval_id,
                 error_code=exc.code,
+                needs_reconciliation=confirmed_gmail_move or uncertain,
             )
+            if confirmed_gmail_move and exc.code != "approval_state_changed":
+                raise ExternalServiceError(
+                    "已有 Gmail 邮件移入垃圾箱，请先核对远端与本地状态", code=exc.code
+                ) from exc
             raise
         except Exception as exc:
             logger.warning(
@@ -1449,6 +1535,7 @@ def _execute_delete_mail_approval(
                 workspace_id=workspace_id,
                 approval_id=approval_id,
                 error_code="remote_trash_unexpected_error",
+                needs_reconciliation=confirmed_gmail_move or gmail_request_in_flight,
             )
             raise ExternalServiceError(
                 "同步移入远端垃圾箱时发生未知外部异常",

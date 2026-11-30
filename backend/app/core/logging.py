@@ -3,6 +3,7 @@ import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from app.core.middleware import get_request_id
 
@@ -44,6 +45,20 @@ class RequestIdFilter(logging.Filter):
         return True
 
 
+class OAuthAccessLogFilter(logging.Filter):
+    """在 Uvicorn 自有 AccessFormatter 渲染前移除 OAuth 回调查询串。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            path, query_separator, _ = args[2].partition("?")
+            if query_separator and unquote(path).rstrip("/").endswith(
+                "/accounts/gmail/oauth/callback"
+            ):
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
 def configure_logging(debug: bool = False, log_file: Path | None = None) -> None:
     """配置全局日志格式、脱敏过滤器与可选本地滚动日志文件。"""
     level = logging.DEBUG if debug else logging.INFO
@@ -79,3 +94,7 @@ def configure_logging(debug: bool = False, log_file: Path | None = None) -> None
             handler.addFilter(redactor)
         if not any(isinstance(f, RequestIdFilter) for f in handler.filters):
             handler.addFilter(req_id_filter)
+
+    access_log = logging.getLogger("uvicorn.access")
+    if not any(isinstance(log_filter, OAuthAccessLogFilter) for log_filter in access_log.filters):
+        access_log.addFilter(OAuthAccessLogFilter())

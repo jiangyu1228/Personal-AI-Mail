@@ -55,6 +55,7 @@ const RULE_TYPE_META: Record<
 export default function AIRulesSettingsPage() {
   const router = useRouter();
   const [rules, setRules] = useState<AIFilterRuleItem[]>([]);
+  const [formOpen, setFormOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [ruleType, setRuleType] = useState<AIRuleType>("keyword_block");
   const [pattern, setPattern] = useState("");
@@ -101,6 +102,7 @@ export default function AIRulesSettingsPage() {
       });
       setRules((prev) => [...prev, created]);
       setPattern("");
+      setFormOpen(false);
       setDescription("");
       setNotice("拦截规则已添加，将对后续新邮件和手动重新分析生效。");
     } catch (err) {
@@ -216,6 +218,7 @@ export default function AIRulesSettingsPage() {
             </div>
           )}
 
+        {renderRuleList()}
         {/* 快捷操作区 */}
         <Card>
           <CardHeader className="pb-3">
@@ -257,13 +260,14 @@ export default function AIRulesSettingsPage() {
           </CardContent>
         </Card>
 
-        {/* 新增规则表单 */}
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-base">新增本地拦截规则</CardTitle>
-            <CardDescription>{currentMeta.hint}</CardDescription>
-          </CardHeader>
-          <CardContent>
+        </main>
+      </div>
+    </div>
+  );
+  /** 将新增入口和规则清单放在同一区域，展开时保留当前输入。 */
+  function renderRuleList() {
+    const ruleForm = (
+          <div hidden={!formOpen} id="rule-editor" className="mb-4 rounded-xl border bg-background p-4">
             <form onSubmit={handleCreate} className="grid gap-4 sm:grid-cols-12">
               <div className="space-y-1.5 sm:col-span-3">
                 <Label htmlFor="rule-type">规则类型</Label>
@@ -282,11 +286,13 @@ export default function AIRulesSettingsPage() {
                 <Label htmlFor="rule-pattern">匹配内容</Label>
                 <Input
                   id="rule-pattern"
+                  aria-describedby="rule-pattern-hint"
                   value={pattern}
                   onChange={(e) => setPattern(e.target.value)}
                   placeholder={currentMeta.placeholder}
                   required
                 />
+                <p id="rule-pattern-hint" className="text-xs text-muted-foreground">{currentMeta.hint}</p>
               </div>
               <div className="space-y-1.5 sm:col-span-4">
                 <Label htmlFor="rule-desc">备注（可选）</Label>
@@ -304,17 +310,20 @@ export default function AIRulesSettingsPage() {
                 </Button>
               </div>
             </form>
-          </CardContent>
-        </Card>
-
-        {/* 已配置规则列表 */}
+          </div>
+    );
+    return (
         <Card>
-          <CardHeader className="pb-3">
+          <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
             <CardTitle className="text-base">
               已配置拦截规则（{rules.length} 条）
             </CardTitle>
+            <Button size="sm" aria-expanded={formOpen} aria-controls="rule-editor" onClick={() => setFormOpen(!formOpen)}>
+              {formOpen ? "收起规则表单" : "新增规则"}
+            </Button>
           </CardHeader>
           <CardContent>
+            {ruleForm}
             {loading ? (
               <p className="py-6 text-center text-sm text-muted-foreground">
                 正在加载规则列表…
@@ -323,7 +332,7 @@ export default function AIRulesSettingsPage() {
               <div className="py-8 text-center space-y-2 text-sm text-muted-foreground">
                 <p>尚未配置任何敏感拦截规则</p>
                 <p className="text-xs">
-                  建议点击上方「一键导入推荐默认规则」快速开启验证码、工资单等敏感信息保护。
+                  可新增自己的匹配条件，也可在「隐私保护与批量整理」中导入推荐规则。
                 </p>
               </div>
             ) : (
@@ -335,12 +344,12 @@ export default function AIRulesSettingsPage() {
                   return (
                     <div
                       key={rule.id}
-                      className="flex flex-wrap items-center justify-between gap-3 py-3"
+                      className="grid gap-3 border-t py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"
                     >
                       <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <Badge variant="outline">{meta}</Badge>
-                          <span className="font-mono text-sm font-medium break-all">
+                          <span className="text-xs text-muted-foreground">{meta}</span>
+                          <span className="break-all text-sm font-semibold">
                             {rule.pattern}
                           </span>
                           <Badge
@@ -381,8 +390,6 @@ export default function AIRulesSettingsPage() {
             )}
           </CardContent>
         </Card>
-        </main>
-      </div>
-    </div>
-  );
+    );
+  }
 }

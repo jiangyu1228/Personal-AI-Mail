@@ -47,7 +47,7 @@ function makeIdempotencyKey(): string {
 }
 
 /**
- * 发送前人工二次确认弹窗：完整展示发件人、To、Cc、主题与纯文本正文，确认后才执行 SMTP。
+ * 发送前人工二次确认弹窗，完整展示发件人、收件人、主题与纯文本正文。
  */
 export function SendApprovalConfirmModal(props: {
   approval: ApprovalItem | null;
@@ -64,6 +64,9 @@ export function SendApprovalConfirmModal(props: {
   >(null);
   const [error, setError] = useState<string | null>(null);
   const actionLockRef = useRef(false);
+  const approvalId = approval?.id;
+  const originalStatus = approval?.status;
+  const checkingResult = effectiveStatus === "approved" || effectiveStatus === "status_unknown";
 
   useEffect(() => {
     actionLockRef.current = false;
@@ -73,12 +76,43 @@ export function SendApprovalConfirmModal(props: {
     setEffectiveStatus(approval?.status || "pending");
   }, [approval?.id, approval?.status]);
 
+  useEffect(() => {
+    if (!checkingResult || !approvalId) return;
+    let stopped = false;
+    let timer: number;
+    const checkResult = async () => {
+      try {
+        const latest = await apiClient.getApproval(approvalId);
+        if (stopped) return;
+        if (latest.status === "executed") {
+          onSent(latest);
+          return;
+        }
+        if (latest.status !== "approved") {
+          setEffectiveStatus(latest.status);
+          setStatusMutated(latest.status !== originalStatus);
+          return;
+        }
+      } catch {
+        if (stopped) return;
+      }
+      timer = window.setTimeout(checkResult, 2000);
+    };
+    timer = window.setTimeout(checkResult, 2000);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [approvalId, checkingResult, onSent, originalStatus]);
+
   if (!approval) return null;
 
   const p = approval.payload || {};
   const toList = p.to_recipients ?? [];
   const ccList = p.cc_recipients ?? [];
   const isPending = effectiveStatus === "pending";
+  const needsReconciliation = effectiveStatus === "needs_reconciliation";
+  const canEdit = isPending || effectiveStatus === "failed";
 
   async function handleConfirmSend() {
     if (!approval || !isPending || actionLockRef.current) return;
@@ -93,16 +127,19 @@ export function SendApprovalConfirmModal(props: {
       setError(
         err instanceof Error
           ? err.message
-          : "SMTP 发信失败，该审批单已标记为失败，可点击「返回修改」重新发起"
+          : "暂时无法确认发送结果，请查看审批记录。"
       );
       try {
         const latest = await apiClient.getApproval(approval.id);
         setEffectiveStatus(latest.status);
+        if (latest.status === "executed") {
+          onSent(latest);
+        }
         if (latest.status !== approval.status) {
           setStatusMutated(true);
         }
       } catch {
-        setEffectiveStatus("failed");
+        setEffectiveStatus("status_unknown");
         setStatusMutated(true);
       }
       setSubmittingAction(null);
@@ -127,7 +164,7 @@ export function SendApprovalConfirmModal(props: {
   }
 
   async function handleBackToEdit() {
-    if (!approval || !onBackToEdit || actionLockRef.current) return;
+    if (!approval || !onBackToEdit || !canEdit || actionLockRef.current) return;
     actionLockRef.current = true;
     setSubmittingAction("back");
     setError(null);
@@ -162,7 +199,7 @@ export function SendApprovalConfirmModal(props: {
                 发送前人工二次确认
               </h2>
               <p className="text-xs text-muted-foreground">
-                请仔细核对以下收件人、主题与完整正文，点击「确认并立即发送」后将通过 QQ SMTP 真实发出
+                请核对收件人、主题与正文。确认后将通过所选邮箱发送。
               </p>
             </div>
           </div>
@@ -185,6 +222,11 @@ export function SendApprovalConfirmModal(props: {
             >
               {error}
             </div>
+          )}
+          {needsReconciliation && (
+            <p className="text-xs text-muted-foreground">
+              请在发件邮箱核实发送结果，然后前往审批记录结案。
+            </p>
           )}
 
           <div className="glass-subcard space-y-1.5 rounded-xl p-3.5 text-xs">
@@ -215,6 +257,10 @@ export function SendApprovalConfirmModal(props: {
                 <Badge variant="destructive">发送失败</Badge>
               ) : effectiveStatus === "executed" ? (
                 <Badge variant="success">已发送</Badge>
+              ) : needsReconciliation ? (
+                <Badge variant="warning">待人工核对</Badge>
+              ) : checkingResult ? (
+                <Badge variant="warning">正在核实发送结果</Badge>
               ) : (
                 <Badge variant="warning">待人工确认</Badge>
               )}
@@ -241,7 +287,7 @@ export function SendApprovalConfirmModal(props: {
           </Button>
 
           <div className="flex items-center gap-2">
-            {onBackToEdit && (
+            {onBackToEdit && canEdit && (
               <Button
                 type="button"
                 variant="outline"
@@ -260,7 +306,7 @@ export function SendApprovalConfirmModal(props: {
             >
               <CheckCircle2 className="h-4 w-4" />
               {submittingAction === "approve"
-                ? "正在通过 SMTP 发送…"
+                ? "正在发送…"
                 : "确认并立即发送"}
             </Button>
           </div>
@@ -598,7 +644,7 @@ export function ComposeMailModal(props: {
 
           <div className="flex items-center justify-between border-t border-border/50 px-5 py-3">
             <span className="text-xs text-muted-foreground">
-              点击下一步将进入人工二次确认，确认前不会触发 SMTP 发信
+              点击下一步预览邮件并确认发送
             </span>
             <div className="flex items-center gap-2">
               <Button

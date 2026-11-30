@@ -9,7 +9,7 @@
 
 from abc import ABC, abstractmethod
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
@@ -24,7 +24,7 @@ import uuid
 import httpx
 import redis
 from redis.exceptions import RedisError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -73,9 +73,12 @@ class OAuthStatePayload:
 
     user_id: str
     workspace_id: str
-    code_verifier: str
+    code_verifier: str = field(repr=False)
     ai_enabled: bool = True
     sync_months: int = 3
+    user_token_version: int = 1
+    target_account_id: str | None = None
+    authorization_revision: int | None = None
 
     def to_json(self) -> str:
         return json.dumps(
@@ -85,6 +88,9 @@ class OAuthStatePayload:
                 "code_verifier": self.code_verifier,
                 "ai_enabled": self.ai_enabled,
                 "sync_months": self.sync_months,
+                "user_token_version": self.user_token_version,
+                "target_account_id": self.target_account_id,
+                "authorization_revision": self.authorization_revision,
             },
             separators=(",", ":"),
         )
@@ -100,6 +106,9 @@ class OAuthStatePayload:
             code_verifier=str(data["code_verifier"]),
             ai_enabled=bool(data.get("ai_enabled", True)),
             sync_months=max(1, min(int(data.get("sync_months", 3)), 12)),
+            user_token_version=int(data.get("user_token_version", 1)),
+            target_account_id=data.get("target_account_id"),
+            authorization_revision=data.get("authorization_revision"),
         )
 
 
@@ -123,9 +132,13 @@ class OAuthTokenResult:
 def generate_pkce_pair() -> tuple[str, str]:
     """生成符合 RFC 7636 S256 的 (code_verifier, code_challenge) 密钥对。"""
     verifier = secrets.token_urlsafe(64)
+    return verifier, pkce_code_challenge(verifier)
+
+
+def pkce_code_challenge(verifier: str) -> str:
+    """从同次授权保存的 verifier 计算 PKCE S256 challenge。"""
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-    return verifier, challenge
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def build_google_authorize_url(
@@ -416,23 +429,38 @@ class GoogleOAuthClient:
         return self._parse_token_response(response, is_refresh=True)
 
 
-def mark_account_reauth_required(
-    session_factory: sessionmaker[Session],
+def _load_connected_oauth_credential(
+    db: Session,
     *,
     workspace_id: uuid.UUID,
     account_id: uuid.UUID,
-) -> None:
-    """短事务将账号标记为 reauth_required，提示前端引导用户重新授权。"""
-    with session_factory() as db:
-        account = db.scalar(
-            select(EmailAccount).where(
-                EmailAccount.id == account_id,
-                EmailAccount.workspace_id == workspace_id,
-            )
+    for_write: bool = False,
+) -> tuple[EmailAccount, AccountCredential]:
+    """写回前先锁账号再读凭据，与重授权和断开连接保持同一顺序。"""
+    scope = (
+        EmailAccount.id == account_id,
+        EmailAccount.workspace_id == workspace_id,
+        EmailAccount.provider == "gmail_oauth",
+    )
+    if for_write:
+        if db.get_bind().dialect.name == "sqlite":
+            db.execute(update(EmailAccount).where(*scope).values(updated_at=EmailAccount.updated_at))
+        else:
+            db.scalar(select(EmailAccount.id).where(*scope).with_for_update(key_share=True))
+    row = db.execute(
+        select(EmailAccount, AccountCredential)
+        .join(AccountCredential, AccountCredential.account_id == EmailAccount.id)
+        .where(*scope)
+    ).one_or_none()
+    if row is None or row[0].connection_status not in {"connected", "reauth_required"}:
+        raise AppError(
+            "邮箱账号未连接或授权凭据缺失，请重新授权绑定",
+            code="account_disconnected",
+            status_code=400,
         )
-        if account is not None and account.connection_status != "reauth_required":
-            account.connection_status = "reauth_required"
-            db.commit()
+    if row[0].connection_status == "reauth_required":
+        raise OAuthReauthRequiredError()
+    return row[0], row[1]
 
 
 def ensure_fresh_gmail_oauth_token(
@@ -449,48 +477,22 @@ def ensure_fresh_gmail_oauth_token(
     严格遵循短事务原则：读取凭据 -> 释放会话 -> 无事务刷新令牌 -> 短事务加密回写。
     遇 refresh_token 缺失或 invalid_grant 时自动将账号标记为 reauth_required 并抛出 OAuthReauthRequiredError。
     """
-    lock = _get_oauth_refresh_lock(account_id)
-    with lock:
-        with session_factory() as db:
-            account = db.scalar(
-                select(EmailAccount).where(
-                    EmailAccount.id == account_id,
-                    EmailAccount.workspace_id == workspace_id,
+    with _get_oauth_refresh_lock(account_id):
+        for _ in range(3):
+            with session_factory() as db:
+                account, cred = _load_connected_oauth_credential(
+                    db, workspace_id=workspace_id, account_id=account_id
                 )
-            )
-            cred = (
-                db.scalar(
-                    select(AccountCredential).where(
-                        AccountCredential.account_id == account.id
-                    )
-                )
-                if account is not None
-                else None
-            )
-            if account is None or cred is None:
-                raise AppError(
-                    "邮箱账号或 OAuth 授权凭据缺失，请重新授权绑定",
-                    code="account_disconnected",
-                    status_code=400,
-                )
-            if account.connection_status == "reauth_required":
-                raise OAuthReauthRequiredError()
-            if account.connection_status != "connected":
-                raise AppError(
-                    "邮箱账号未连接或已断开，请重新授权后再操作",
-                    code="account_disconnected",
-                    status_code=400,
-                )
-
-            email_address = account.email_address
-            try:
-                envelope = CredentialEnvelope.from_model(cred)
-            except ValueError as exc:
-                raise AppError(
-                    "Gmail OAuth 授权凭据解密失败，请重新授权绑定",
-                    code="credential_decrypt_failed",
-                    status_code=400,
-                ) from exc
+                email_address = account.email_address
+                credential_version = (cred.id, cred.ciphertext)
+                try:
+                    envelope = CredentialEnvelope.from_model(cred)
+                except ValueError as exc:
+                    raise AppError(
+                        "Gmail OAuth 授权凭据解密失败，请重新授权绑定",
+                        code="credential_decrypt_failed",
+                        status_code=400,
+                    ) from exc
 
             if envelope.credential_format != "oauth2_json" or not envelope.access_token:
                 raise AppError(
@@ -498,65 +500,51 @@ def ensure_fresh_gmail_oauth_token(
                     code="credential_decrypt_failed",
                     status_code=400,
                 )
+            if (
+                not force_refresh
+                and envelope.expires_at is not None
+                and envelope.expires_at
+                > datetime.now(UTC) + timedelta(seconds=refresh_buffer_seconds)
+            ):
+                return envelope.access_token, email_address
 
-        now = datetime.now(UTC)
-        token_still_valid = (
-            not force_refresh
-            and envelope.expires_at is not None
-            and envelope.expires_at > now + timedelta(seconds=refresh_buffer_seconds)
-        )
-        if token_still_valid:
-            assert envelope.access_token is not None
-            return envelope.access_token, email_address
+            refreshed = None
+            if envelope.refresh_token:
+                client = oauth_client or GoogleOAuthClient()
+                try:
+                    refreshed = client.refresh_access_token(envelope.refresh_token)
+                except OAuthReauthRequiredError:
+                    logger.warning("Gmail OAuth refresh rejected account_id=%s", account_id)
 
-        if not envelope.refresh_token:
-            mark_account_reauth_required(
-                session_factory, workspace_id=workspace_id, account_id=account_id
-            )
-            raise OAuthReauthRequiredError()
-
-        client = oauth_client or GoogleOAuthClient()
-        try:
-            refreshed = client.refresh_access_token(envelope.refresh_token)
-        except OAuthReauthRequiredError:
-            logger.warning(
-                "Gmail OAuth refresh rejected (invalid_grant) account_id=%s", account_id
-            )
-            mark_account_reauth_required(
-                session_factory, workspace_id=workspace_id, account_id=account_id
-            )
-            raise
-
-        merged_envelope = CredentialEnvelope.from_oauth2_tokens(
-            access_token=refreshed.access_token,
-            refresh_token=refreshed.refresh_token or envelope.refresh_token,
-            expires_at=refreshed.expires_at,
-            scope=refreshed.scope or envelope.scope,
-        )
-        ciphertext, key_version, credential_format, token_expires_at = (
-            merged_envelope.to_encrypted()
-        )
-
-        with session_factory() as db:
-            cred = db.scalar(
-                select(AccountCredential).where(
-                    AccountCredential.account_id == account_id
+            with session_factory() as db:
+                account, cred = _load_connected_oauth_credential(
+                    db, workspace_id=workspace_id, account_id=account_id, for_write=True
                 )
-            )
-            account = db.scalar(
-                select(EmailAccount).where(
-                    EmailAccount.id == account_id,
-                    EmailAccount.workspace_id == workspace_id,
-                )
-            )
-            if cred is not None:
-                cred.ciphertext = ciphertext
-                cred.key_version = key_version
-                cred.credential_format = credential_format
-                cred.token_expires_at = token_expires_at
-            if account is not None and account.connection_status != "disconnected":
-                account.connection_status = "connected"
-            db.commit()
+                if (cred.id, cred.ciphertext) != credential_version:
+                    force_refresh = False
+                    continue
+                if refreshed is None:
+                    account.connection_status = "reauth_required"
+                else:
+                    merged = CredentialEnvelope.from_oauth2_tokens(
+                        access_token=refreshed.access_token,
+                        refresh_token=refreshed.refresh_token or envelope.refresh_token,
+                        expires_at=refreshed.expires_at,
+                        scope=refreshed.scope or envelope.scope,
+                    )
+                    (
+                        cred.ciphertext,
+                        cred.key_version,
+                        cred.credential_format,
+                        cred.token_expires_at,
+                    ) = merged.to_encrypted()
+                db.commit()
 
-        logger.info("Refreshed Gmail OAuth token account_id=%s", account_id)
-        return refreshed.access_token, email_address
+            if refreshed is None:
+                raise OAuthReauthRequiredError()
+            logger.info("Refreshed Gmail OAuth token account_id=%s", account_id)
+            return refreshed.access_token, email_address
+
+    raise ExternalServiceError(
+        "Gmail 授权凭据正在更新，请稍后重试", code="gmail_credential_changed"
+    )

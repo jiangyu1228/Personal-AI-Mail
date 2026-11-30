@@ -117,6 +117,11 @@ test("formatOAuthCallbackFeedback maps success and safe error reasons", () => {
   assert.equal(mismatch?.type, "err");
   assert.match(mismatch?.text || "", /其他方式/);
 
+  const wrongGoogleAccount = formatOAuthCallbackFeedback("error", "oauth_account_mismatch");
+  assert.match(wrongGoogleAccount?.text || "", /请选择原邮箱/);
+  const missingTarget = formatOAuthCallbackFeedback("error", "oauth_target_unavailable");
+  assert.match(missingTarget?.text || "", /刷新账号列表/);
+
   const unknown = formatOAuthCallbackFeedback("error", "unexpected_code");
   assert.equal(unknown?.type, "err");
   assert.match(unknown?.text || "", /unexpected_code/);
