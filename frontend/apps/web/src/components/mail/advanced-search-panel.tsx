@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Menu, Search, SlidersHorizontal, X } from "lucide-react";
 
+import { DictationControl } from "./dictation-control";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -172,6 +173,7 @@ export function AdvancedSearchPanel({
           搜索
         </Button>
       </form>
+      <DictationControl targetRef={inputRef} value={searchInput} onChange={onSearchInputChange} />
 
       {hasAnyActive && (
         <div className="flex flex-wrap items-center justify-between gap-1.5 px-0.5 text-[11px]">

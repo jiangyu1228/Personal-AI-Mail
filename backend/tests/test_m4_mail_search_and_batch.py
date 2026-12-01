@@ -656,3 +656,103 @@ def test_list_mail_messages_page_attachment_counts_accurate_across_pages(
             ]
         finally:
             event.remove(engine, "before_cursor_execute", _capture_sql)
+
+
+def test_search_excerpt_shows_original_hit_in_scope_and_preserves_snippet(mail_m4_env) -> None:
+    client, session_factory, _workspace_id, _account_id, message_ids = mail_m4_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+    prefix = "旧预览内容" * 60
+    with session_factory() as db:
+        message = db.get(MailMessage, message_ids[0])
+        message.body_text = prefix + "\n结尾的 FaLcOn [100%_报价] 请核对。"
+        db.commit()
+
+    for scope, query, source, original in [
+        ("all", "季度 falcon", "body", "FaLcOn"),
+        ("body", "[100%_报价]", "body", "[100%_报价]"),
+        ("subject", "100%_", "subject", "100%_确认"),
+        ("sender", "alice", "sender", "Alice Zhang <alice@corp.com>"),
+        ("ai", "里程碑", "ai", "研发里程碑"),
+        ("all", "里程碑", "ai", "研发里程碑"),
+    ]:
+        response = client.get(
+            "/mail/messages", params={"q": query, "search_scope": scope}, headers=headers
+        )
+        assert response.status_code == 200
+        [item] = response.json()["items"]
+        assert item["id"] == str(message_ids[0])
+        assert item["snippet"] == prefix[:140] + "…"
+        excerpt = item["match_excerpt"]
+        assert excerpt["source"] == source
+        assert original in excerpt["text"]
+        assert len(excerpt["text"]) <= 142
+        assert "\n" not in excerpt["text"]
+
+    for params in [{"sender": "alice"}, {"q": "  "}, {"q": "季度", "include_match_excerpt": "false"}]:
+        response = client.get("/mail/messages", params=params, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["items"]
+        assert all(item["match_excerpt"] is None for item in response.json()["items"])
+
+
+def test_search_excerpt_preserves_pagination_order_and_query_count(mail_m4_env) -> None:
+    """同一关键词开启或关闭摘录时，非空页只执行原有的三条查询。"""
+    from app.mail.service import list_mail_messages
+
+    _client, session_factory, workspace_id, _account_id, message_ids = mail_m4_env
+    with session_factory() as db:
+        engine = db.get_bind()
+        statements = []
+
+        def record_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record_sql)
+        try:
+            for page, size, expected_order in [(1, 1, message_ids[:1]), (1, 3, message_ids),
+                                               (2, 2, message_ids[2:]), (4, 1, [])]:
+                results = []
+                for enabled in (False, True):
+                    statements.clear()
+                    result = list_mail_messages(
+                        db, workspace_id=workspace_id, query="@", page=page, page_size=size,
+                        sort_by="received_at_asc", include_match_excerpt=enabled,
+                    )
+                    assert len(statements) == (3 if expected_order else 2)
+                    assert result.total == 3
+                    assert [item.id for item in result.items] == expected_order
+                    for item in result.items:
+                        if enabled:
+                            assert item.match_excerpt.source == "sender"
+                            assert item.match_excerpt.text == item.sender
+                        else:
+                            assert item.match_excerpt is None
+                    results.append([item.model_dump(exclude={"match_excerpt"}) for item in result.items])
+                assert results[0] == results[1]
+        finally:
+            event.remove(engine, "before_cursor_execute", record_sql)
+
+
+def test_search_excerpt_respects_trash_and_workspace_for_ai_only_hits(mail_m4_env) -> None:
+    """同一关键词只可解释当前工作区、当前回收站范围内的 AI 摘要。"""
+    from app.mail.service import list_mail_messages
+
+    _client, session_factory, workspace_id, _account_id, message_ids = mail_m4_env
+    with session_factory() as db:
+        other = Workspace(name="Other search", slug="other-search")
+        db.add(other)
+        db.flush()
+        db.get(MailMessage, message_ids[0]).deleted_at = utc_now()
+        foreign_analysis = db.scalar(select(AIAnalysis).where(AIAnalysis.message_id == message_ids[1]))
+        foreign_analysis.workspace_id = other.id
+        foreign_analysis.summary = "工作区外的里程碑"
+        db.commit()
+
+        assert list_mail_messages(db, workspace_id=workspace_id, query="里程碑").total == 0
+        assert list_mail_messages(db, workspace_id=other.id, query="里程碑", include_deleted=True).total == 0
+        trash = list_mail_messages(db, workspace_id=workspace_id, query="里程碑", only_deleted=True)
+        assert trash.total == 1
+        [item] = trash.items
+        assert item.id == message_ids[0]
+        assert item.match_excerpt.source == "ai"
+        assert item.match_excerpt.text == "需要确认Q4研发里程碑与交付排期"

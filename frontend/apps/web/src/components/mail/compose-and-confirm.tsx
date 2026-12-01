@@ -1,6 +1,8 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { DictationControl } from "./dictation-control";
+import { createComposeEditor, reduceComposeEditor, prepareSendContent, type ComposeInitialValues } from "@/lib/compose-editor";
 import {
   CheckCircle2,
   PenSquare,
@@ -24,20 +26,12 @@ import {
 import {
   buildReplySubject,
   extractReplyAddress,
-  LatestRequestGate,
   splitRecipientInput,
 } from "@/lib/format";
 
 export { buildReplySubject, extractReplyAddress, splitRecipientInput };
 
-export interface ComposeInitialValues {
-  accountId?: string;
-  replyToMessageId?: string | null;
-  to?: string;
-  cc?: string;
-  subject?: string;
-  bodyText?: string;
-}
+export type { ComposeInitialValues };
 
 function makeIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -323,128 +317,66 @@ export function ComposeMailModal(props: {
   open: boolean;
   accounts: EmailAccountItem[];
   initialValues?: ComposeInitialValues | null;
+  onDraftChange?: (draft: ComposeInitialValues) => void;
+  onMinimize?: () => void;
   onClose: (createdPending?: boolean) => void;
   onSentSuccess: (executed: ApprovalItem) => void;
 }) {
-  const { open, accounts, initialValues, onClose, onSentSuccess } = props;
+  return props.open ? <ComposeEditorDialog {...props} /> : null;
+}
+
+/** 单次打开使用独立编辑状态，保存快照不会重新初始化。 */
+function ComposeEditorDialog(props: Parameters<typeof ComposeMailModal>[0]) {
+  const { accounts, initialValues, onClose, onSentSuccess, onDraftChange, onMinimize } = props;
   const connectedAccounts = useMemo(
     () => accounts.filter((a) => a.connection_status === "connected"),
     [accounts]
   );
 
-  const [accountId, setAccountId] = useState("");
-  const [toInput, setToInput] = useState("");
-  const [ccInput, setCcInput] = useState("");
-  const [subject, setSubject] = useState("");
-  const [bodyText, setBodyText] = useState("");
-  const [draftInstruction, setDraftInstruction] = useState("");
-
-  const [drafting, setDrafting] = useState(false);
+  const [editor, dispatch] = useReducer(reduceComposeEditor, undefined, () => createComposeEditor(initialValues, pickSenderAccount(connectedAccounts, initialValues?.accountId)));
+  const {draft, generation} = editor;
+  const {accountId, to: toInput, cc: ccInput, subject, bodyText, assistantInstruction: draftInstruction, replyToMessageId} = draft;
+  const drafting = generation.status === "pending";
+  const bodyRef = useRef<HTMLTextAreaElement>(null);
+  const instructionRef = useRef<HTMLInputElement>(null);
   const [creatingApproval, setCreatingApproval] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<ApprovalItem | null>(
     null
   );
   const [error, setError] = useState<string | null>(null);
-  const [draftHint, setDraftHint] = useState<string | null>(null);
-
-  const draftGateRef = useRef(new LatestRequestGate());
+  const draftHint = "message" in generation ? generation.message : undefined;
   const createLockRef = useRef(false);
   const idempotencyRef = useRef<{ fingerprint: string; key: string } | null>(
     null
   );
 
+  useEffect(() => { onDraftChange?.(draft); }, [draft, onDraftChange]);
   useEffect(() => {
-    if (!open) {
-      draftGateRef.current.next();
-      createLockRef.current = false;
-      setDrafting(false);
-      setCreatingApproval(false);
-      setPendingApproval(null);
-      setError(null);
-      setDraftHint(null);
-      return;
-    }
-    setAccountId(pickSenderAccount(connectedAccounts, initialValues?.accountId));
-    setToInput(initialValues?.to ?? "");
-    setCcInput(initialValues?.cc ?? "");
-    setSubject(initialValues?.subject ?? "");
-    setBodyText(initialValues?.bodyText ?? "");
-    setDraftInstruction("");
-    setPendingApproval(null);
-    setError(null);
-    setDraftHint(null);
-    createLockRef.current = false;
-    idempotencyRef.current = null;
-  }, [open, initialValues]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // 若 accounts 异步加载晚于弹窗打开，自动补齐首个已连接邮箱
+    if (!accountId && !replyToMessageId && connectedAccounts.length) dispatch({type:"edit", changes:{accountId: connectedAccounts[0].id}});
+  }, [accountId, replyToMessageId, connectedAccounts]);
   useEffect(() => {
-    if (!open) return;
-    if (
-      !connectedAccounts.some((a) => a.id === accountId)
-    ) {
-      setAccountId(pickSenderAccount(connectedAccounts, initialValues?.accountId));
-    }
-  }, [open, connectedAccounts, accountId, initialValues?.accountId]);
-
-  if (!open) return null;
-
-  const replyToMessageId = initialValues?.replyToMessageId ?? null;
-
-  async function handleGenerateDraft() {
-    if (!replyToMessageId || drafting) return;
-    const ticket = draftGateRef.current.next();
-    setDrafting(true);
-    setError(null);
-    setDraftHint(null);
-    try {
-      const draft = await apiClient.draftReply(
-        replyToMessageId,
-        draftInstruction
-      );
-      if (!draftGateRef.current.isLatest(ticket)) return;
-      if (!subject.trim()) {
-        setSubject(draft.subject);
-      }
-      setBodyText(draft.body_text);
-      idempotencyRef.current = null;
-      setDraftHint(`已由 ${draft.model_name} 生成草稿，请审阅修改后再提交确认。`);
-    } catch (err) {
-      if (!draftGateRef.current.isLatest(ticket)) return;
-      setError(
-        err instanceof Error ? err.message : "AI 辅助拟稿失败，请手动编写回复"
-      );
-    } finally {
-      if (draftGateRef.current.isLatest(ticket)) {
-        setDrafting(false);
-      }
-    }
-  }
+    if (generation.status !== "pending") return;
+    const controller = new AbortController();
+    const request = generation.request;
+    apiClient.composeDraft(request, controller.signal).then(result => {
+      if (!controller.signal.aborted) dispatch({type:"generated", request, result});
+    }).catch(reason => {
+      if (!controller.signal.aborted) dispatch({type:"failed", request, message: reason instanceof Error ? reason.message : "生成失败"});
+    });
+    return () => controller.abort();
+  }, [generation]);
 
   async function handleSubmitForApproval(e: FormEvent) {
     e.preventDefault();
     if (creatingApproval || drafting || createLockRef.current) return;
     setError(null);
 
-    const toRecipients = splitRecipientInput(toInput);
-    const ccRecipients = splitRecipientInput(ccInput);
-    if (!accountId || !connectedAccounts.some((a) => a.id === accountId)) {
-      setError("请先绑定并选择处于已连接状态的 QQ 发件邮箱");
-      return;
-    }
-    if (toRecipients.length === 0) {
-      setError("请至少填写一位收件人邮箱地址");
-      return;
-    }
-
-    const fp = JSON.stringify({
-      accountId,
-      replyToMessageId,
-      toRecipients,
-      ccRecipients,
-      subject: subject.trim(),
-      bodyText,
-    });
+    if (!connectedAccounts.some(account => account.id === accountId)) { setError("请选择已连接的发件邮箱"); return; }
+    let content;
+    try { content = prepareSendContent(draft); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "请检查收件人"); return; }
+    const {toRecipients, ccRecipients} = content;
+    const fp = JSON.stringify(content);
     if (!idempotencyRef.current || idempotencyRef.current.fingerprint !== fp) {
       idempotencyRef.current = {
         fingerprint: fp,
@@ -511,6 +443,7 @@ export function ComposeMailModal(props: {
             <h2 id="compose-mail-title" className="text-sm font-semibold">
               {replyToMessageId ? "回复邮件" : "写新邮件"}
             </h2>
+            {onMinimize && <Button type="button" size="sm" variant="ghost" disabled={creatingApproval} onClick={onMinimize}>暂存并收起</Button>}
           </div>
           <button
             type="button"
@@ -541,45 +474,23 @@ export function ComposeMailModal(props: {
               </div>
             )}
 
-            {/* 回复模式下展示 AI 辅助拟稿工具栏 */}
-            {replyToMessageId && (
-              <div className="glass-ai-card space-y-2 rounded-xl p-3">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-                    <Sparkles className="h-3.5 w-3.5 text-primary" />
-                    AI 辅助拟稿（仅生成草稿填入下方编辑框，不自动发送）
-                  </span>
-                </div>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <Input
-                    value={draftInstruction}
-                    onChange={(e) => setDraftInstruction(e.target.value)}
-                    placeholder="可选输入回复要点，例如：确认周五下午三点参会，并请对方提前发议程"
-                    maxLength={500}
-                    className="text-xs"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    disabled={drafting}
-                    onClick={() => void handleGenerateDraft()}
-                    className="shrink-0"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    {drafting ? "正在拟稿…" : "AI 生成草稿"}
-                  </Button>
-                </div>
-              </div>
-            )}
+            <div className="glass-ai-card space-y-2 rounded-xl p-3">
+              <Label htmlFor="draft-request">拟稿或修改要求</Label>
+              <Input id="draft-request" ref={instructionRef} value={draftInstruction} maxLength={2000} onChange={event => dispatch({type:"edit", changes:{assistantInstruction:event.target.value}})} />
+              <DictationControl targetRef={instructionRef} value={draftInstruction} onChange={text => dispatch({type:"edit",changes:{assistantInstruction:text}})} />
+              <select aria-label="草稿语言" value={draft.assistantLanguage ?? ""} onChange={event => dispatch({type:"edit",changes:{assistantLanguage:event.target.value as typeof draft.assistantLanguage || undefined}})}><option value="">按要求选择语言</option><option value="zh-CN">中文</option><option value="en-US">English</option></select>
+              <Button type="button" size="sm" disabled={drafting || !accountId || (!replyToMessageId && !draftInstruction.trim())} onClick={() => dispatch({type:"generate"})}><Sparkles />{drafting ? "正在拟稿…" : "生成候选稿"}</Button>
+              {generation.status === "candidate" && <section aria-label="候选稿"><strong>{generation.result.subject}</strong><p className="whitespace-pre-wrap">{generation.result.body_text}</p><Button type="button" onClick={() => dispatch({type:"adopt"})}>采用候选稿</Button><Button type="button" variant="outline" onClick={() => dispatch({type:"discard"})}>放弃候选稿</Button></section>}
+            </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1">
                 <Label htmlFor="compose-account">发件邮箱</Label>
                 <select
                   id="compose-account"
+                  disabled={Boolean(replyToMessageId)}
                   value={accountId}
-                  onChange={(e) => setAccountId(e.target.value)}
+                  onChange={(e) => dispatch({type:"edit",changes:{accountId:e.target.value}})}
                   className="flex h-9 w-full rounded-xl border border-border/80 bg-white/65 px-3 py-1 text-sm shadow-sm backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-white/15 dark:bg-slate-900/55"
                   required
                 >
@@ -599,7 +510,7 @@ export function ComposeMailModal(props: {
                 <Input
                   id="compose-to"
                   value={toInput}
-                  onChange={(e) => setToInput(e.target.value)}
+                  onChange={(e) => dispatch({type:"edit",changes:{to:e.target.value}})}
                   placeholder="recipient@example.com"
                   required
                 />
@@ -612,7 +523,7 @@ export function ComposeMailModal(props: {
                 <Input
                   id="compose-cc"
                   value={ccInput}
-                  onChange={(e) => setCcInput(e.target.value)}
+                  onChange={(e) => dispatch({type:"edit",changes:{cc:e.target.value}})}
                   placeholder="cc@example.com"
                 />
               </div>
@@ -621,7 +532,7 @@ export function ComposeMailModal(props: {
                 <Input
                   id="compose-subject"
                   value={subject}
-                  onChange={(e) => setSubject(e.target.value)}
+                  onChange={(e) => dispatch({type:"edit",changes:{subject:e.target.value}})}
                   placeholder="请输入邮件主题"
                   maxLength={500}
                 />
@@ -630,12 +541,13 @@ export function ComposeMailModal(props: {
 
             <div className="space-y-1">
               <Label htmlFor="compose-body">邮件纯文本正文</Label>
+              <DictationControl targetRef={bodyRef} value={bodyText} onChange={text => dispatch({type:"edit",changes:{bodyText:text}})} />
               <textarea
                 id="compose-body"
                 rows={9}
                 value={bodyText}
-                disabled={drafting}
-                onChange={(e) => setBodyText(e.target.value)}
+                ref={bodyRef}
+                onChange={(e) => dispatch({type:"edit",changes:{bodyText:e.target.value}})}
                 placeholder="在此输入邮件正文内容…"
                 className="flex w-full rounded-xl border border-border/80 bg-white/65 px-3 py-2 text-sm shadow-sm backdrop-blur-md placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 dark:border-white/15 dark:bg-slate-900/55"
               />

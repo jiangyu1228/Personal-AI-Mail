@@ -6,7 +6,8 @@ import uuid
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -20,6 +21,7 @@ from app.ai.llm.client import (
 from app.cli import init_owner
 from app.core.database import Base, get_db
 from app.main import app
+from app.models.ai_approval import AIFilterRule, Approval
 from app.models.identity import EmailAccount, Workspace
 from app.models.mail import MailMessage
 
@@ -118,6 +120,363 @@ def draft_env() -> Generator[
 
     app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=engine)
+
+
+@pytest.fixture
+def draft_headers(draft_env):
+    """取得合成工作区的登录请求头。"""
+    client = draft_env[0]
+    response = client.post(
+        "/auth/token",
+        data={"username": "owner@example.com", "password": "StrongPass123!"},
+    )
+    assert response.status_code == 200
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def _add_draft_source(db, workspace_id, account_id, **fields) -> uuid.UUID:
+    """写入一封可用于拟稿的合成原信，允许用例指定敏感字段或回收站状态。"""
+    values = {
+        "subject": "演示排期",
+        "body_text": "请确认周五的演示时间。",
+        "sender": "Demo <partner@example.test>",
+        "to_recipients": ["original-recipient@example.test"],
+        "raw_mime_storage_key": "raw/fixture-only.eml.zst",
+    }
+    message = MailMessage(
+        workspace_id=workspace_id,
+        account_id=account_id,
+        remote_key=uuid.uuid4().hex,
+        received_at=datetime(2026, 11, 26, 9, 0, tzinfo=UTC),
+        content_hash=uuid.uuid4().hex,
+        **(values | fields),
+    )
+    db.add(message)
+    db.flush()
+    return message.id
+
+
+def _use_draft_transport(handler):
+    """让请求走真实拟稿协议和清洗器，仅替换外部 HTTP 传输。"""
+    model = OpenAICompatibleLLMClient(
+        base_url="https://model.example.test/v1",
+        api_key="fixture-only",
+        model="fixture-model",
+        transport=httpx.MockTransport(handler),
+    )
+    app.dependency_overrides[get_llm_client] = lambda: model
+
+
+def _model_response(content):
+    """构造模型协议响应，保留原始字符串以测试无效 JSON。"""
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False)
+    return httpx.Response(200, json={
+        "model": "fixture-model",
+        "choices": [{"message": {"content": content}}],
+    })
+
+
+@pytest.fixture
+def draft_http_calls(draft_env):
+    """记录实际出站消息，并检查鉴权和业务读库事务在 HTTP 传输前均已释放。"""
+    sessions = draft_env[1]
+    transactions = set()
+    calls = []
+
+    @event.listens_for(sessions, "after_begin")
+    def track_begin(session, transaction, connection):
+        transactions.add(transaction)
+
+    @event.listens_for(sessions, "after_transaction_end")
+    def track_end(session, transaction):
+        transactions.discard(transaction)
+
+    def respond(request):
+        assert not transactions
+        calls.append(json.loads(request.content)["messages"])
+        return _model_response({
+            "subject": "  Demo\r\nschedule  ",
+            "body_text": "  First paragraph.\n\nSecond paragraph.  ",
+            "to": ["model-chosen@example.test"],
+            "cc": ["model-copy@example.test"],
+            "model_name": "model-chosen-name",
+        })
+
+    _use_draft_transport(respond)
+    return calls
+
+
+def test_legacy_reply_blocks_sensitive_instruction(draft_env, draft_headers):
+    client, sessions, spy, workspace_id, account_id = draft_env
+    with sessions.begin() as db:
+        message_id = _add_draft_source(db, workspace_id, account_id)
+
+    response = client.post(
+        f"/ai/messages/{message_id}/draft-reply",
+        headers=draft_headers,
+        json={"instruction": "请回复并附上动态密码"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "draft_blocked_by_rule"
+    assert spy.draft_calls == []
+
+
+def test_legacy_reply_requires_source_account_in_workspace(draft_env, draft_headers):
+    client, sessions, spy, workspace_id, _ = draft_env
+    with sessions.begin() as db:
+        other = Workspace(name="Other", slug="other")
+        db.add(other)
+        db.flush()
+        account = EmailAccount(workspace_id=other.id, email_address="other@example.test")
+        db.add(account)
+        db.flush()
+        message_id = _add_draft_source(db, workspace_id, account.id)
+
+    response = client.post(
+        f"/ai/messages/{message_id}/draft-reply", headers=draft_headers, json={}
+    )
+
+    assert response.status_code == 404
+    assert spy.draft_calls == []
+
+
+@pytest.mark.parametrize(("language", "revise", "reply"), [
+    ("en-US", False, False),
+    ("zh-CN", True, False),
+    ("en-US", False, True),
+    (None, True, True),
+], ids=["new", "revise", "reply", "revise-reply"])
+def test_compose_returns_clean_candidate_and_sends_only_selected_context(
+    draft_env, draft_headers, draft_http_calls, language, revise, reply,
+):
+    client, sessions, _, workspace_id, account_id = draft_env
+    with sessions.begin() as db:
+        message_id = _add_draft_source(db, workspace_id, account_id)
+        _add_draft_source(db, workspace_id, account_id, body_text="unselected-source")
+
+    payload = {"account_id": str(account_id), "instruction": "请写得简短一些"}
+    if language:
+        payload["language"] = language
+    if revise:
+        payload["draft"] = {"subject": "人工编辑的主题", "body_text": "手工保留的段落"}
+    if reply:
+        payload["reply_to_message_id"] = str(message_id)
+    elif not revise:
+        payload["reply_to_message_id"] = None
+
+    response = client.post("/ai/drafts/compose", headers=draft_headers, json=payload)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "subject": "Demo schedule",
+        "body_text": "First paragraph.\n\nSecond paragraph.",
+        "model_name": "fixture-model",
+    }
+    assert len(draft_http_calls) == 1
+    sent = "\n".join(message["content"] for message in draft_http_calls[0])
+    assert "请写得简短一些" in sent
+    if language:
+        assert language in sent
+    for original in ("演示排期", "请确认周五的演示时间。", "partner@example.test"):
+        assert (original in sent) == reply
+    for edited in ("人工编辑的主题", "手工保留的段落"):
+        assert (edited in sent) == revise
+    for local_only in ("original-recipient@example.test", "fixture-only.eml", "unselected-source",
+                       str(message_id), str(account_id)):
+        assert local_only not in sent
+    with sessions() as db:
+        assert db.scalar(select(Approval.id)) is None
+        assert db.get(MailMessage, message_id).subject == "演示排期"
+
+
+@pytest.mark.parametrize(("source", "fields"), [
+    (None, {"instruction": "请说明验证码"}),
+    (None, {"draft": {"subject": "机密事项", "body_text": "公开正文"}}),
+    (None, {"draft": {"subject": "公开主题", "body_text": "A" * 9000 + "工资单"}}),
+    ({"sender": "Demo <blocked@example.test>"}, {}),
+    ({"sender": "Demo <person@sub.private.test>"}, {}),
+    ({"subject": "动态密码"}, {}),
+    ({"body_text": "A" * 9000 + "机密"}, {}),
+    ({}, {"instruction": "请加入验证码"}),
+    ({}, {"draft": {"subject": "继续回复", "body_text": "这段涉及工资单"}}),
+], ids=["instruction", "draft-subject", "draft-tail", "sender", "domain", "source-subject",
+        "source-tail", "reply-instruction", "reply-edits"])
+def test_compose_filters_every_outbound_field_before_http(
+    draft_env, draft_headers, draft_http_calls, source, fields,
+):
+    client, sessions, _, workspace_id, account_id = draft_env
+    payload = {"account_id": str(account_id), "instruction": "请回复", **fields}
+    with sessions.begin() as db:
+        db.add_all([
+            AIFilterRule(workspace_id=workspace_id, rule_type="sender_blacklist",
+                         pattern="blocked@example.test"),
+            AIFilterRule(workspace_id=workspace_id, rule_type="domain_blacklist",
+                         pattern="private.test"),
+        ])
+        if source is not None:
+            payload["reply_to_message_id"] = str(
+                _add_draft_source(db, workspace_id, account_id, **source)
+            )
+
+    response = client.post("/ai/drafts/compose", headers=draft_headers, json=payload)
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "draft_blocked_by_rule"
+    assert draft_http_calls == []
+
+
+def test_compose_applies_only_enabled_workspace_rules_and_respects_rule_type(
+    draft_env, draft_headers, draft_http_calls,
+):
+    client, sessions, _, workspace_id, account_id = draft_env
+    with sessions.begin() as db:
+        other = Workspace(name="Other", slug="other")
+        db.add(other)
+        db.flush()
+        db.add_all([
+            AIFilterRule(workspace_id=other.id, rule_type="keyword_block", pattern="cloud"),
+            AIFilterRule(workspace_id=workspace_id, rule_type="keyword_block",
+                         pattern="cloud", is_enabled=False),
+            AIFilterRule(workspace_id=workspace_id, rule_type="domain_blacklist",
+                         pattern="example.test"),
+        ])
+
+    response = client.post("/ai/drafts/compose", headers=draft_headers, json={
+        "account_id": str(account_id), "instruction": "About cloud for user@example.test",
+    })
+
+    assert response.status_code == 200
+    assert len(draft_http_calls) == 1
+
+
+def test_compose_checks_membership_account_and_reply_source_before_http(
+    draft_env, draft_headers, draft_http_calls,
+):
+    client, sessions, _, workspace_id, account_id = draft_env
+    with sessions.begin() as db:
+        other = Workspace(name="Other", slug="other")
+        db.add(other)
+        db.flush()
+        foreign = EmailAccount(workspace_id=other.id, email_address="foreign@example.test")
+        second = EmailAccount(workspace_id=workspace_id, email_address="second@example.test")
+        disabled = EmailAccount(workspace_id=workspace_id, email_address="off@example.test",
+                                ai_enabled=False)
+        db.add_all([foreign, second, disabled])
+        db.flush()
+        foreign_id, disabled_id, foreign_ws = foreign.id, disabled.id, other.id
+        foreign_mail = _add_draft_source(db, other.id, foreign.id)
+        wrong_workspace_mail = _add_draft_source(db, other.id, account_id)
+        second_mail = _add_draft_source(db, workspace_id, second.id)
+        disabled_mail = _add_draft_source(db, workspace_id, disabled.id)
+        trashed = _add_draft_source(db, workspace_id, account_id, deleted_at=datetime.now(UTC))
+
+    cases = [
+        ({}, account_id, None, 401, "unauthorized"),
+        (draft_headers | {"X-Workspace-Id": str(foreign_ws)}, foreign_id, None, 403,
+         "workspace_access_denied"),
+        (draft_headers, foreign_id, None, 404, "not_found"),
+        (draft_headers, uuid.uuid4(), None, 404, "not_found"),
+        (draft_headers, disabled_id, None, 403, "account_ai_disabled"),
+        (draft_headers, disabled_id, disabled_mail, 403, "account_ai_disabled"),
+        (draft_headers, account_id, foreign_mail, 404, "not_found"),
+        (draft_headers, account_id, wrong_workspace_mail, 404, "not_found"),
+        (draft_headers, account_id, second_mail, 404, "not_found"),
+        (draft_headers, account_id, uuid.uuid4(), 404, "not_found"),
+        (draft_headers, account_id, trashed, 409, "message_in_trash"),
+    ]
+    for headers, account, source, status, code in cases:
+        response = client.post("/ai/drafts/compose", headers=headers, json={
+            "account_id": str(account), "instruction": "起草",
+            "reply_to_message_id": str(source) if source else None,
+        })
+        assert response.status_code == status
+        assert response.json()["error"]["code"] == code
+    assert draft_http_calls == []
+
+
+def test_compose_rejects_invalid_input_without_echo_or_http(
+    draft_env, draft_headers, draft_http_calls,
+):
+    client, _, _, _, account_id = draft_env
+    valid = {"account_id": str(account_id), "instruction": "fixture-private-text"}
+    for payload in (
+        {"instruction": valid["instruction"]}, {"account_id": str(account_id)},
+        valid | {"instruction": " \n "}, valid | {"language": "fr-FR"},
+        valid | {"language": None}, valid | {"draft": None},
+        valid | {"draft": {"subject": "fixture-private-text"}},
+        valid | {"draft": {"subject": "", "body_text": ["fixture-private-text"]}},
+        valid | {"reply_to_message_id": "fixture-private-text"},
+        valid | {"to": ["fixture-private-text"]},
+    ):
+        response = client.post("/ai/drafts/compose", headers=draft_headers, json=payload)
+        assert response.status_code == 422
+        assert "fixture-private-text" not in response.text
+    assert draft_http_calls == []
+
+
+def test_draft_rule_read_failure_is_closed_for_both_endpoints(
+    draft_env, draft_headers, draft_http_calls,
+):
+    client, sessions, _, workspace_id, account_id = draft_env
+    with sessions.begin() as db:
+        message_id = _add_draft_source(db, workspace_id, account_id)
+        engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def fail_read(connection, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "ai_filter_rules" in statement:
+            raise OperationalError("fixture-private-text", {}, RuntimeError())
+
+    try:
+        for path, fields in (
+            ("/ai/drafts/compose", {"account_id": str(account_id)}),
+            (f"/ai/messages/{message_id}/draft-reply", {}),
+        ):
+            response = client.post(path, headers=draft_headers,
+                                   json={"instruction": "fixture-private-text", **fields})
+            assert response.status_code == 503
+            assert "fixture-private-text" not in response.text
+            assert draft_http_calls == []
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_read)
+
+
+@pytest.mark.parametrize(("output", "code"), [
+    (None, "llm_timeout"),
+    ("invalid JSON", "llm_invalid_output"),
+    ({"subject": "Demo", "body_text": {"text": "wrong type"}}, "llm_invalid_output"),
+    ({"subject": ["Demo"], "body_text": "Text"}, "llm_invalid_output"),
+    ({"subject": "", "body_text": "Text"}, "llm_invalid_output"),
+    ({"subject": "Demo", "body_text": "  "}, "llm_invalid_output"),
+], ids=["timeout", "invalid-json", "invalid-body", "invalid-subject", "empty-subject", "empty-body"])
+def test_compose_reports_model_failures(draft_env, draft_headers, output, code):
+    client, _, _, _, account_id = draft_env
+
+    def respond(request):
+        if output is None:
+            raise httpx.ReadTimeout("fixture-private-text", request=request)
+        return _model_response(output)
+
+    _use_draft_transport(respond)
+    response = client.post("/ai/drafts/compose", headers=draft_headers, json={
+        "account_id": str(account_id), "instruction": "fixture-private-text",
+    })
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == code
+    assert "fixture-private-text" not in response.text
+
+
+def test_compose_reports_unconfigured_model(draft_env, draft_headers):
+    client, _, _, _, account_id = draft_env
+    app.dependency_overrides[get_llm_client] = lambda: None
+    response = client.post("/ai/drafts/compose", headers=draft_headers, json={
+        "account_id": str(account_id), "instruction": "起草",
+    })
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "llm_not_configured"
 
 
 def test_parse_and_openai_client_reply_draft():

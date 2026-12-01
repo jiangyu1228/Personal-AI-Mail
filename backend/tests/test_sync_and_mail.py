@@ -403,10 +403,10 @@ def test_trigger_sync_returns_without_blocking_and_records_dispatch_failure(tmp_
 def test_batch_sync_resume_incremental_and_mail_endpoints(
     tmp_path: Path, monkeypatch, fail_to_record_first_error: bool
 ) -> None:
+    """后台同步与状态轮询使用独立事务，避免测试线程回滚对方的写入。"""
     engine = create_engine(
-        "sqlite+pysqlite:///:memory:",
+        f"sqlite+pysqlite:///{tmp_path / 'sync-resume.db'}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
         future=True,
     )
     Base.metadata.create_all(bind=engine)

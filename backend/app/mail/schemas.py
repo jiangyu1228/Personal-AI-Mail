@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.accounts.schemas import AccountColorTag
 
 MailSearchScope = Literal["all", "subject", "sender", "body", "ai"]
+MailMatchSource = Literal["subject", "sender", "body", "ai"]
 MailSortBy = Literal["received_at_desc", "received_at_asc"]
 BatchMailActionType = Literal[
     "mark_read",
@@ -33,6 +34,13 @@ class AttachmentOut(BaseModel):
     created_at: datetime
 
 
+class MailMatchExcerptOut(BaseModel):
+    """当前搜索词在邮件原文或 AI 摘要中命中的纯文本片段。"""
+
+    source: MailMatchSource
+    text: str
+
+
 class MailMessageListItemOut(BaseModel):
     """收件箱列表单封邮件摘要项。"""
 
@@ -47,6 +55,7 @@ class MailMessageListItemOut(BaseModel):
     subject: str
     sender: str
     snippet: str
+    match_excerpt: MailMatchExcerptOut | None = None
     received_at: datetime
     is_read: bool
     is_starred: bool

@@ -12,6 +12,7 @@ from app.ai.schemas import (
     AIFilterRuleOut,
     AIFilterRuleUpdate,
     AnalyzePendingOut,
+    ComposeDraftRequest,
     DraftReplyOut,
     DraftReplyRequest,
     ImportDefaultRulesOut,
@@ -29,9 +30,10 @@ from app.ai.service import (
 )
 from app.auth.dependencies import get_current_workspace
 from app.core.database import get_db
+from app.core.exceptions import RedactedValidationRoute
 from app.models.identity import Workspace
 
-router = APIRouter(prefix="/ai", tags=["ai"])
+router = APIRouter(prefix="/ai", tags=["ai"], route_class=RedactedValidationRoute)
 
 
 @router.get("/rules", response_model=list[AIFilterRuleOut])
@@ -168,6 +170,26 @@ def analyze_pending_endpoint(
     return AnalyzePendingOut(
         queued_count=len(message_ids), background=background
     )
+
+
+@router.post("/drafts/compose", response_model=DraftReplyOut)
+def compose_draft_endpoint(
+    body: ComposeDraftRequest,
+    workspace: Annotated[Workspace, Depends(get_current_workspace)],
+    db: Annotated[Session, Depends(get_db)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_ai_session_factory)],
+    llm_client: Annotated[LLMClient | None, Depends(get_llm_client)],
+) -> DraftReplyOut:
+    """生成可编辑的候选稿，在外部请求前结束鉴权事务。"""
+    workspace_id = workspace.id
+    if db.in_transaction():
+        db.commit()
+    db.expunge_all()
+    draft = generate_message_reply_draft(
+        session_factory, workspace_id=workspace_id, message_id=body.reply_to_message_id,
+        account_id=body.account_id, instruction=body.instruction, compose=body, llm_client=llm_client,
+    )
+    return DraftReplyOut(subject=draft.subject, body_text=draft.body_text, model_name=draft.model_name)
 
 
 @router.post("/messages/{message_id}/draft-reply", response_model=DraftReplyOut)
