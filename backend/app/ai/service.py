@@ -12,12 +12,12 @@ import logging
 import uuid
 
 from sqlalchemy import or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.ai.llm.client import LLMClient, LLMDraftResult
 from app.ai.rules.matcher import RuleCandidate, evaluate_filter_rules
-from app.ai.schemas import AIFilterRuleCreate, AIFilterRuleUpdate
+from app.ai.schemas import AIFilterRuleCreate, AIFilterRuleUpdate, ComposeDraftRequest
 from app.core.events import publish_workspace_event
 from app.core.exceptions import AppError, NotFoundError
 from app.models.ai_approval import AIAnalysis, AIFilterRule
@@ -527,21 +527,24 @@ def generate_message_reply_draft(
     session_factory: sessionmaker[Session],
     *,
     workspace_id: uuid.UUID,
-    message_id: uuid.UUID,
+    message_id: uuid.UUID | None,
+    account_id: uuid.UUID | None = None,
+    compose: ComposeDraftRequest | None = None,
     llm_client: LLMClient | None,
     instruction: str | None = None,
 ) -> LLMDraftResult:
     """基于原邮件上下文生成回复草稿（必过本地前置敏感拦截，且在释放 DB 会话后请求 LLM）。"""
     with session_factory() as db:
-        msg = db.scalar(
-            select(MailMessage).where(
-                MailMessage.id == message_id,
-                MailMessage.workspace_id == workspace_id,
-            )
-        )
-        if msg is None:
-            raise NotFoundError("邮件不存在")
-        if msg.deleted_at is not None:
+        msg = None
+        if message_id is not None:
+            query = select(MailMessage).where(MailMessage.id == message_id, MailMessage.workspace_id == workspace_id)
+            if account_id is not None:
+                query = query.where(MailMessage.account_id == account_id)
+            msg = db.scalar(query)
+            if msg is None:
+                raise NotFoundError("邮件不存在")
+            account_id = msg.account_id
+        if msg is not None and msg.deleted_at is not None:
             raise AppError(
                 "回收站邮件不可进行云端 AI 分析或拟稿，请先恢复后再操作",
                 code="message_in_trash",
@@ -550,11 +553,13 @@ def generate_message_reply_draft(
 
         account = db.scalar(
             select(EmailAccount).where(
-                EmailAccount.id == msg.account_id,
+                EmailAccount.id == account_id,
                 EmailAccount.workspace_id == workspace_id,
             )
         )
-        if account is not None and not account.ai_enabled:
+        if account is None:
+            raise NotFoundError("邮箱账号不存在")
+        if not account.ai_enabled:
             raise AppError(
                 "该邮箱账号已关闭云端 AI 功能，禁止外发邮件正文至云端模型",
                 code="account_ai_disabled",
@@ -567,20 +572,23 @@ def generate_message_reply_draft(
             subject=msg.subject,
             body_text=msg.body_text,
             received_at_iso=msg.received_at.isoformat(),
-        )
-        ensure_default_filter_rules_initialized(
-            db, workspace_id=workspace_id, commit=True
-        )
-        db_rules = list(
-            db.scalars(
-                select(AIFilterRule)
-                .where(
-                    AIFilterRule.workspace_id == workspace_id,
-                    AIFilterRule.is_enabled.is_(True),
-                )
-                .order_by(AIFilterRule.created_at.asc())
+        ) if msg is not None else None
+        try:
+            ensure_default_filter_rules_initialized(
+                db, workspace_id=workspace_id, commit=True
             )
-        )
+            db_rules = list(
+                db.scalars(
+                    select(AIFilterRule)
+                    .where(
+                        AIFilterRule.workspace_id == workspace_id,
+                        AIFilterRule.is_enabled.is_(True),
+                    )
+                    .order_by(AIFilterRule.created_at.asc())
+                )
+            )
+        except SQLAlchemyError as exc:
+            raise AppError("读取本地规则失败", code="filter_rules_unavailable", status_code=503) from exc
         rule_candidates = [
             RuleCandidate(
                 id=r.id,
@@ -593,11 +601,13 @@ def generate_message_reply_draft(
         ]
 
     # 本地前置安全拦截：命中规则禁止将敏感邮件正文外发给云端模型拟稿
+    edited = compose.draft if compose else None
     match_res = evaluate_filter_rules(
-        sender=snapshot.sender,
-        subject=snapshot.subject,
-        body_text=snapshot.body_text,
+        sender=snapshot.sender if snapshot else "",
+        subject=snapshot.subject if snapshot else "",
+        body_text=snapshot.body_text if snapshot else "",
         rules=rule_candidates,
+        additional_keyword_texts=(instruction or "", edited.subject if edited else "", edited.body_text if edited else ""),
     )
     if match_res.blocked:
         logger.info(
@@ -618,10 +628,15 @@ def generate_message_reply_draft(
             status_code=400,
         )
 
+    if compose:
+        source = {"sender": snapshot.sender, "subject": snapshot.subject, "body": snapshot.body_text} if snapshot else None
+        return llm_client.compose_draft(instruction=compose.instruction, language=compose.language, source=source,
+                                        edited=edited.model_dump() if edited else None)
+    assert snapshot is not None
     return llm_client.generate_reply_draft(
-        sender=snapshot.sender,
-        subject=snapshot.subject,
+        sender=snapshot.sender if snapshot else "",
+        subject=snapshot.subject if snapshot else "",
         received_at_iso=snapshot.received_at_iso,
-        body_text=snapshot.body_text,
+        body_text=snapshot.body_text if snapshot else "",
         instruction=instruction,
     )

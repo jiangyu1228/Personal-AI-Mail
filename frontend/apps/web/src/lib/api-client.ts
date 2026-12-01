@@ -133,6 +133,7 @@ export interface MailMessageListItem {
   subject: string;
   sender: string;
   snippet: string;
+  match_excerpt?: { source: "subject" | "sender" | "body" | "ai"; text: string } | null;
   received_at: string;
   is_read: boolean;
   is_starred: boolean;
@@ -1063,6 +1064,22 @@ export function createApiClient(options?: {
           }),
         }
       );
+    },
+
+    /** 在当前工作区拟定候选稿，编辑器采用后才进入原有的人工审批流程。 */
+    composeDraft(payload: {
+      account_id: string;
+      instruction: string;
+      language?: "zh-CN" | "en-US";
+      reply_to_message_id?: string | null;
+      draft?: { subject: string; body_text: string };
+    }, signal?: AbortSignal): Promise<ReplyDraftResult> {
+      return requestJson<ReplyDraftResult>("/ai/drafts/compose", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal,
+      });
     },
 
     createSendMailApproval(payload: {

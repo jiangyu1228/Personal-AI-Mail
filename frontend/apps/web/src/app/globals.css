@@ -185,6 +185,37 @@
   }
 }
 
+.assistant-launcher[data-dragging="true"],
+.assistant-window[data-dragging="true"] {
+  box-shadow: 0 20px 54px -14px rgb(15 23 42 / 0.48), 0 0 0 1px hsl(var(--primary) / 0.32);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes assistantEnter {
+    from { opacity: 0; transform: translateY(12px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  @keyframes assistantBarEnter {
+    from { transform: scaleX(0); }
+    to { transform: scaleX(1); }
+  }
+
+  .assistant-window {
+    animation: assistantEnter 220ms cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+    transition: box-shadow 150ms ease-out;
+  }
+
+  .assistant-chart {
+    animation: assistantEnter 160ms ease-out both;
+  }
+
+  .assistant-chart-bar {
+    transform-origin: left center;
+    animation: assistantBarEnter 320ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  }
+}
+
 /* 细腻半透明滚动条 */
 ::-webkit-scrollbar {
   width: 6px;

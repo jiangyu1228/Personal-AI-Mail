@@ -103,6 +103,32 @@ class DraftReplyRequest(BaseModel):
     instruction: str | None = Field(default=None, max_length=500)
 
 
+class DraftContent(BaseModel):
+    """用户当前手工编辑的草稿，仅主题与正文可供模型参考。"""
+
+    model_config = ConfigDict(extra="forbid")
+    subject: str = Field(max_length=500)
+    body_text: str = Field(max_length=50000)
+
+
+class ComposeDraftRequest(BaseModel):
+    """拟稿输入；省略语言时由用户指令决定。"""
+
+    model_config = ConfigDict(extra="forbid")
+    account_id: uuid.UUID
+    instruction: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+    language: Literal["zh-CN", "en-US"] | None = None
+    draft: DraftContent | None = None
+    reply_to_message_id: uuid.UUID | None = None
+
+    @field_validator("language", "draft", mode="before")
+    @classmethod
+    def reject_explicit_null(cls, value):
+        if value is None:
+            raise ValueError("可选参数须省略或填写有效值")
+        return value
+
+
 class DraftReplyOut(BaseModel):
     """AI 辅助回复拟稿响应模型（仅作编辑器草稿，不直接发送）。"""
 

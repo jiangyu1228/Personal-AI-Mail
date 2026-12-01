@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -362,6 +363,42 @@ def _benchmark_scenario(
                 print(f"    {line}")
 
 
+def _compare_excerpts(engine, session_factory, workspace_id, scenario, repeats=20):
+    """交替运行相同分页查询，对比有无摘录的结果顺序、语句数和最近秩 P95。"""
+    latencies = {False: [], True: []}
+    counts = {False: set(), True: set()}
+    reference = None
+    statements = 0
+
+    def count_statement(*_args):
+        nonlocal statements
+        statements += 1
+
+    event.listen(engine, "before_cursor_execute", count_statement)
+    try:
+        for index in range(repeats + 1):
+            for enabled in ((False, True) if index % 2 == 0 else (True, False)):
+                statements = 0
+                start = time.perf_counter()
+                with session_factory() as db:
+                    result = list_mail_messages(db, workspace_id=workspace_id,
+                                                include_match_excerpt=enabled, **scenario.kwargs)
+                elapsed = (time.perf_counter() - start) * 1000
+                identity = (result.total, tuple(item.id for item in result.items))
+                if reference is None:
+                    reference = identity
+                if identity != reference:
+                    raise RuntimeError("开关摘录后结果数量或顺序发生变化")
+                if index:
+                    latencies[enabled].append(elapsed)
+                    counts[enabled].add(statements)
+    finally:
+        event.remove(engine, "before_cursor_execute", count_statement)
+    p95 = [sorted(latencies[enabled])[math.ceil(repeats * .95) - 1] for enabled in (False, True)]
+    print(f"[excerpt] {scenario.key} total={reference[0]} sql_off/on={counts[False]}/{counts[True]} "
+          f"p95_ms_off/on={p95[0]:.2f}/{p95[1]:.2f} change={100*(p95[1]/p95[0]-1):.1f}%")
+
+
 def _cleanup_workspace(
     session_factory: sessionmaker[Session], workspace_id: uuid.UUID
 ) -> None:
@@ -398,6 +435,7 @@ def main() -> int:
         action="store_true",
         help="压测完成后保留合成工作区数据（默认自动级联清理）",
     )
+    parser.add_argument("--compare-excerpts", action="store_true", help="在同一批数据上交替比较命中摘录开关")
     args = parser.parse_args()
 
     if args.count < 100:
@@ -465,7 +503,11 @@ def main() -> int:
         ]
 
         for scenario in scenarios:
-            _benchmark_scenario(engine, session_factory, ws_id, scenario)
+            if args.compare_excerpts:
+                if "query" in scenario.kwargs:
+                    _compare_excerpts(engine, session_factory, ws_id, scenario)
+            else:
+                _benchmark_scenario(engine, session_factory, ws_id, scenario)
 
         print("=" * 80)
         print("[done] 所有 PG17 基准压测场景执行完成。")

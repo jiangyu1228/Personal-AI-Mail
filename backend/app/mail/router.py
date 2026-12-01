@@ -63,6 +63,7 @@ def list_messages_endpoint(
     sort_by: MailSortBy = Query(default="received_at_desc"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
+    include_match_excerpt: bool = Query(default=True, description="为当前页的关键词命中返回纯文本摘录"),
 ) -> MailMessagePageOut:
     """分页查询当前工作区的邮件列表，支持多条件组合筛选、回收站与多词联合检索。"""
     return list_mail_messages(
@@ -85,6 +86,7 @@ def list_messages_endpoint(
         sort_by=sort_by,
         page=page,
         page_size=page_size,
+        include_match_excerpt=include_match_excerpt,
     )
 
 
