@@ -191,7 +191,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   @keyframes assistantEnter {
-    from { opacity: 0; transform: translateY(8px); }
+    from { opacity: 0; transform: translateY(12px); }
     to { opacity: 1; transform: translateY(0); }
   }
 
@@ -201,7 +201,8 @@
   }
 
   .assistant-window {
-    animation: assistantEnter 180ms cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+    animation: assistantEnter 220ms cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+    transition: box-shadow 150ms ease-out;
   }
 
   .assistant-chart {
@@ -210,7 +211,7 @@
 
   .assistant-chart-bar {
     transform-origin: left center;
-    animation: assistantBarEnter 240ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+    animation: assistantBarEnter 320ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
   }
 }
 

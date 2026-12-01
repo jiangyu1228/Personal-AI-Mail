@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
-import { ArrowUp, ChartBar, ChevronDown, ChevronLeft, ChevronRight, GripVertical, Mail, PanelRight, PanelRightClose, PenLine, Reply, RotateCcw, Search, Sparkles, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, ChartBar, ChevronDown, ChevronLeft, ChevronRight, GripVertical, Mail, PanelRight, PanelRightClose, PenLine, Reply, RotateCcw, Search, X } from "lucide-react";
 
 import { detectAssistantAction, type AssistantAction } from "@/lib/assistant-actions";
 import { assistantMatchSourceLabels, clampAssistantPosition, summarizeAssistantMatches, type AssistantPosition } from "@/lib/assistant-layout";
@@ -40,7 +40,16 @@ const modes = [
 ] as const;
 
 const desktopAssistant = "(min-width: 768px)";
+const attachmentSearch = "找有附件的邮件";
 const iconButton = "size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-offset-2 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-primary disabled:opacity-40";
+const windowButton = "size-8 shrink-0 items-center justify-center rounded-lg text-slate-300 outline-offset-2 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-sky-300";
+const matchColors: Record<keyof typeof assistantMatchSourceLabels, string> = {
+  body: "bg-primary",
+  subject: "bg-sky-500 dark:bg-sky-400",
+  sender: "bg-indigo-400 dark:bg-indigo-300",
+  ai: "bg-teal-500 dark:bg-teal-400",
+  unlabeled: "bg-muted-foreground/60",
+};
 
 /** 使用布局尺寸夹住浮窗，忽略展开动画造成的瞬时位移。 */
 function visiblePosition(panel: HTMLElement, position: AssistantPosition) {
@@ -70,35 +79,41 @@ function searchChips(query: string, filters: AdvancedFilterState, apply: Assista
   return chips;
 }
 
-/** 条形图以本页邮件总数为分母，收起时保留控件的无障碍关联。 */
+/** 分布条以本页邮件总数为分母，图例以文本标出每种来源及数量。 */
 function MatchChart({ messages, expanded, onToggle }: {
   messages: MailMessageListItem[];
   expanded: boolean;
   onToggle: () => void;
 }) {
   const chartId = useId();
+  const matches = summarizeAssistantMatches(messages);
   return (
-    <div className="rounded-xl border bg-muted/30">
+    <div className="rounded-xl border border-primary/20 bg-accent/50">
       <button type="button" aria-expanded={expanded} aria-controls={chartId} onClick={onToggle}
-        className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-xs outline-offset-2 hover:bg-muted/55 focus-visible:outline-primary">
+        className="flex min-h-10 w-full items-center gap-2 rounded-xl px-3 text-left text-xs outline-offset-2 hover:bg-accent/80 focus-visible:outline-primary">
         <ChartBar aria-hidden="true" className="size-4 text-primary" />
-        <span className="font-semibold">摘录来源</span>
-        <span className="ml-auto text-muted-foreground">本页 {messages.length} 封</span>
+        <span className="text-[13px] font-semibold">摘录来源</span>
+        <span className="ml-auto tabular-nums text-muted-foreground">本页 {messages.length} 封</span>
         <ChevronDown aria-hidden="true" className={`size-4 text-muted-foreground motion-safe:transition-transform ${expanded ? "rotate-180" : ""}`} />
       </button>
       <div id={chartId} hidden={!expanded}>
-        {expanded && <ul aria-label="当前页摘录来源" className="assistant-chart space-y-2.5 border-t border-border/70 px-3 py-3">
-          {summarizeAssistantMatches(messages).map(({ source, label, count }) => (
-            <li key={source} className="grid grid-cols-[4rem_1fr_2.5rem] items-center gap-2 text-xs">
-              <span>{label}</span>
-              <span aria-hidden="true" className="h-1.5 overflow-hidden rounded-full bg-muted">
-                <span className={`assistant-chart-bar block h-full rounded-full ${source === "unlabeled" ? "bg-muted-foreground/55" : "bg-primary/80"}`}
-                  style={{ width: `${count / messages.length * 100}%` }} />
-              </span>
-              <span className="text-right tabular-nums text-muted-foreground">{count} 封</span>
-            </li>
-          ))}
-        </ul>}
+        {expanded && <div className="assistant-chart space-y-3 border-t border-primary/10 px-3 py-3">
+          <div aria-hidden="true" className="overflow-hidden rounded-full bg-muted">
+            <div className="assistant-chart-bar flex h-3">
+              {matches.map(({ source, count }) => <span key={source} className={`shrink-0 ${matchColors[source]}`}
+                style={{ width: `${count / messages.length * 100}%` }} />)}
+            </div>
+          </div>
+          <ul aria-label="当前页摘录来源" className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+            {matches.map(({ source, label, count }) => (
+              <li key={source} className="flex items-center gap-1.5">
+                <span aria-hidden="true" className={`size-2 shrink-0 rounded-sm ${matchColors[source]}`} />
+                <span>{label}</span>
+                <span className="ml-auto whitespace-nowrap tabular-nums text-muted-foreground">{count} 封</span>
+              </li>
+            ))}
+          </ul>
+        </div>}
       </div>
     </div>
   );
@@ -113,7 +128,7 @@ export function MailAssistant(props: AssistantProps) {
   const [mode, setMode] = useState<AssistantAction | null>(null);
   const [input, setInput] = useState("");
   const [searched, setSearched] = useState(false);
-  const [chartOpen, setChartOpen] = useState(false);
+  const [chartOpen, setChartOpen] = useState(true);
   const [notice, setNotice] = useState("");
   const [history, setHistory] = useState<string[]>([]);
   const [replacement, setReplacement] = useState<{ query: string; filters: AdvancedFilterState } | null>(null);
@@ -251,6 +266,14 @@ export function MailAssistant(props: AssistantProps) {
     applySearch(text, parseAssistantSearch(text));
   }
 
+  /** 新提交的助手搜索重新展示图表，分页和移除单个筛选则保留展开状态。 */
+  function runSearch(text: string, nextQuery: string, nextFilters: AdvancedFilterState) {
+    onSearch(nextQuery, nextFilters);
+    setSearched(true);
+    setChartOpen(true);
+    remember(text);
+  }
+
   /** 逐一解决互斥条件，再与收件箱现有筛选比较。 */
   function applySearch(text: string, parsed: AssistantSearchResult) {
     if (parsed.choices?.length) {
@@ -276,17 +299,18 @@ export function MailAssistant(props: AssistantProps) {
       setReplacement({ query: parsed.query, filters: next });
       return;
     }
-    onSearch(parsed.query, next);
-    setSearched(true);
-    remember(text);
+    runSearch(text, parsed.query, next);
   }
 
   if (obscured) return null;
   if (!open) return (
     <button type="button" ref={trigger} aria-label="打开邮件助手" aria-expanded={false}
       onClick={() => setOpen(true)}
-      className="btn-primary-glow fixed right-4 bottom-5 z-30 inline-flex h-11 items-center gap-2 rounded-full px-4 text-sm font-semibold text-white shadow-lg outline-offset-2 focus-visible:outline-primary motion-safe:transition-transform motion-safe:hover:-translate-y-0.5 motion-safe:active:translate-y-0">
-      <Sparkles aria-hidden="true" className="size-4" /> 邮件助手
+      className="fixed bottom-5 right-4 z-30 inline-flex h-11 items-center gap-2 rounded-xl border border-white/20 bg-slate-900 pl-1.5 pr-3 text-sm font-semibold text-white shadow-lg outline-offset-2 hover:bg-slate-800 focus-visible:outline-primary motion-safe:transition-transform motion-safe:hover:-translate-y-0.5 motion-safe:active:translate-y-0 dark:bg-slate-950 dark:hover:bg-slate-900">
+      <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-blue-400/20 text-blue-200">
+        <Mail aria-hidden="true" className="size-4" />
+      </span>
+      邮件助手
     </button>
   );
 
@@ -299,51 +323,54 @@ export function MailAssistant(props: AssistantProps) {
   return (
     <aside ref={panelRef} aria-label="邮件助手" data-dragging={dragging} style={movedStyle} onKeyDown={(event) => {
       if (event.key === "Escape") { event.stopPropagation(); close(); }
-    }} className={`assistant-window fixed inset-x-0 bottom-0 z-30 flex max-h-[80dvh] flex-col overflow-hidden rounded-t-2xl border bg-card text-card-foreground shadow-2xl md:rounded-2xl ${
+    }} className={`assistant-window group fixed inset-x-0 bottom-0 z-30 flex max-h-[80dvh] flex-col overflow-hidden rounded-t-2xl border bg-card text-card-foreground shadow-2xl md:rounded-2xl ${
       pinned ? "md:static md:z-auto md:h-full md:max-h-full md:w-80 md:shrink-0 md:shadow-lg xl:w-96"
         : `md:w-[416px] md:max-h-[min(720px,calc(100dvh_-_40px))] ${
           movedStyle ? "md:left-[var(--assistant-left)] md:top-[var(--assistant-top)] md:right-auto md:bottom-auto"
             : "md:left-auto md:right-5 md:bottom-5"
         }`
     }`}>
-      <header className="flex shrink-0 items-center gap-1 border-b border-border/70 px-3 py-3 md:px-4">
+      <header className="flex min-h-16 shrink-0 items-center gap-1 border-b border-white/10 bg-slate-900 px-3 py-3 text-white dark:bg-slate-950 md:px-4">
         <div onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
           onPointerCancel={endDrag} onLostPointerCapture={endDrag}
-          className={`flex min-w-0 flex-1 items-center gap-2.5 ${pinned ? "" : "md:touch-none md:select-none md:cursor-grab"} ${dragging ? "md:cursor-grabbing" : ""}`}>
+          className={`flex min-w-0 flex-1 items-center gap-2 ${pinned ? "" : "md:touch-none md:select-none"} ${
+            pinned ? "" : dragging ? "md:cursor-grabbing" : "md:cursor-grab"
+          }`}>
+          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-blue-400/20 text-blue-200">
+            <Mail aria-hidden="true" className="size-[18px]" />
+          </span>
+          <h2 className="truncate text-base font-semibold">邮件助手</h2>
           {!pinned && <>
-            <button type="button" ref={gripRef} aria-label="移动邮件助手" aria-describedby={gripHintId}
+            <button type="button" ref={gripRef} aria-label="拖动邮件助手" aria-describedby={gripHintId}
               aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home"
               title="拖动移动，方向键调整，Home 复位" onKeyDown={moveWithKeyboard}
-              className={`${iconButton} -ml-1 hidden cursor-inherit md:inline-flex`}>
+              className="ml-1 hidden h-8 shrink-0 cursor-inherit items-center gap-0.5 rounded-lg border border-white/20 bg-white/10 px-1.5 text-xs font-medium text-slate-100 outline-offset-2 transition-colors hover:bg-white/20 focus-visible:outline-sky-300 group-data-[dragging=true]:bg-white/20 md:inline-flex">
               <GripVertical aria-hidden="true" className="size-4" />
+              拖动
             </button>
             <span id={gripHintId} className="sr-only">用方向键移动浮窗，按 Home 返回默认位置。</span>
           </>}
-          <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-accent text-primary">
-            <Sparkles aria-hidden="true" className="size-[18px]" />
-          </span>
-          <h2 className="truncate text-base font-semibold">邮件助手</h2>
         </div>
-        {props.hasDraft && <button type="button" onClick={props.onResumeDraft} className="shrink-0 rounded-lg px-1.5 py-2 text-xs text-primary hover:underline">继续草稿</button>}
+        {props.hasDraft && <button type="button" onClick={props.onResumeDraft} className="shrink-0 rounded-lg px-1.5 py-2 text-xs text-blue-200 outline-offset-2 hover:underline focus-visible:outline-sky-300">继续草稿</button>}
         {!pinned && position && <button type="button" aria-label="恢复默认位置" title="恢复默认位置" onClick={() => {
           setPosition(null);
           gripRef.current?.focus({ preventScroll: true });
-        }} className={`${iconButton} hidden md:inline-flex`}>
+        }} className={`${windowButton} hidden md:inline-flex`}>
           <RotateCcw aria-hidden="true" className="size-4" />
         </button>}
-        <button type="button" onClick={() => setPinned(!pinned)} aria-label={pinned ? "切换为浮窗" : "固定到侧栏"} title={pinned ? "切换为浮窗" : "固定到侧栏"} className={`${iconButton} hidden md:inline-flex`}>
+        <button type="button" onClick={() => setPinned(!pinned)} aria-label={pinned ? "切换为浮窗" : "固定到侧栏"} title={pinned ? "切换为浮窗" : "固定到侧栏"} className={`${windowButton} hidden md:inline-flex`}>
           {pinned ? <PanelRightClose className="size-4" /> : <PanelRight className="size-4" />}
         </button>
-        <button type="button" aria-label="收起邮件助手" title="收起邮件助手" onClick={close} className={`${iconButton} inline-flex`}><X aria-hidden="true" className="size-4" /></button>
+        <button type="button" aria-label="收起邮件助手" title="收起邮件助手" onClick={close} className={`${windowButton} inline-flex`}><X aria-hidden="true" className="size-4" /></button>
       </header>
       <div className="flex min-h-0 flex-col overflow-y-auto overscroll-contain pb-[max(1rem,env(safe-area-inset-bottom))]">
         <div className="shrink-0 space-y-3 px-4 pt-4">
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-muted/65 p-1" role="group" aria-label="选择助手操作">
+          <div className="grid grid-cols-3 gap-1 rounded-xl border bg-muted/50 p-1" role="group" aria-label="选择助手操作">
             {modes.map(({ key, label, icon: Icon }) => (
               <button type="button" key={key} aria-pressed={mode === key} onClick={() => {
                 setMode(mode === key ? null : key); setNotice(""); setReplacement(null); inputRef.current?.focus();
-              }} className={`inline-flex h-9 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-xs font-medium outline-offset-2 transition-colors focus-visible:outline-primary ${
-                mode === key ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:bg-card/65 hover:text-foreground"
+              }} className={`inline-flex h-9 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-[13px] font-medium outline-offset-2 transition-colors focus-visible:outline-primary ${
+                mode === key ? "bg-card text-primary shadow-sm ring-1 ring-primary/20" : "text-muted-foreground hover:bg-card/70 hover:text-foreground"
               }`}>
                 <Icon className="size-4 shrink-0" aria-hidden="true" />{label}
               </button>
@@ -384,10 +411,20 @@ export function MailAssistant(props: AssistantProps) {
             {notice && <p role="status" className="text-xs text-muted-foreground">{notice}</p>}
             {replacement && <div role="status" className="space-y-1 text-xs">
               <p>新要求与当前筛选条件不同。新条件为 {searchChips(replacement.query, replacement.filters, onSearch).map((chip) => chip.label).join("、")}。</p>
-              <button type="button" className="mr-3 text-primary" onClick={() => { onSearch(replacement.query, replacement.filters); setSearched(true); remember(input.trim()); }}>采用新条件</button>
+              <button type="button" className="mr-3 text-primary" onClick={() => runSearch(input.trim(), replacement.query, replacement.filters)}>采用新条件</button>
               <button type="button" onClick={() => setReplacement(null)}>保留现有筛选</button>
             </div>}
           </form>
+          {!searched && !history.length && !input.trim() && (!mode || mode === "search") &&
+            <button type="button" onClick={() => {
+              inputRef.current?.focus({ preventScroll: true });
+              setInput(attachmentSearch);
+              applySearch(attachmentSearch, parseAssistantSearch(attachmentSearch));
+            }} className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border bg-muted/40 px-2.5 text-xs font-medium text-foreground outline-offset-2 transition-colors hover:border-primary/40 hover:bg-accent focus-visible:outline-primary">
+              <Search aria-hidden="true" className="size-3.5 text-primary" />
+              {attachmentSearch}
+              <ArrowUpRight aria-hidden="true" className="size-3.5 text-muted-foreground" />
+            </button>}
         </div>
         {(searched || history.length > 0) && <div className="min-h-16 space-y-3 overflow-y-auto px-4 pt-3">
           {searched && <section aria-label="助手搜索结果" className="space-y-2">
@@ -411,7 +448,7 @@ export function MailAssistant(props: AssistantProps) {
                   </span>}
                 </div>
                 {props.messages.length > 0 && <>
-                  <MatchChart messages={props.messages} expanded={chartOpen} onToggle={() => setChartOpen(!chartOpen)} />
+                  <MatchChart messages={props.messages} expanded={chartOpen} onToggle={() => setChartOpen((previous) => !previous)} />
                   <ul className="divide-y rounded-xl border">{props.messages.map((message) => {
                     const excerpt = message.match_excerpt;
                     const snippet = excerpt?.text || message.snippet || message.ai_summary;
