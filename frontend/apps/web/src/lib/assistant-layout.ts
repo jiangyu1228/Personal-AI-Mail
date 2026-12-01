@@ -10,7 +10,7 @@ interface Size {
   height: number;
 }
 
-/** 桌面浮窗保留 12px 边距，空间不足时优先保留标题区。 */
+/** 图标和浮窗保留 12px 边距，空间不足时优先保留左上角。 */
 export function clampAssistantPosition(position: AssistantPosition, panel: Size, viewport: Size): AssistantPosition {
   const margin = 12;
   return {
