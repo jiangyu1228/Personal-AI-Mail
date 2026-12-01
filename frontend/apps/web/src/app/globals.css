@@ -185,6 +185,7 @@
   }
 }
 
+.assistant-launcher[data-dragging="true"],
 .assistant-window[data-dragging="true"] {
   box-shadow: 0 20px 54px -14px rgb(15 23 42 / 0.48), 0 0 0 1px hsl(var(--primary) / 0.32);
 }

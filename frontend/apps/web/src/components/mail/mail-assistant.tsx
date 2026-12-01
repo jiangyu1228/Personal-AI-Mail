@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
-import { ArrowUp, ArrowUpRight, ChartBar, ChevronDown, ChevronLeft, ChevronRight, GripVertical, Mail, PanelRight, PanelRightClose, PenLine, Reply, RotateCcw, Search, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, ChartBar, ChevronDown, ChevronLeft, ChevronRight, GripVertical, Mail, Maximize2, Minimize2, Minus, PanelRight, PanelRightClose, PenLine, Reply, Search, X } from "lucide-react";
 
 import { detectAssistantAction, type AssistantAction } from "@/lib/assistant-actions";
 import { assistantMatchSourceLabels, clampAssistantPosition, summarizeAssistantMatches, type AssistantPosition } from "@/lib/assistant-layout";
@@ -40,9 +40,10 @@ const modes = [
 ] as const;
 
 const desktopAssistant = "(min-width: 768px)";
+const dragThreshold = 6;
 const attachmentSearch = "找有附件的邮件";
 const iconButton = "size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-offset-2 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-primary disabled:opacity-40";
-const windowButton = "size-8 shrink-0 items-center justify-center rounded-lg text-slate-300 outline-offset-2 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-sky-300";
+const windowButton = "size-10 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-offset-2 transition-colors hover:bg-primary/10 hover:text-foreground focus-visible:outline-primary md:size-8";
 const matchColors: Record<keyof typeof assistantMatchSourceLabels, string> = {
   body: "bg-primary",
   subject: "bg-sky-500 dark:bg-sky-400",
@@ -51,11 +52,11 @@ const matchColors: Record<keyof typeof assistantMatchSourceLabels, string> = {
   unlabeled: "bg-muted-foreground/60",
 };
 
-/** 使用布局尺寸夹住浮窗，忽略展开动画造成的瞬时位移。 */
-function visiblePosition(panel: HTMLElement, position: AssistantPosition) {
+/** 根据布局尺寸限制图标或窗口的位置，忽略动画造成的瞬时位移。 */
+function visiblePosition(target: HTMLElement, position: AssistantPosition) {
   return clampAssistantPosition(
     position,
-    { width: panel.offsetWidth, height: panel.offsetHeight },
+    { width: target.offsetWidth, height: target.offsetHeight },
     { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight },
   );
 }
@@ -119,11 +120,13 @@ function MatchChart({ messages, expanded, onToggle }: {
   );
 }
 
-/** 浮窗、侧栏与手机底部面板共享同一份页面内会话，审批和邮件详情留在既有界面。 */
+/** 图标、浮窗和侧栏共享页面内会话，审批和邮件详情通过收件箱的既有入口处理。 */
 export function MailAssistant(props: AssistantProps) {
   const [open, setOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
-  const [position, setPosition] = useState<AssistantPosition | null>(null);
+  const [maximized, setMaximized] = useState(false);
+  const [launcherPosition, setLauncherPosition] = useState<AssistantPosition | null>(null);
+  const [windowPosition, setWindowPosition] = useState<AssistantPosition | null>(null);
   const [dragging, setDragging] = useState(false);
   const [mode, setMode] = useState<AssistantAction | null>(null);
   const [input, setInput] = useState("");
@@ -135,86 +138,123 @@ export function MailAssistant(props: AssistantProps) {
   const [pendingChoices, setPendingChoices] = useState<{text: string; parsed: AssistantSearchResult} | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const panelRef = useRef<HTMLElement>(null);
-  const gripRef = useRef<HTMLButtonElement>(null);
-  const drag = useRef<{ pointerId: number; x: number; y: number; start: AssistantPosition } | null>(null);
-  const gripHintId = useId();
+  const panelRef = useRef<HTMLDialogElement>(null);
+  const drag = useRef<{ pointerId: number; x: number; y: number; position: AssistantPosition; moved: boolean } | null>(null);
+  const draggedLauncher = useRef(false);
   const { selected, filters, query, onSearch, obscured } = props;
-  const floating = open && !obscured && !pinned;
-
-  useEffect(() => {
-    if (open && !obscured) inputRef.current?.focus({ preventScroll: true });
-  }, [open, obscured]);
+  const movable = !obscured && (!open || (!pinned && !maximized));
+  const movableRef = open ? panelRef : trigger;
+  const setPosition = open ? setWindowPosition : setLauncherPosition;
+  const windowAnchor = open && movable ? launcherPosition : null;
 
   useLayoutEffect(() => {
     const panel = panelRef.current;
-    if (!floating || !panel) {
-      drag.current = null;
-      setDragging(false);
-      return;
+    if (!panel || !open || obscured) return;
+    const focused = document.activeElement;
+    if (panel.open) panel.close();
+    if (maximized) panel.showModal();
+    else panel.show();
+    if (focused instanceof HTMLElement && panel.contains(focused)) {
+      focused.focus({ preventScroll: true });
     }
+  }, [maximized, obscured, open]);
+
+  useEffect(() => {
+    if (open && !obscured && window.matchMedia(desktopAssistant).matches) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [open, obscured]);
+
+  useLayoutEffect(() => {
+    drag.current = null;
+    setDragging(false);
+    const target = movableRef.current;
+    if (!movable || !target) return;
     const desktop = window.matchMedia(desktopAssistant);
     const fitPosition = () => {
-      if (!desktop.matches) {
+      if (open && !desktop.matches) {
         drag.current = null;
         setDragging(false);
         return;
       }
+      if (drag.current?.moved) {
+        drag.current.position = visiblePosition(target, drag.current.position);
+      }
       setPosition((previous) => {
-        if (!previous) return previous;
-        const fitted = visiblePosition(panel, previous);
-        return fitted.left === previous.left && fitted.top === previous.top ? previous : fitted;
+        const preferred = previous ?? windowAnchor;
+        if (!preferred) return null;
+        const fitted = visiblePosition(target, preferred);
+        return previous && fitted.left === previous.left && fitted.top === previous.top ? previous : fitted;
       });
     };
     fitPosition();
     const observer = new ResizeObserver(fitPosition);
-    observer.observe(panel);
+    observer.observe(target);
     window.addEventListener("resize", fitPosition);
     return () => {
       observer.disconnect();
       window.removeEventListener("resize", fitPosition);
     };
-  }, [floating]);
+  }, [movable, movableRef, open, setPosition, windowAnchor]);
 
-  /** 捕获主指针，确保拖出标题栏后仍可以继续移动。 */
-  function startDrag(event: PointerEvent<HTMLDivElement>) {
-    const panel = panelRef.current;
-    if (!panel || pinned || !window.matchMedia(desktopAssistant).matches || !event.isPrimary || event.button !== 0) return;
-    const { left, top } = panel.getBoundingClientRect();
-    drag.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, start: { left, top } };
+  /** 捕获主指针，使拖动可以连续越过图标或标题区域。 */
+  function startDrag(event: PointerEvent<HTMLElement>) {
+    const target = movableRef.current;
+    if (!target || !movable || drag.current || !event.isPrimary || event.button !== 0) return;
+    if (open && !window.matchMedia(desktopAssistant).matches) return;
+    if (!open) draggedLauncher.current = false;
+    drag.current = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      position: { left: target.offsetLeft, top: target.offsetTop },
+      moved: false,
+    };
     event.currentTarget.setPointerCapture(event.pointerId);
-    setDragging(true);
   }
 
-  /** 每次从可见位置应用指针增量，使贴边后反向拖动也立即跟随。 */
-  function moveDrag(event: PointerEvent<HTMLDivElement>) {
+  /** 越过阈值后从可见位置应用指针增量，贴边后反向拖动也会立即跟随。 */
+  function moveDrag(event: PointerEvent<HTMLElement>) {
     const pointer = drag.current;
-    const panel = panelRef.current;
-    if (!pointer || pointer.pointerId !== event.pointerId || !panel) return;
+    const target = movableRef.current;
+    if (!pointer || pointer.pointerId !== event.pointerId || !target) return;
     const deltaX = event.clientX - pointer.x;
     const deltaY = event.clientY - pointer.y;
+    if (!pointer.moved) {
+      if (Math.hypot(deltaX, deltaY) < dragThreshold) return;
+      pointer.moved = true;
+      if (!open) draggedLauncher.current = true;
+      setDragging(true);
+    }
     pointer.x = event.clientX;
     pointer.y = event.clientY;
-    setPosition((previous) => {
-      const { left, top } = previous ?? pointer.start;
-      return visiblePosition(panel, { left: left + deltaX, top: top + deltaY });
+    pointer.position = visiblePosition(target, {
+      left: pointer.position.left + deltaX,
+      top: pointer.position.top + deltaY,
     });
+    setPosition(pointer.position);
   }
 
-  /** 松开、取消或失去捕获时保留最后一次可见位置。 */
-  function endDrag(event: PointerEvent<HTMLDivElement>) {
-    if (drag.current?.pointerId !== event.pointerId) return;
+  /** 保留最后的拖动位置，短距离移动时只在图标内松手才视作点击。 */
+  function endDrag(event: PointerEvent<HTMLElement>) {
+    const pointer = drag.current;
+    if (pointer?.pointerId !== event.pointerId) return;
+    if (!open && !pointer.moved && event.type === "pointerup") {
+      const bounds = event.currentTarget.getBoundingClientRect();
+      draggedLauncher.current = event.clientX < bounds.left || event.clientX >= bounds.right
+        || event.clientY < bounds.top || event.clientY >= bounds.bottom;
+    }
     drag.current = null;
     setDragging(false);
   }
 
-  /** 在移动手柄上用方向键调整位置，Home 返回右下角。 */
+  /** 方向键移动当前图标或窗口，Home 恢复入口默认位置或窗口起点。 */
   function moveWithKeyboard(event: KeyboardEvent<HTMLButtonElement>) {
-    const panel = panelRef.current;
-    if (!panel) return;
+    const target = movableRef.current;
+    if (!target) return;
     if (event.key === "Home") {
       event.preventDefault();
-      setPosition(null);
+      setPosition(windowAnchor ? visiblePosition(target, windowAnchor) : null);
       return;
     }
     const offsets = {
@@ -225,12 +265,17 @@ export function MailAssistant(props: AssistantProps) {
     };
     if (!Object.hasOwn(offsets, event.key)) return;
     event.preventDefault();
-    const { left, top } = panel.getBoundingClientRect();
     const offset = offsets[event.key as keyof typeof offsets];
-    setPosition(visiblePosition(panel, { left: left + offset.left, top: top + offset.top }));
+    setPosition(visiblePosition(target, { left: target.offsetLeft + offset.left, top: target.offsetTop + offset.top }));
   }
 
-  function close() {
+  /** 关闭时重置窗口尺寸和位置，最小化则保留布局及当前要求。 */
+  function hideWindow(resetLayout: boolean) {
+    if (resetLayout) {
+      setMaximized(false);
+      setPinned(false);
+      setWindowPosition(null);
+    }
     setOpen(false);
     requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
   }
@@ -305,65 +350,82 @@ export function MailAssistant(props: AssistantProps) {
   if (obscured) return null;
   if (!open) return (
     <button type="button" ref={trigger} aria-label="打开邮件助手" aria-expanded={false}
-      onClick={() => setOpen(true)}
-      className="fixed bottom-5 right-4 z-30 inline-flex h-11 items-center gap-2 rounded-xl border border-white/20 bg-slate-900 pl-1.5 pr-3 text-sm font-semibold text-white shadow-lg outline-offset-2 hover:bg-slate-800 focus-visible:outline-primary motion-safe:transition-transform motion-safe:hover:-translate-y-0.5 motion-safe:active:translate-y-0 dark:bg-slate-950 dark:hover:bg-slate-900">
-      <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-blue-400/20 text-blue-200">
-        <Mail aria-hidden="true" className="size-4" />
-      </span>
-      邮件助手
+      aria-description="拖动图标或使用方向键移动，按 Home 复位。"
+      aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home"
+      data-dragging={dragging}
+      style={launcherPosition ? { ...launcherPosition, right: "auto", bottom: "auto" } : undefined}
+      onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
+      onPointerCancel={endDrag} onLostPointerCapture={endDrag} onKeyDown={moveWithKeyboard}
+      onClick={(event) => {
+        if (event.detail > 0 && draggedLauncher.current) return;
+        setOpen(true);
+      }}
+      className="assistant-launcher group fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-30 inline-grid size-12 cursor-grab touch-none select-none place-items-center rounded-full border border-primary/30 bg-primary text-primary-foreground shadow-lg shadow-primary/25 outline-offset-2 transition-colors hover:bg-primary/90 focus-visible:outline-primary data-[dragging=true]:cursor-grabbing">
+      <Mail aria-hidden="true" className="pointer-events-none size-5 motion-safe:transition-transform motion-safe:group-active:scale-90" />
     </button>
   );
 
   const chips = searchChips(query, filters, onSearch);
   const searchTerms = splitSearchTerms(query);
-  const movedStyle = floating && position ? ({
-    "--assistant-left": `${position.left}px`,
-    "--assistant-top": `${position.top}px`,
+  const floating = !maximized && !pinned;
+  const movedStyle = floating && windowPosition ? ({
+    "--assistant-left": `${windowPosition.left}px`,
+    "--assistant-top": `${windowPosition.top}px`,
   } as CSSProperties) : undefined;
+  const compactLayout = `inset-x-0 bottom-0 h-[max(20rem,50dvh)] max-h-[85dvh] w-full rounded-t-2xl md:rounded-2xl ${
+    pinned ? "md:static md:z-auto md:h-full md:max-h-full md:w-80 md:shrink-0 md:shadow-lg xl:w-96"
+      : `md:w-[50vw] md:max-h-[calc(100dvh_-_24px)] ${
+        movedStyle ? "md:left-[var(--assistant-left)] md:top-[var(--assistant-top)] md:right-auto md:bottom-auto"
+          : "md:left-auto md:right-4 md:bottom-4"
+      }`
+  }`;
   return (
-    <aside ref={panelRef} aria-label="邮件助手" data-dragging={dragging} style={movedStyle} onKeyDown={(event) => {
-      if (event.key === "Escape") { event.stopPropagation(); close(); }
-    }} className={`assistant-window group fixed inset-x-0 bottom-0 z-30 flex max-h-[80dvh] flex-col overflow-hidden rounded-t-2xl border bg-card text-card-foreground shadow-2xl md:rounded-2xl ${
-      pinned ? "md:static md:z-auto md:h-full md:max-h-full md:w-80 md:shrink-0 md:shadow-lg xl:w-96"
-        : `md:w-[416px] md:max-h-[min(720px,calc(100dvh_-_40px))] ${
-          movedStyle ? "md:left-[var(--assistant-left)] md:top-[var(--assistant-top)] md:right-auto md:bottom-auto"
-            : "md:left-auto md:right-5 md:bottom-5"
-        }`
+    <dialog ref={panelRef} aria-label="邮件助手" data-dragging={dragging} style={movedStyle} onKeyDown={(event) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      event.preventDefault();
+      hideWindow(true);
+    }} onCancel={(event) => {
+      event.preventDefault();
+      hideWindow(true);
+    }} className={`assistant-window group fixed z-30 m-0 hidden flex-col overflow-hidden border bg-card p-0 text-card-foreground shadow-2xl outline-none open:flex ${
+      maximized ? "inset-3 h-[calc(100dvh_-_24px)] max-h-none w-[calc(100dvw_-_24px)] max-w-none rounded-2xl backdrop:bg-background/60" : compactLayout
     }`}>
-      <header className="flex min-h-16 shrink-0 items-center gap-1 border-b border-white/10 bg-slate-900 px-3 py-3 text-white dark:bg-slate-950 md:px-4">
+      <header className="flex min-h-14 shrink-0 items-center gap-1 border-b border-border bg-accent/50 px-3 py-2 md:px-4">
         <div onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
           onPointerCancel={endDrag} onLostPointerCapture={endDrag}
-          className={`flex min-w-0 flex-1 items-center gap-2 ${pinned ? "" : "md:touch-none md:select-none"} ${
-            pinned ? "" : dragging ? "md:cursor-grabbing" : "md:cursor-grab"
+          className={`flex min-w-0 flex-1 items-center gap-2 ${floating ? "md:touch-none md:select-none" : ""} ${
+            floating ? dragging ? "md:cursor-grabbing" : "md:cursor-grab" : ""
           }`}>
-          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-blue-400/20 text-blue-200">
-            <Mail aria-hidden="true" className="size-[18px]" />
+          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
+            <Mail aria-hidden="true" className="size-4" />
           </span>
           <h2 className="truncate text-base font-semibold">邮件助手</h2>
-          {!pinned && <>
-            <button type="button" ref={gripRef} aria-label="拖动邮件助手" aria-describedby={gripHintId}
+          {floating && <button type="button" aria-label="拖动邮件助手"
+              aria-description="用方向键移动浮窗，按 Home 返回打开位置。"
               aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home"
               title="拖动移动，方向键调整，Home 复位" onKeyDown={moveWithKeyboard}
-              className="ml-1 hidden h-8 shrink-0 cursor-inherit items-center gap-0.5 rounded-lg border border-white/20 bg-white/10 px-1.5 text-xs font-medium text-slate-100 outline-offset-2 transition-colors hover:bg-white/20 focus-visible:outline-sky-300 group-data-[dragging=true]:bg-white/20 md:inline-flex">
+              className={`${windowButton} hidden cursor-inherit group-data-[dragging=true]:bg-primary/10 md:inline-flex`}>
               <GripVertical aria-hidden="true" className="size-4" />
-              拖动
-            </button>
-            <span id={gripHintId} className="sr-only">用方向键移动浮窗，按 Home 返回默认位置。</span>
-          </>}
+            </button>}
         </div>
-        {props.hasDraft && <button type="button" onClick={props.onResumeDraft} className="shrink-0 rounded-lg px-1.5 py-2 text-xs text-blue-200 outline-offset-2 hover:underline focus-visible:outline-sky-300">继续草稿</button>}
-        {!pinned && position && <button type="button" aria-label="恢复默认位置" title="恢复默认位置" onClick={() => {
-          setPosition(null);
-          gripRef.current?.focus({ preventScroll: true });
-        }} className={`${windowButton} hidden md:inline-flex`}>
-          <RotateCcw aria-hidden="true" className="size-4" />
+        {props.hasDraft && <button type="button" onClick={props.onResumeDraft} className="shrink-0 rounded-lg px-1.5 py-2 text-xs text-primary outline-offset-2 hover:underline focus-visible:outline-primary">继续草稿</button>}
+        {!maximized && <button type="button" onClick={() => setPinned(!pinned)} aria-label={pinned ? "切换为浮窗" : "固定到侧栏"} title={pinned ? "切换为浮窗" : "固定到侧栏"} className={`${windowButton} hidden md:inline-flex`}>
+          {pinned ? <PanelRightClose aria-hidden="true" className="size-4" /> : <PanelRight aria-hidden="true" className="size-4" />}
         </button>}
-        <button type="button" onClick={() => setPinned(!pinned)} aria-label={pinned ? "切换为浮窗" : "固定到侧栏"} title={pinned ? "切换为浮窗" : "固定到侧栏"} className={`${windowButton} hidden md:inline-flex`}>
-          {pinned ? <PanelRightClose className="size-4" /> : <PanelRight className="size-4" />}
+        <button type="button" aria-label="最小化邮件助手" title="最小化邮件助手" onClick={() => hideWindow(false)} className={`${windowButton} inline-flex`}>
+          <Minus aria-hidden="true" className="size-4" />
         </button>
-        <button type="button" aria-label="收起邮件助手" title="收起邮件助手" onClick={close} className={`${windowButton} inline-flex`}><X aria-hidden="true" className="size-4" /></button>
+        <button type="button" aria-label={maximized ? "还原邮件助手尺寸" : "最大化邮件助手"}
+          title={maximized ? "还原邮件助手尺寸" : "最大化邮件助手"}
+          onClick={() => setMaximized(!maximized)} className={`${windowButton} inline-flex`}>
+          {maximized ? <Minimize2 aria-hidden="true" className="size-4" /> : <Maximize2 aria-hidden="true" className="size-4" />}
+        </button>
+        <button type="button" aria-label="关闭邮件助手" title="关闭邮件助手" onClick={() => hideWindow(true)} className={`${windowButton} inline-flex hover:bg-destructive/10 hover:text-destructive`}>
+          <X aria-hidden="true" className="size-4" />
+        </button>
       </header>
-      <div className="flex min-h-0 flex-col overflow-y-auto overscroll-contain pb-[max(1rem,env(safe-area-inset-bottom))]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain pb-[max(1rem,env(safe-area-inset-bottom))]">
         <div className="shrink-0 space-y-3 px-4 pt-4">
           <div className="grid grid-cols-3 gap-1 rounded-xl border bg-muted/50 p-1" role="group" aria-label="选择助手操作">
             {modes.map(({ key, label, icon: Icon }) => (
@@ -482,6 +544,6 @@ export function MailAssistant(props: AssistantProps) {
           </details>}
         </div>}
       </div>
-    </aside>
+    </dialog>
   );
 }
