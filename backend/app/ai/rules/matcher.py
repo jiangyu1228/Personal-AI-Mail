@@ -92,8 +92,9 @@ def evaluate_filter_rules(
     subject: str,
     body_text: str,
     rules: Sequence[RuleCandidate],
+    additional_keyword_texts: Sequence[str] = (),
 ) -> RuleMatchResult:
-    """按顺序评估启用的拦截规则，命中首条规则即返回 blocked=True。"""
+    """按顺序评估启用规则，附加外发文本逐字段仅参与关键词匹配。"""
     sender_raw = (sender or "").strip().lower()
     sender_emails = extract_sender_emails(sender)
     if not sender_emails and sender_raw:
@@ -103,8 +104,8 @@ def evaluate_filter_rules(
         for addr in sender_emails
         if "@" in addr
     ]
-    subject_lower = (subject or "").lower()
-    body_lower = (body_text or "").lower()
+    keyword_texts = [(subject or "").lower(), (body_text or "").lower()]
+    keyword_texts.extend(text.lower() for text in additional_keyword_texts)
 
     for rule in rules:
         if not rule.is_enabled:
@@ -130,7 +131,7 @@ def evaluate_filter_rules(
                     for dom in sender_domains
                 )
         elif rule.rule_type == "keyword_block":
-            matched = pat in subject_lower or pat in body_lower
+            matched = any(pat in text for text in keyword_texts)
 
         if matched:
             return RuleMatchResult(

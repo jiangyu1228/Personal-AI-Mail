@@ -12,10 +12,22 @@ _KV_SENSITIVE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _BEARER_PATTERN = re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_PRIVATE_QUERY_PATHS = ("/accounts/gmail/oauth/callback", "/mail/messages")
+_URL_WITH_QUERY = re.compile(r"""/[^\s?"<>]*\?[^\s"<>]*?(?='?(?:[\s"<>]|$))""")
+
+
+def _without_private_query(target: str) -> str:
+    """按解码后的路由识别敏感端点，保留原始路径和挂载前缀。"""
+    path, separator, _ = target.partition("?")
+    if separator and unquote(path).rstrip("/").endswith(_PRIVATE_QUERY_PATHS):
+        return path
+    return target
 
 
 def redact_text(value: str) -> str:
-    """对文本中的敏感凭据键值及 Bearer Token 进行脱敏替换。"""
+    """移除敏感端点的完整查询串并遮蔽凭据，保留 URL 后的 HTTP 元数据。"""
+    if "?" in value:
+        value = _URL_WITH_QUERY.sub(lambda match: _without_private_query(match[0]), value)
     masked = _BEARER_PATTERN.sub("Bearer ***REDACTED***", value)
     return _KV_SENSITIVE_PATTERN.sub(r"\1=***REDACTED***", masked)
 
@@ -34,6 +46,12 @@ class RedactingFilter(logging.Filter):
             rendered = str(record.msg)
         record.msg = redact_text(rendered)
         record.args = None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = redact_text(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact_text(record.stack_info)
         return True
 
 
@@ -46,16 +64,12 @@ class RequestIdFilter(logging.Filter):
 
 
 class OAuthAccessLogFilter(logging.Filter):
-    """在 Uvicorn 自有 AccessFormatter 渲染前移除 OAuth 回调查询串。"""
+    """在 Uvicorn 渲染 OAuth 回调和邮件列表前移除查询串，保留其五元组契约。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
-            path, query_separator, _ = args[2].partition("?")
-            if query_separator and unquote(path).rstrip("/").endswith(
-                "/accounts/gmail/oauth/callback"
-            ):
-                record.args = (*args[:2], path, *args[3:])
+            record.args = (*args[:2], _without_private_query(args[2]), *args[3:])
         return True
 
 

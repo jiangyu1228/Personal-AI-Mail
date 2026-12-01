@@ -49,6 +49,9 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { UserMenu } from "@/components/user-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { MailAssistant } from "@/components/mail/mail-assistant";
+import { draftDisposition, explicitRecipient, type AssistantAction } from "@/lib/assistant-actions";
+import { assistantDateBounds } from "@/lib/assistant-search";
 import {
   getAccountColorClasses,
   getProviderShortLabel,
@@ -168,6 +171,8 @@ export default function InboxHomePage() {
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeInitial, setComposeInitial] =
     useState<ComposeInitialValues | null>(null);
+  const [savedDraft, setSavedDraft] = useState<ComposeInitialValues | null>(null);
+  const [sessionEnded, setSessionEnded] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [listRefreshNonce, setListRefreshNonce] = useState(0);
   const listGateRef = useRef(new LatestRequestGate());
@@ -231,12 +236,7 @@ export default function InboxHomePage() {
       setBannerError(null);
     }
     const isTrashView = quickFilter === "trash";
-    const dateFromIso = advancedFilters.dateFrom
-      ? new Date(`${advancedFilters.dateFrom}T00:00:00`).toISOString()
-      : undefined;
-    const dateToIso = advancedFilters.dateTo
-      ? new Date(`${advancedFilters.dateTo}T23:59:59.999`).toISOString()
-      : undefined;
+    const bounds = assistantDateBounds(advancedFilters.dateFrom, advancedFilters.dateTo);
 
     try {
       const res = await apiClient.listMessages({
@@ -253,8 +253,7 @@ export default function InboxHomePage() {
           advancedFilters.hasAttachment === "any"
             ? undefined
             : advancedFilters.hasAttachment === "yes",
-        dateFrom: dateFromIso,
-        dateTo: dateToIso,
+        ...bounds,
         searchScope: advancedFilters.searchScope,
         sortBy: advancedFilters.sortBy,
         page,
@@ -344,6 +343,33 @@ export default function InboxHomePage() {
   }, [loadMessages, listRefreshNonce]);
 
   const profileId = profile?.id;
+  useEffect(() => {
+    if (!profileId) return;
+    const activity = apiClient.workspaceActivity();
+    function discardSessionDraft() {
+      setSessionEnded(true);
+      setSavedDraft(null);
+      setComposeInitial(null);
+      setComposeOpen(false);
+    }
+    if (!activity.isCurrent()) discardSessionDraft();
+    activity.signal.addEventListener("abort", discardSessionDraft, { once: true });
+    return () => activity.signal.removeEventListener("abort", discardSessionDraft);
+  }, [profileId]);
+
+  const hasDraft = !!savedDraft;
+  useEffect(() => {
+    if (!hasDraft) return;
+    const activity = apiClient.workspaceActivity();
+    function warnBeforeRefresh(event: BeforeUnloadEvent) {
+      if (!activity.isCurrent()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    window.addEventListener("beforeunload", warnBeforeRefresh);
+    return () => window.removeEventListener("beforeunload", warnBeforeRefresh);
+  }, [hasDraft]);
+
   useEffect(() => {
     if (!profileId) return;
     const controller = new AbortController();
@@ -778,6 +804,29 @@ export default function InboxHomePage() {
     setAppliedQuery(searchInput);
   }
 
+  /** 让悬浮窗、收件箱与恢复草稿共享同一编辑器，换信时先处理现有草稿。 */
+  function openDraft(action: Exclude<AssistantAction, "search">, instruction: string) {
+    if (sessionEnded) return false;
+    const selected = detail?.id === selectedMessageId && !loadingDetail && !detail.deleted_at ? detail : null;
+    const disposition = draftDisposition(action, savedDraft, selected?.id ?? null);
+    if (disposition === "select-message" || disposition === "select-draft") return false;
+    if (disposition === "replace" && !window.confirm("已有一份未发送的草稿。放弃这份草稿并另起一封？")) return false;
+    let initial: ComposeInitialValues;
+    if (disposition === "resume" && savedDraft) {
+      initial = { ...savedDraft };
+    } else if (action === "reply" && selected) {
+      initial = { accountId: selected.account_id, replyToMessageId: selected.id,
+        to: extractReplyAddress(selected.sender), subject: buildReplySubject(selected.subject) };
+    } else {
+      initial = { accountId: selectedAccountId || undefined, to: explicitRecipient(instruction) };
+    }
+    if (instruction) initial.assistantInstruction = instruction;
+    setComposeInitial(initial);
+    setSavedDraft(initial);
+    setComposeOpen(true);
+    return true;
+  }
+
   function handleLogout() {
     apiClient.logout();
     window.location.replace("/login");
@@ -839,10 +888,7 @@ export default function InboxHomePage() {
             className="w-full"
             onClick={() => {
               setMobileMenuOpen(false);
-              setComposeInitial({
-                accountId: selectedAccountId || undefined,
-              });
-              setComposeOpen(true);
+              openDraft("compose", "");
             }}
           >
             <PenSquare className="h-3.5 w-3.5" />
@@ -1198,6 +1244,7 @@ export default function InboxHomePage() {
             {/* 搜索头与高级筛选 + 批量操作栏 */}
             <div className="space-y-2.5 border-b border-border/50 p-3">
               <AdvancedSearchPanel
+                key={activeWorkspaceId ?? ""}
                 searchInput={searchInput}
                 onSearchInputChange={setSearchInput}
                 appliedQuery={appliedQuery}
@@ -1406,10 +1453,10 @@ export default function InboxHomePage() {
                     account?.display_name ?? accountEmail;
                   const colorTag = msg.account_color_tag === undefined ? account?.color_tag : msg.account_color_tag;
                   const showAccount = !selectedAccountId && Boolean(accountLabel);
-                  const previewText =
+                  const previewText = msg.match_excerpt?.text || (
                     msg.ai_status === "failed"
                       ? msg.snippet || msg.ai_summary || "(空正文)"
-                      : msg.ai_summary || msg.snippet || "(空正文)";
+                      : msg.ai_summary || msg.snippet || "(空正文)");
                   return (
                     <div
                       key={msg.id}
@@ -1523,6 +1570,7 @@ export default function InboxHomePage() {
                         )}
 
                         <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                          {msg.match_excerpt?.source === "ai" && "AI 摘要 · "}
                           <HighlightedText
                             text={previewText}
                             terms={appliedTerms}
@@ -1613,15 +1661,7 @@ export default function InboxHomePage() {
                       <>
                         <Button
                           size="sm"
-                          onClick={() => {
-                            setComposeInitial({
-                              accountId: detail.account_id,
-                              replyToMessageId: detail.id,
-                              to: extractReplyAddress(detail.sender),
-                              subject: buildReplySubject(detail.subject),
-                            });
-                            setComposeOpen(true);
-                          }}
+                          onClick={() => openDraft("reply", "")}
                         >
                           <Reply className="h-3.5 w-3.5" />
                           回复并拟稿
@@ -1881,13 +1921,36 @@ export default function InboxHomePage() {
         </div>
       </div>
 
+      {profile && !sessionEnded && <MailAssistant
+        key={`${profile.id}/${activeWorkspace?.id}`}
+        obscured={composeOpen || deleteTargets !== null || mobileMenuOpen}
+        query={appliedQuery} filters={advancedFilters} messages={messages}
+        loading={loadingList || loadedViewRef.current !== currentViewSignature}
+        error={bannerError} total={total} page={page} pages={totalPages}
+        selected={!loadingDetail && detail?.id === selectedMessageId ? detail : null}
+        hasDraft={hasDraft}
+        onSearch={(query, filters) => {
+          setSearchInput(query); setAppliedQuery(query); setAdvancedFilters(filters); setPage(1);
+        }}
+        onSelect={(message) => void handleSelectMessage(message)}
+        onUnselect={() => {
+          detailGateRef.current.next(); setDetail(null); setSelectedMessageId(null); setLoadingDetail(false);
+        }}
+        onPage={setPage}
+        onWrite={openDraft}
+        onResumeDraft={() => openDraft("revise", "")}
+      />}
       <ComposeMailModal
-        open={composeOpen}
+        open={composeOpen && !sessionEnded}
         accounts={accounts}
         initialValues={composeInitial}
-        onClose={() => setComposeOpen(false)}
+        onDraftChange={setSavedDraft}
+        onMinimize={() => setComposeOpen(false)}
+        onClose={() => { setComposeOpen(false); setSavedDraft(null); setComposeInitial(null); }}
         onSentSuccess={(executed) => {
           setComposeOpen(false);
+          setSavedDraft(null);
+          setComposeInitial(null);
           const rcpts = (executed.payload.to_recipients || []).join(", ");
           setBannerSuccess(
             `邮件已通过人工二次确认并由 SMTP 成功发出（收件人：${rcpts}）`

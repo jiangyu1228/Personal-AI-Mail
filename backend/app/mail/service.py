@@ -12,6 +12,8 @@ from app.mail.schemas import (
     AttachmentOut,
     BatchMailActionOut,
     BatchMailActionRequest,
+    MailMatchExcerptOut,
+    MailMatchSource,
     MailMessageDetailOut,
     MailMessageListItemOut,
     MailMessagePageOut,
@@ -44,6 +46,36 @@ def _split_search_terms(raw: str, max_terms: int = _MAX_SEARCH_TERMS) -> list[st
     """按空白拆分为最多 max_terms 个检索词，避免超长输入放大查询。"""
     parts = [token for token in raw.strip().split() if token]
     return parts[:max_terms]
+
+
+def _make_match_excerpt(
+    message: MailMessage,
+    ai_summary: str | None,
+    scope: MailSearchScope,
+    pattern: re.Pattern[str],
+) -> MailMatchExcerptOut | None:
+    """只在指定字段内截取命中附近的原文；全范围优先正文，其次邮件头，最后 AI 摘要。"""
+    sources: tuple[tuple[MailMatchSource, str | None], ...] = (
+        ("body", message.body_text), ("subject", message.subject),
+        ("sender", message.sender), ("ai", ai_summary),
+    )
+    for source, text in sources:
+        if not text or scope not in ("all", source):
+            continue
+        match = pattern.search(text)
+        if match is None:
+            continue
+        hit_length = match.end() - match.start()
+        width = max(140, hit_length)
+        start = max(0, min(match.start() - (width - hit_length) // 2, len(text) - width))
+        stop = start + width
+        excerpt = " ".join(text[start:stop].split())
+        if start > 0:
+            excerpt = "…" + excerpt
+        if stop < len(text):
+            excerpt += "…"
+        return MailMatchExcerptOut(source=source, text=excerpt)
+    return None
 
 
 def _normalize_utc(dt: datetime) -> datetime:
@@ -92,8 +124,9 @@ def list_mail_messages(
     sort_by: MailSortBy = "received_at_desc",
     page: int = 1,
     page_size: int = 20,
+    include_match_excerpt: bool = True,
 ) -> MailMessagePageOut:
-    """分页查询同工作区邮件及其账号展示信息，保留软删除过滤。"""
+    """分页查询同工作区邮件及账号展示信息，可为本页的关键词命中附加摘录。"""
     safe_page = max(1, page)
     safe_size = max(1, min(page_size, 100))
 
@@ -130,9 +163,9 @@ def list_mail_messages(
         filters.append(MailMessage.received_at >= _normalize_utc(date_from))
     if date_to is not None:
         filters.append(MailMessage.received_at <= _normalize_utc(date_to))
-    if query and query.strip():
-        for term in _split_search_terms(query):
-            filters.append(_build_term_filter(term, search_scope))
+    terms = _split_search_terms(query or "")
+    for term in terms:
+        filters.append(_build_term_filter(term, search_scope))
 
     ai_join_cond = (AIAnalysis.message_id == MailMessage.id) & (
         AIAnalysis.workspace_id == workspace_id
@@ -188,8 +221,13 @@ def list_mail_messages(
         ).all()
         att_counts = {msg_id: int(cnt or 0) for msg_id, cnt in att_rows}
 
+    excerpt_pattern = (
+        re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
+        if rows and terms and include_match_excerpt else None
+    )
     items: list[MailMessageListItemOut] = []
     for msg, ai, account_email, account_display_name, account_color_tag, account_provider in rows:
+        ai_summary = ai.summary if ai is not None else None
         items.append(
             MailMessageListItemOut(
                 id=msg.id,
@@ -203,12 +241,16 @@ def list_mail_messages(
                 subject=msg.subject,
                 sender=msg.sender,
                 snippet=_make_snippet(msg.body_text),
+                match_excerpt=(
+                    _make_match_excerpt(msg, ai_summary, search_scope, excerpt_pattern)
+                    if excerpt_pattern is not None else None
+                ),
                 received_at=msg.received_at,
                 is_read=msg.is_read,
                 is_starred=msg.is_starred,
                 attachment_count=att_counts.get(msg.id, 0),
                 ai_category=ai.category if ai is not None else None,
-                ai_summary=ai.summary if ai is not None else None,
+                ai_summary=ai_summary,
                 ai_status=ai.status if ai is not None else None,
                 deleted_at=msg.deleted_at,
             )
