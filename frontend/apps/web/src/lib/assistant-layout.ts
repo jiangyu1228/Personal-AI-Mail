@@ -40,3 +40,18 @@ export function summarizeAssistantMatches(messages: ReadonlyArray<Pick<MailMessa
     counts[source] ? [{ source, label: assistantMatchSourceLabels[source], count: counts[source] }] : [],
   );
 }
+
+/** 在助手结果列表中格式化紧凑时间：同年显示「MM/DD HH:mm」，跨年显示「YYYY/MM/DD」。 */
+export function formatAssistantDate(isoString: string | null | undefined, now: Date = new Date()): string {
+  if (!isoString) return "";
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const year = date.getFullYear();
+  const month = pad(date.getMonth() + 1);
+  const day = pad(date.getDate());
+  if (year === now.getFullYear()) {
+    return `${month}/${day} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  return `${year}/${month}/${day}`;
+}
