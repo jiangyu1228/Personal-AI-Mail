@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
-import { ArrowUp, ArrowUpRight, ChartBar, ChevronDown, ChevronLeft, ChevronRight, GripVertical, Mail, Maximize2, Minimize2, Minus, PanelRight, PanelRightClose, PenLine, Reply, Search, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, ChartBar, ChevronDown, ChevronLeft, ChevronRight, GripVertical, Mail, Maximize2, Minimize2, Minus, PanelRight, PanelRightClose, Paperclip, PenLine, Reply, Search, X } from "lucide-react";
 
 import { detectAssistantAction, type AssistantAction } from "@/lib/assistant-actions";
-import { assistantMatchSourceLabels, clampAssistantPosition, summarizeAssistantMatches, type AssistantPosition } from "@/lib/assistant-layout";
+import { assistantMatchSourceLabels, clampAssistantPosition, formatAssistantDate, summarizeAssistantMatches, type AssistantPosition } from "@/lib/assistant-layout";
 import { assistantSearchError, parseAssistantSearch, type AssistantSearchResult } from "@/lib/assistant-search";
 import type { MailMessageDetail, MailMessageListItem } from "@/lib/api-client";
 import { splitSearchTerms } from "@/lib/format";
@@ -81,7 +81,7 @@ function searchChips(query: string, filters: AdvancedFilterState, apply: Assista
   return chips;
 }
 
-/** 分布条以本页邮件总数为分母，图例以文本标出每种来源及数量。 */
+/** 分布条以本页邮件总数为分母，折叠态展示迷你色条预览，展开态采用紧凑单行图例以留出更多结果阅读空间。 */
 function MatchChart({ messages, expanded, onToggle }: {
   messages: MailMessageListItem[];
   expanded: boolean;
@@ -92,26 +92,34 @@ function MatchChart({ messages, expanded, onToggle }: {
   return (
     <div className="rounded-xl border border-primary/20 bg-accent/50">
       <button type="button" aria-expanded={expanded} aria-controls={chartId} onClick={onToggle}
-        className="flex min-h-10 w-full items-center gap-2 rounded-xl px-3 text-left text-xs outline-offset-2 hover:bg-accent/80 focus-visible:outline-primary">
-        <ChartBar aria-hidden="true" className="size-4 text-primary" />
-        <span className="text-[13px] font-semibold">摘录来源</span>
-        <span className="ml-auto tabular-nums text-muted-foreground">本页 {messages.length} 封</span>
-        <ChevronDown aria-hidden="true" className={`size-4 text-muted-foreground motion-safe:transition-transform ${expanded ? "rotate-180" : ""}`} />
+        className="flex min-h-8 w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs outline-offset-2 hover:bg-accent/80 focus-visible:outline-primary">
+        <ChartBar aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+        <span className="font-semibold text-foreground">摘录来源</span>
+        {!expanded && (
+          <span aria-hidden="true" className="ml-1 flex h-1.5 w-14 shrink-0 overflow-hidden rounded-full bg-muted">
+            {matches.map(({ source, count }) => (
+              <span key={source} className={`shrink-0 ${matchColors[source]}`}
+                style={{ width: `${count / messages.length * 100}%` }} />
+            ))}
+          </span>
+        )}
+        <span className="ml-auto tabular-nums text-[11px] text-muted-foreground">本页 {messages.length} 封</span>
+        <ChevronDown aria-hidden="true" className={`size-3.5 shrink-0 text-muted-foreground motion-safe:transition-transform ${expanded ? "rotate-180" : ""}`} />
       </button>
       <div id={chartId} hidden={!expanded}>
-        {expanded && <div className="assistant-chart space-y-3 border-t border-primary/10 px-3 py-3">
+        {expanded && <div className="assistant-chart space-y-2 border-t border-primary/10 px-2.5 py-2">
           <div aria-hidden="true" className="overflow-hidden rounded-full bg-muted">
-            <div className="assistant-chart-bar flex h-3">
+            <div className="assistant-chart-bar flex h-1.5">
               {matches.map(({ source, count }) => <span key={source} className={`shrink-0 ${matchColors[source]}`}
                 style={{ width: `${count / messages.length * 100}%` }} />)}
             </div>
           </div>
-          <ul aria-label="当前页摘录来源" className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+          <ul aria-label="当前页摘录来源" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
             {matches.map(({ source, label, count }) => (
-              <li key={source} className="flex items-center gap-1.5">
+              <li key={source} className="inline-flex items-center gap-1">
                 <span aria-hidden="true" className={`size-2 shrink-0 rounded-sm ${matchColors[source]}`} />
                 <span>{label}</span>
-                <span className="ml-auto whitespace-nowrap tabular-nums text-muted-foreground">{count} 封</span>
+                <span className="tabular-nums text-muted-foreground">{count}</span>
               </li>
             ))}
           </ul>
@@ -133,6 +141,7 @@ export function MailAssistant(props: AssistantProps) {
   const [input, setInput] = useState("");
   const [searched, setSearched] = useState(false);
   const [chartOpen, setChartOpen] = useState(true);
+  const [resultsVisibleInWriteMode, setResultsVisibleInWriteMode] = useState(false);
   const [notice, setNotice] = useState("");
   const [history, setHistory] = useState<string[]>([]);
   const [replacement, setReplacement] = useState<{ query: string; filters: AdvancedFilterState } | null>(null);
@@ -317,6 +326,7 @@ export function MailAssistant(props: AssistantProps) {
     onSearch(nextQuery, nextFilters);
     setSearched(true);
     setChartOpen(true);
+    setResultsVisibleInWriteMode(false);
     remember(text);
   }
 
@@ -372,17 +382,110 @@ export function MailAssistant(props: AssistantProps) {
     ? (query ? [query] : [])
     : splitSearchTerms(query);
   const floating = !maximized && !pinned;
+  const writingMode = mode === "compose" || mode === "reply";
+  const hasResultsPanel = searched || history.length > 0;
+  const showResultsExpanded = hasResultsPanel && (!writingMode || resultsVisibleInWriteMode);
+  const expandedHeight = showResultsExpanded && searched;
+  const splitMaximized = maximized && showResultsExpanded;
   const movedStyle = floating && windowPosition ? ({
     "--assistant-left": `${windowPosition.left}px`,
     "--assistant-top": `${windowPosition.top}px`,
   } as CSSProperties) : undefined;
-  const compactLayout = `inset-x-0 bottom-0 h-[max(20rem,50dvh)] max-h-[85dvh] w-full rounded-t-2xl md:rounded-2xl ${
-    pinned ? "md:static md:z-auto md:h-full md:max-h-full md:w-80 md:shrink-0 md:shadow-lg xl:w-96"
-      : `md:w-[50vw] md:max-h-[calc(100dvh_-_24px)] ${
+  const mobileHeight = expandedHeight ? "h-[min(82dvh,42rem)] max-h-[88dvh]" : "h-auto max-h-[85dvh]";
+  const floatingDesktopSize = expandedHeight
+    ? "md:h-[min(44.5rem,calc(100dvh_-_24px))] md:max-h-[calc(100dvh_-_24px)]"
+    : "md:h-auto md:max-h-[calc(100dvh_-_24px)]";
+  const compactLayout = `inset-x-0 bottom-0 ${mobileHeight} w-full rounded-t-2xl md:rounded-2xl ${
+    pinned ? "md:static md:z-auto md:h-full md:max-h-full md:w-[22rem] md:shrink-0 md:shadow-lg xl:w-[25rem]"
+      : `md:w-[min(31rem,calc(100vw_-_24px))] ${floatingDesktopSize} ${
         movedStyle ? "md:left-[var(--assistant-left)] md:top-[var(--assistant-top)] md:right-auto md:bottom-auto"
           : "md:left-auto md:right-4 md:bottom-4"
       }`
   }`;
+
+  const chipsBlock = chips.length > 0 && (
+    <div className="flex flex-wrap gap-1.5">
+      {chips.map(({ label, remove }, index) => (
+        <button type="button" key={`${index}-${label}`} onClick={remove} aria-label={`移除条件 ${label}`}
+          className="inline-flex max-w-full items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted/80 hover:text-primary">
+          <span className="truncate">{label}</span><X aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+        </button>
+      ))}
+    </div>
+  );
+
+  const chartBlock = searched && !props.error && !props.loading && props.messages.length > 0 && (
+    <MatchChart messages={props.messages} expanded={chartOpen} onToggle={() => setChartOpen((previous) => !previous)} />
+  );
+
+  const historyBlock = history.length > 0 && (
+    <details className="text-xs text-muted-foreground">
+      <summary className="cursor-pointer select-none py-0.5 hover:text-foreground">最近的要求</summary>
+      <div className="mt-1 space-y-0.5">
+        {history.map((entry) => (
+          <button type="button" key={entry} onClick={() => {
+            setInput(entry); setMode(null); setReplacement(null); setNotice(""); inputRef.current?.focus();
+          }} className="block w-full truncate rounded-md px-2 py-1 text-left transition-colors hover:bg-muted/60 hover:text-primary">{entry}</button>
+        ))}
+      </div>
+    </details>
+  );
+
+  const resultListSection = searched && (
+    <section aria-label="助手搜索结果" className="space-y-2.5">
+      {!splitMaximized && chipsBlock}
+      {props.error ? <p role="alert" className="text-sm text-destructive">{props.error}</p>
+        : props.loading ? <p role="status" className="py-2 text-xs text-muted-foreground">正在查找邮件…</p>
+        : <>
+          <div className="flex min-h-7 items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span role="status" className={props.total ? "text-[13px] font-semibold text-foreground" : ""}>
+              {props.total ? `找到 ${props.total} 封邮件` : "当前范围内没有匹配邮件"}
+            </span>
+            {props.pages > 1 && <span className="flex shrink-0 items-center gap-1 tabular-nums">
+              <button type="button" aria-label="上一页搜索结果" className={`${iconButton} inline-flex size-7`} disabled={props.page === 1} onClick={() => props.onPage(props.page - 1)}><ChevronLeft aria-hidden="true" className="size-4" /></button>
+              {props.page}/{props.pages}
+              <button type="button" aria-label="下一页搜索结果" className={`${iconButton} inline-flex size-7`} disabled={props.page >= props.pages} onClick={() => props.onPage(props.page + 1)}><ChevronRight aria-hidden="true" className="size-4" /></button>
+            </span>}
+          </div>
+          {!splitMaximized && chartBlock}
+          {props.messages.length > 0 && (
+            <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/80 bg-card">{props.messages.map((message) => {
+              const excerpt = message.match_excerpt;
+              const snippet = excerpt?.text || message.snippet || message.ai_summary;
+              const sourceLabel = excerpt && Object.hasOwn(assistantMatchSourceLabels, excerpt.source)
+                ? assistantMatchSourceLabels[excerpt.source] : "";
+              const dateLabel = formatAssistantDate(message.received_at);
+              return <li key={message.id}>
+                <button type="button" onClick={() => props.onSelect(message)}
+                  className="flex w-full items-center gap-2 px-3 py-2.5 text-left outline-offset-[-2px] transition-colors hover:bg-muted/55 focus-visible:outline-primary">
+                  <span className="min-w-0 flex-1 space-y-1">
+                    <span className="flex items-center gap-1.5">
+                      <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground">{message.subject || "无主题"}</span>
+                      {message.attachment_count > 0 && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-muted-foreground" title={`${message.attachment_count} 个附件`}>
+                          <Paperclip aria-hidden="true" className="size-3" />
+                          <span className="tabular-nums">{message.attachment_count}</span>
+                        </span>
+                      )}
+                      {sourceLabel && <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{sourceLabel}</span>}
+                    </span>
+                    <span className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                      <span className="min-w-0 flex-1 truncate">{message.sender}</span>
+                      {dateLabel && <span className="shrink-0 tabular-nums">{dateLabel}</span>}
+                    </span>
+                    {snippet && <span className="line-clamp-2 break-words text-xs leading-relaxed text-muted-foreground">
+                      <HighlightedText text={snippet} terms={searchTerms} matchedTerm={excerpt?.matched_term} />
+                    </span>}
+                  </span>
+                  <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground/80" />
+                </button>
+              </li>;
+            })}</ul>
+          )}
+        </>}
+    </section>
+  );
+
   return (
     <dialog ref={panelRef} aria-label="邮件助手" data-dragging={dragging} style={movedStyle} onKeyDown={(event) => {
       if (event.key !== "Escape") return;
@@ -395,16 +498,16 @@ export function MailAssistant(props: AssistantProps) {
     }} className={`assistant-window group fixed z-30 m-0 hidden flex-col overflow-hidden border bg-card p-0 text-card-foreground shadow-2xl outline-none open:flex ${
       maximized ? "inset-3 h-[calc(100dvh_-_24px)] max-h-none w-[calc(100dvw_-_24px)] max-w-none rounded-2xl backdrop:bg-background/60" : compactLayout
     }`}>
-      <header className="flex min-h-14 shrink-0 items-center gap-1 border-b border-border bg-accent/50 px-3 py-2 md:px-4">
+      <header className="flex min-h-12 shrink-0 items-center gap-1 border-b border-border bg-accent/50 px-3 py-1.5 md:px-3.5">
         <div onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
           onPointerCancel={endDrag} onLostPointerCapture={endDrag}
           className={`flex min-w-0 flex-1 items-center gap-2 ${floating ? "md:touch-none md:select-none" : ""} ${
             floating ? dragging ? "md:cursor-grabbing" : "md:cursor-grab" : ""
           }`}>
-          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
+          <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
             <Mail aria-hidden="true" className="size-4" />
           </span>
-          <h2 className="truncate text-base font-semibold">邮件助手</h2>
+          <h2 className="truncate text-sm font-semibold">邮件助手</h2>
           {floating && <button type="button" aria-label="拖动邮件助手"
               aria-description="用方向键移动浮窗，按 Home 返回打开位置。"
               aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home"
@@ -413,7 +516,7 @@ export function MailAssistant(props: AssistantProps) {
               <GripVertical aria-hidden="true" className="size-4" />
             </button>}
         </div>
-        {props.hasDraft && <button type="button" onClick={props.onResumeDraft} className="shrink-0 rounded-lg px-1.5 py-2 text-xs text-primary outline-offset-2 hover:underline focus-visible:outline-primary">继续草稿</button>}
+        {props.hasDraft && <button type="button" onClick={props.onResumeDraft} className="shrink-0 rounded-lg px-1.5 py-1.5 text-xs text-primary outline-offset-2 hover:underline focus-visible:outline-primary">继续草稿</button>}
         {!maximized && <button type="button" onClick={() => setPinned(!pinned)} aria-label={pinned ? "切换为浮窗" : "固定到侧栏"} title={pinned ? "切换为浮窗" : "固定到侧栏"} className={`${windowButton} hidden md:inline-flex`}>
           {pinned ? <PanelRightClose aria-hidden="true" className="size-4" /> : <PanelRight aria-hidden="true" className="size-4" />}
         </button>}
@@ -429,27 +532,39 @@ export function MailAssistant(props: AssistantProps) {
           <X aria-hidden="true" className="size-4" />
         </button>
       </header>
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain pb-[max(1rem,env(safe-area-inset-bottom))]">
-        <div className="shrink-0 space-y-3 px-4 pt-4">
+      <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${splitMaximized ? "md:flex-row" : ""}`}>
+        <div className={`shrink-0 space-y-2.5 px-3.5 py-2.5 ${
+          splitMaximized
+            ? "overflow-y-auto border-b border-border/70 md:w-[22.5rem] md:border-b-0 md:border-r md:bg-muted/20 md:p-4 lg:w-[24rem]"
+            : showResultsExpanded
+              ? "max-h-[55%] overflow-y-auto border-b border-border/60"
+              : "overflow-y-auto pb-[max(1rem,env(safe-area-inset-bottom))]"
+        }`}>
           <div className="grid grid-cols-3 gap-1 rounded-xl border bg-muted/50 p-1" role="group" aria-label="选择助手操作">
             {modes.map(({ key, label, icon: Icon }) => (
               <button type="button" key={key} aria-pressed={mode === key} onClick={() => {
-                setMode(mode === key ? null : key); setNotice(""); setReplacement(null); inputRef.current?.focus();
-              }} className={`inline-flex h-9 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-[13px] font-medium outline-offset-2 transition-colors focus-visible:outline-primary ${
+                const nextMode = mode === key ? null : key;
+                setMode(nextMode);
+                if (!nextMode || nextMode === "search") setResultsVisibleInWriteMode(false);
+                setNotice("");
+                setReplacement(null);
+                inputRef.current?.focus();
+              }} className={`inline-flex h-8 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs font-medium outline-offset-2 transition-colors focus-visible:outline-primary ${
                 mode === key ? "bg-card text-primary shadow-sm ring-1 ring-primary/20" : "text-muted-foreground hover:bg-card/70 hover:text-foreground"
               }`}>
-                <Icon className="size-4 shrink-0" aria-hidden="true" />{label}
+                <Icon className="size-3.5 shrink-0" aria-hidden="true" />{label}
               </button>
             ))}
           </div>
           {selected && <div className="flex items-center gap-2 rounded-lg border bg-muted/35 px-2.5 py-1.5 text-xs">
             <Mail aria-hidden="true" className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate" title={`${selected.sender} · ${selected.subject}`}>关联邮件 · {selected.sender} · {selected.subject || "无主题"}</span>
-            <button type="button" onClick={props.onUnselect} aria-label="解除关联邮件" className="rounded p-1 text-muted-foreground hover:bg-muted"><X aria-hidden="true" className="size-3" /></button>
+            <button type="button" onClick={props.onUnselect} aria-label="解除关联邮件" className="rounded p-0.5 text-muted-foreground hover:bg-muted"><X aria-hidden="true" className="size-3" /></button>
           </div>}
           <form className="space-y-2" onSubmit={(event) => { event.preventDefault(); submit(); }}>
             <div className="overflow-hidden rounded-xl border bg-card focus-within:border-primary/60">
-              <textarea ref={inputRef} aria-label="邮件助手指令" value={input} maxLength={500} rows={2}
+              <textarea ref={inputRef} aria-label="邮件助手指令" value={input} maxLength={500}
+                rows={writingMode ? 3 : expandedHeight ? 1 : 2}
                 placeholder={mode === "search" ? "找 Alex 上周发来的报价邮件…" : "输入要求，或使用麦克风口述…"}
                 onChange={(event) => { setInput(event.target.value); setReplacement(null); }}
                 onKeyDown={(event) => {
@@ -457,13 +572,13 @@ export function MailAssistant(props: AssistantProps) {
                     event.preventDefault(); submit();
                   }
                 }}
-                className="block w-full resize-none bg-transparent px-3 py-2.5 text-sm outline-none placeholder:text-muted-foreground" />
-              <div className="flex items-start gap-2 border-t border-border/60 p-2">
+                className="block w-full resize-none bg-transparent px-3 py-2 text-sm outline-none placeholder:text-muted-foreground" />
+              <div className="flex items-start gap-2 border-t border-border/60 p-1.5">
                 <div className="min-w-0 flex-1">
                   <DictationControl compact targetRef={inputRef} value={input} onChange={(next) => { setInput(next); setReplacement(null); }} />
                 </div>
                 <button type="submit" disabled={!input.trim() && !mode} aria-label="提交助手要求" title="提交助手要求"
-                  className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground outline-offset-2 transition-colors enabled:hover:bg-primary/90 focus-visible:outline-primary disabled:bg-muted disabled:text-muted-foreground">
+                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground outline-offset-2 transition-colors enabled:hover:bg-primary/90 focus-visible:outline-primary disabled:bg-muted disabled:text-muted-foreground">
                   <ArrowUp aria-hidden="true" className="size-4" />
                 </button>
               </div>
@@ -491,62 +606,32 @@ export function MailAssistant(props: AssistantProps) {
               {attachmentSearch}
               <ArrowUpRight aria-hidden="true" className="size-3.5 text-muted-foreground" />
             </button>}
+          {writingMode && searched && (
+            <button type="button" onClick={() => setResultsVisibleInWriteMode((previous) => !previous)}
+              aria-expanded={resultsVisibleInWriteMode}
+              className="flex w-full items-center justify-between rounded-lg border border-border/70 bg-muted/35 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground">
+              <span>{resultsVisibleInWriteMode ? "收起上次搜索结果" : `查看上次搜索结果（${props.total} 封）`}</span>
+              <ChevronDown aria-hidden="true" className={`size-3.5 motion-safe:transition-transform ${resultsVisibleInWriteMode ? "rotate-180" : ""}`} />
+            </button>
+          )}
+          {splitMaximized && (
+            <div className="hidden space-y-3 pt-1 md:block">
+              {chipsBlock}
+              {chartBlock}
+              {historyBlock}
+            </div>
+          )}
         </div>
-        {(searched || history.length > 0) && <div className="min-h-16 space-y-3 overflow-y-auto px-4 pt-3">
-          {searched && <section aria-label="助手搜索结果" className="space-y-2">
-            {chips.length > 0 && <div className="flex flex-wrap gap-1">
-              {chips.map(({ label, remove }, index) => <button type="button" key={`${index}-${label}`} onClick={remove} aria-label={`移除条件 ${label}`}
-                className="inline-flex max-w-full items-center gap-1 rounded-full bg-muted px-2 py-1 text-xs hover:text-primary">
-                <span className="truncate">{label}</span><X aria-hidden="true" className="size-3 shrink-0" />
-              </button>)}
-            </div>}
-            {props.error ? <p role="alert" className="text-sm text-destructive">{props.error}</p>
-              : props.loading ? <p role="status" className="text-xs text-muted-foreground">正在查找邮件…</p>
-              : <>
-                <div className="flex min-h-8 items-center justify-between gap-2 text-xs text-muted-foreground">
-                  <span role="status" className={props.total ? "text-sm font-semibold text-foreground" : ""}>
-                    {props.total ? `找到 ${props.total} 封邮件` : "当前范围内没有匹配邮件"}
-                  </span>
-                  {props.pages > 1 && <span className="flex shrink-0 items-center gap-1 tabular-nums">
-                    <button type="button" aria-label="上一页搜索结果" className={`${iconButton} inline-flex`} disabled={props.page === 1} onClick={() => props.onPage(props.page - 1)}><ChevronLeft aria-hidden="true" className="size-4" /></button>
-                    {props.page}/{props.pages}
-                    <button type="button" aria-label="下一页搜索结果" className={`${iconButton} inline-flex`} disabled={props.page >= props.pages} onClick={() => props.onPage(props.page + 1)}><ChevronRight aria-hidden="true" className="size-4" /></button>
-                  </span>}
-                </div>
-                {props.messages.length > 0 && <>
-                  <MatchChart messages={props.messages} expanded={chartOpen} onToggle={() => setChartOpen((previous) => !previous)} />
-                  <ul className="divide-y rounded-xl border">{props.messages.map((message) => {
-                    const excerpt = message.match_excerpt;
-                    const snippet = excerpt?.text || message.snippet || message.ai_summary;
-                    const sourceLabel = excerpt && Object.hasOwn(assistantMatchSourceLabels, excerpt.source)
-                      ? assistantMatchSourceLabels[excerpt.source] : "";
-                    return <li key={message.id}>
-                      <button type="button" onClick={() => props.onSelect(message)}
-                        className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left outline-offset-[-2px] transition-colors hover:bg-muted/55 focus-visible:outline-primary">
-                        <span className="min-w-0 flex-1 space-y-1">
-                          <span className="flex items-center gap-2">
-                            <span className="min-w-0 flex-1 truncate text-sm font-medium">{message.subject || "无主题"}</span>
-                            {sourceLabel && <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">{sourceLabel}</span>}
-                          </span>
-                          <span className="block truncate text-xs text-muted-foreground">{message.sender}</span>
-                          {snippet && <span className="line-clamp-2 break-words text-xs text-muted-foreground">
-                            <HighlightedText text={snippet} terms={searchTerms} matchedTerm={excerpt?.matched_term} />
-                          </span>}
-                        </span>
-                        <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-                      </button>
-                    </li>;
-                  })}</ul>
-                </>}
-              </>}
-          </section>}
-          {history.length > 0 && <details className="text-xs text-muted-foreground">
-            <summary className="cursor-pointer">最近的要求</summary>
-            {history.map((entry) => <button type="button" key={entry} onClick={() => {
-              setInput(entry); setMode(null); setReplacement(null); setNotice(""); inputRef.current?.focus();
-            }} className="block w-full truncate py-1 text-left hover:text-primary">{entry}</button>)}
-          </details>}
-        </div>}
+        {showResultsExpanded && (
+          <div className={`min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-3.5 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] ${
+            splitMaximized ? "md:px-5 md:py-4" : ""
+          }`}>
+            {splitMaximized && <div className="space-y-2 md:hidden">{chipsBlock}{chartBlock}</div>}
+            {resultListSection}
+            {!splitMaximized && historyBlock}
+            {splitMaximized && <div className="md:hidden">{historyBlock}</div>}
+          </div>
+        )}
       </div>
     </dialog>
   );
