@@ -35,6 +35,9 @@ dev = [
 where = ["."]
 include = ["app*"]
 
+[tool.setuptools.package-data]
+"app.mail" = ["lexicon_data/*.tsv", "lexicon_data/*.txt", "lexicon_data/*.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

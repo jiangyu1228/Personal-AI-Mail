@@ -756,3 +756,75 @@ def test_search_excerpt_respects_trash_and_workspace_for_ai_only_hits(mail_m4_en
         assert item.id == message_ids[0]
         assert item.match_excerpt.source == "ai"
         assert item.match_excerpt.text == "需要确认Q4研发里程碑与交付排期"
+
+
+def test_semantic_search_finds_same_invitation_preserving_literal_and_other_constraints(mail_m4_env) -> None:
+    """同义和口语能找回旧邮件，同时保留专名、编号、通配字符与关键词模式。"""
+    client, sessions, _workspace_id, _account_id, ids = mail_m4_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+    with sessions.begin() as db:
+        db.get(MailMessage, ids[0]).subject = "海棠项目经理 100%_交流会邀请"
+
+    for query in ("邀约", "有人问我愿不愿意参加", "海棠项目的邀约", "100%_ 邀约"):
+        response = client.get("/mail/messages", params={"search_mode": "semantic", "q": query}, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["total"] == 1
+        [item] = response.json()["items"]
+        assert item["id"] == str(ids[0])
+        assert item["match_excerpt"]["source"] == "subject"
+        assert item["match_excerpt"]["matched_term"] in item["match_excerpt"]["text"]
+        if query == "有人问我愿不愿意参加":
+            assert item["match_excerpt"]["matched_term"] == "邀请"
+
+    for params in ({"q": "邀约"}, {"q": "邀约", "search_mode": "keyword"},
+                   {"q": "未有的项目 邀约", "search_mode": "semantic"},
+                   {"q": "查理 邀约", "search_mode": "semantic"},
+                   {"q": "100Z_ 邀约", "search_mode": "semantic"},
+                   {"q": "邀约", "search_mode": "semantic", "has_attachment": "true"}):
+        response = client.get("/mail/messages", params=params, headers=headers)
+        assert response.status_code == 200 and response.json()["total"] == 0
+
+    assert client.get("/mail/messages", params={"search_mode": "bogus"}, headers=headers).status_code == 422
+
+
+def test_semantic_relevance_date_sort_and_pages(mail_m4_env) -> None:
+    """原词在主题的旧邮件排在较新的正文同义命中前，显式日期排序继续有效。"""
+    client, sessions, _workspace_id, _account_id, ids = mail_m4_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+    with sessions.begin() as db:
+        db.get(MailMessage, ids[0]).subject = "讨论会邀约"
+        db.get(MailMessage, ids[1]).body_text = "邀请您到场。"
+    params = {"q": "邀约", "search_mode": "semantic", "page_size": 1}
+    for extra, expected in (({}, ids[0]), ({"sort_by": "relevance", "page": 2}, ids[1]),
+                            ({"sort_by": "received_at_desc"}, ids[1]), ({"sort_by": "received_at_asc"}, ids[0])):
+        response = client.get("/mail/messages", params=params | extra, headers=headers)
+        assert response.status_code == 200 and response.json()["total"] == 2
+        assert [item["id"] for item in response.json()["items"]] == [str(expected)]
+
+
+def test_semantic_search_applies_scope_and_workspace_before_counting(mail_m4_env) -> None:
+    """扩展词不能带回其他工作区的摘要、回收站或所选字段以外的文本。"""
+    client, sessions, _workspace_id, _account_id, ids = mail_m4_env
+    headers = _login_headers(client, "owner@example.com", "StrongPass123!")
+    with sessions.begin() as db:
+        other = Workspace(name="Semantic isolation", slug="semantic-isolation")
+        db.add(other)
+        db.flush()
+        other_id = other.id
+        db.get(MailMessage, ids[0]).deleted_at = utc_now()
+        for message_id in ids[:2]:
+            analysis = db.scalar(select(AIAnalysis).where(AIAnalysis.message_id == message_id))
+            analysis.summary = "这是一封邀请"
+            if message_id == ids[1]:
+                analysis.workspace_id = other_id
+    params = {"search_mode": "semantic", "q": "邀约", "search_scope": "ai"}
+    assert client.get("/mail/messages", params=params | {"only_deleted": True}, headers=headers | {
+        "X-Workspace-Id": str(other_id)}).status_code == 403
+    assert client.get("/mail/messages", params=params).status_code == 401
+    assert client.get("/mail/messages", params=params, headers=headers).json()["total"] == 0
+    trash = client.get("/mail/messages", params=params | {"only_deleted": True}, headers=headers)
+    assert trash.json()["total"] == 1
+    [item] = trash.json()["items"]
+    assert item["id"] == str(ids[0]) and item["match_excerpt"]["source"] == "ai"
+    wrong_scope = client.get("/mail/messages", params=params | {"include_deleted": True, "search_scope": "body"}, headers=headers)
+    assert wrong_scope.json()["total"] == 0

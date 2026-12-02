@@ -1,5 +1,9 @@
+import type { MailSearchMode } from "./api-client.ts";
+import { mailSearchLengthError } from "./format.ts";
+
 export interface AssistantSearchResult {
   query: string;
+  searchMode: MailSearchMode;
   sender?: string;
   hasAttachment?: boolean;
   dateFrom?: string;
@@ -18,9 +22,9 @@ function dayKey(date: Date) {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
 }
 
-/** 识别有限的双语条件，引号保护原词，互斥条件交给用户选择。 */
+/** 提取中英文条件，保留下来的引号文本走关键词检索，其余查询文本走语义检索。 */
 export function parseAssistantSearch(text: string, now = new Date()): AssistantSearchResult {
-  const result: AssistantSearchResult = {query: ""};
+  const result: AssistantSearchResult = { query: "", searchMode: "keyword" };
   const literals: string[] = [];
   const restore = (word: string) => word.replace(/\u0001(\d+)\u0002/g, (_, index) => literals[Number(index)]);
   let rest = text.replace(/["“]([^"”]+)["”]/g, (_, literal) => "\u0001" + (literals.push(literal) - 1) + "\u0002");
@@ -28,7 +32,11 @@ export function parseAssistantSearch(text: string, now = new Date()): AssistantS
   const senders = new Set<string>();
   const attachment = new Set<boolean>();
   const periods: [string,string][] = [];
-  rest = rest.replace(/^\s*(?:搜一下|搜索|找|查找|\b(?:find|search)(?:\s+(?:for\s+)?(?:emails?|messages?))?\b)\s*/i, "");
+  rest = rest.replace(
+    /^\s*(?:(?:请(?:帮我)?|帮我)\s*(?:搜一下|搜索|查一下|查找|找|查)|搜一下|查一下|(?:搜索|查找|找|查)(?:(?:电子)?邮件(?=\s|\u0001|$)|(?=\s|\u0001|上周|本周|昨天|今天|(?:有|无|没有|带)附件))|(?:搜索|查找|找)(?=[^\s、，,]+?发来))\s*/,
+    ""
+  );
+  rest = rest.replace(/^\s*\b(?:find|search)(?:\s+(?:for\s+)?(?:emails?|messages?))?\b\s*/i, "");
   rest = rest.replace(/([^\s、，,]+?)\s*(上周|本周|昨天|今天)?发来的?[、，,]?/g, (_, sender, date) => { senders.add(restore(sender)); return " " + (date ?? "") + " "; });
   rest = rest.replace(/(?:\bfrom\s+)?(\blast week\b|\bthis week\b|\byesterday\b|\btoday\b|上周|本周|昨天|今天)/gi, (_, token: string) => {
     const start = new Date(now);
@@ -57,8 +65,24 @@ export function parseAssistantSearch(text: string, now = new Date()): AssistantS
     result.conflicts = choices.map(group => group.map(choice => choice.label).join(" 或 "));
     rest = rest.replace(/\bor\b|或/gi, " ");
   }
-  result.query = restore(rest.replace(/发来的?[、，,]?/g," ").replace(/^\s*(?:的|about\b)\s*/i, "").replace(/的?邮件\s*$/, "").trim().replace(/\s+/g," "));
+  const query = rest
+    .replace(/发来的?[、，,]?/g, " ")
+    .replace(/(?:的\s*|\s+)(?:电子)?邮件\s*$/, "")
+    .replace(/^\s*(?:的|about\b)\s*/i, "")
+    .trim()
+    .replace(/\s+/g, " ");
+  result.query = restore(query);
+  if (result.query.trim() && !/\u0001\d+\u0002/.test(query)) {
+    result.searchMode = "semantic";
+  }
   return result;
+}
+
+/** 校验助手的查询长度，并对引号关键词保留最多五个词的提示。 */
+export function assistantSearchError({ query, searchMode }: AssistantSearchResult): string | null {
+  const lengthError = mailSearchLengthError(query);
+  if (lengthError || searchMode === "semantic") return lengthError;
+  return query.trim().split(/\s+/).length > 5 ? "请将关键词缩短至五个词以内。" : null;
 }
 
 /** 转换当地日期上下界，结束日包含数据库精度下的最后一微秒。 */

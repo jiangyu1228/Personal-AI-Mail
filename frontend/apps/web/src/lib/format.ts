@@ -1,3 +1,5 @@
+import type { MailSearchMode, MailSortBy } from "./api-client.ts";
+
 /**
  * 格式化字节大小为可读字符串。
  */
@@ -62,6 +64,7 @@ export interface MailViewSignatureParams {
   dateFrom: string;
   dateTo: string;
   searchScope: string;
+  searchMode?: MailSearchMode;
   sortBy: string;
   page: number;
 }
@@ -80,6 +83,7 @@ export function buildMailViewSignature(params: MailViewSignatureParams): string 
     params.dateFrom || "",
     params.dateTo || "",
     params.searchScope || "all",
+    params.searchMode ?? "keyword",
     params.sortBy || "received_at_desc",
     params.page,
   ]);
@@ -205,6 +209,21 @@ export function buildReplySubject(subject: string): string {
   return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
 }
 
+/** 语义查询默认按相关度排序，显式日期顺序在模式切换时仍然生效。 */
+export function resolveMailSortBy(
+  query: string,
+  mode: MailSearchMode,
+  sortBy?: MailSortBy
+): MailSortBy {
+  if (sortBy === "received_at_asc" || sortBy === "received_at_desc") return sortBy;
+  return mode === "semantic" && query.trim() ? "relevance" : "received_at_desc";
+}
+
+/** 按 Unicode 码点校验去除首尾空白的查询长度，与邮件列表接口一致。 */
+export function mailSearchLengthError(query: string): string | null {
+  return [...query.trim()].length > 200 ? "搜索内容最多 200 个字符。" : null;
+}
+
 /**
  * 将搜索输入按空白拆分为最多 maxTerms 个去重关键词，与后端多词 AND 规则保持一致。
  */
@@ -226,15 +245,18 @@ export interface HighlightSegment {
 }
 
 /**
- * 将文本按多个搜索关键词安全切分为高亮片段（转义正则元字符，忽略大小写）。
+ * 优先高亮摘录中的实际匹配词，按字面匹配并忽略大小写。
  */
 export function buildHighlightSegments(
   text: string,
-  terms: string[]
+  terms: string[],
+  matchedTerm?: string | null
 ): HighlightSegment[] {
   if (!text) return [];
+  const preferred = matchedTerm?.trim();
+  const sourceTerms = preferred ? [preferred] : terms;
   const cleaned = Array.from(
-    new Set(terms.map((t) => t.trim()).filter((t) => t.length > 0))
+    new Set(sourceTerms.map((t) => t.trim()).filter((t) => t.length > 0))
   ).sort((a, b) => b.length - a.length);
   if (cleaned.length === 0) {
     return [{ text, matched: false }];
