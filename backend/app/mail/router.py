@@ -13,6 +13,7 @@ from app.mail.schemas import (
     BatchMailActionRequest,
     MailMessageDetailOut,
     MailMessagePageOut,
+    MailSearchMode,
     MailSearchScope,
     MailSortBy,
     MailStatsOut,
@@ -60,12 +61,13 @@ def list_messages_endpoint(
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     search_scope: MailSearchScope = Query(default="all"),
-    sort_by: MailSortBy = Query(default="received_at_desc"),
+    search_mode: MailSearchMode = Query(default="keyword", description="关键词或本地语义检索"),
+    sort_by: MailSortBy | None = Query(default=None, description="默认按时间倒序，语义检索默认按相关度"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    include_match_excerpt: bool = Query(default=True, description="为当前页的关键词命中返回纯文本摘录"),
+    include_match_excerpt: bool = Query(default=True, description="为当前页的搜索命中返回纯文本摘录"),
 ) -> MailMessagePageOut:
-    """分页查询当前工作区的邮件列表，支持多条件组合筛选、回收站与多词联合检索。"""
+    """分页查询当前工作区的邮件，支持关键词、本地语义和结构化条件。"""
     return list_mail_messages(
         db,
         workspace_id=workspace.id,
@@ -83,6 +85,7 @@ def list_messages_endpoint(
         date_from=date_from,
         date_to=date_to,
         search_scope=search_scope,
+        search_mode=search_mode,
         sort_by=sort_by,
         page=page,
         page_size=page_size,

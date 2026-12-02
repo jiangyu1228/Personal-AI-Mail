@@ -90,7 +90,8 @@ export interface AttachmentItem {
 }
 
 export type MailSearchScope = "all" | "subject" | "sender" | "body" | "ai";
-export type MailSortBy = "received_at_desc" | "received_at_asc";
+export type MailSearchMode = "keyword" | "semantic";
+export type MailSortBy = "received_at_desc" | "received_at_asc" | "relevance";
 export type BatchMailAction =
   | "mark_read"
   | "mark_unread"
@@ -133,7 +134,11 @@ export interface MailMessageListItem {
   subject: string;
   sender: string;
   snippet: string;
-  match_excerpt?: { source: "subject" | "sender" | "body" | "ai"; text: string } | null;
+  match_excerpt?: {
+    source: "subject" | "sender" | "body" | "ai";
+    text: string;
+    matched_term?: string | null;
+  } | null;
   received_at: string;
   is_read: boolean;
   is_starred: boolean;
@@ -890,19 +895,23 @@ export function createApiClient(options?: {
       dateFrom?: string;
       dateTo?: string;
       searchScope?: MailSearchScope;
+      searchMode?: MailSearchMode;
       sortBy?: MailSortBy;
       page?: number;
       pageSize?: number;
       signal?: AbortSignal;
     }): Promise<MailMessagePage> {
       const qs = new URLSearchParams();
+      const query = params.q?.trim();
+      const semantic = Boolean(query) && params.searchMode === "semantic";
       if (params.accountId) qs.set("account_id", params.accountId);
       if (params.isRead !== undefined) qs.set("is_read", String(params.isRead));
       if (params.isStarred !== undefined)
         qs.set("is_starred", String(params.isStarred));
       if (params.aiCategory) qs.set("ai_category", params.aiCategory);
       if (params.aiStatus) qs.set("ai_status", params.aiStatus);
-      if (params.q && params.q.trim()) qs.set("q", params.q.trim());
+      if (query) qs.set("q", query);
+      if (semantic) qs.set("search_mode", "semantic");
       if (params.onlyDeleted !== undefined)
         qs.set("only_deleted", String(params.onlyDeleted));
       if (params.includeDeleted !== undefined)
@@ -915,7 +924,7 @@ export function createApiClient(options?: {
       if (params.dateTo) qs.set("date_to", params.dateTo);
       if (params.searchScope && params.searchScope !== "all")
         qs.set("search_scope", params.searchScope);
-      if (params.sortBy && params.sortBy !== "received_at_desc")
+      if (params.sortBy === "received_at_asc" || (semantic && params.sortBy))
         qs.set("sort_by", params.sortBy);
       qs.set("page", String(params.page ?? 1));
       qs.set("page_size", String(params.pageSize ?? 20));

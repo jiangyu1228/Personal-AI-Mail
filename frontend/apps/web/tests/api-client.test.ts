@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { createApiClient, MemorySessionStore } from "../src/lib/api-client.ts";
 import type { EmailAccountItem, SyncRunItem } from "../src/lib/api-client.ts";
+import * as mailFormat from "../src/lib/format.ts";
 import {
   buildHighlightSegments,
   extractReplyAddress,
@@ -514,6 +515,46 @@ test("listMessages forwards the signal while preserving filter and pagination pa
   await assert.rejects(messages, { name: "AbortError" });
 });
 
+test("切换搜索模式和页码时保留查询范围，语义搜索发送所选排序", async () => {
+  const requests: URLSearchParams[] = [];
+  const client = createApiClient({ fetchImpl: async (input) => {
+    requests.push(new URL(String(input)).searchParams);
+    return Response.json({ items: [], total: 0, page: 1, page_size: 20 });
+  } });
+  const q = "someone asked me to join their event";
+  const filters = { q, searchScope: "body" as const, sender: "Alex", hasAttachment: false };
+  await client.listMessages(filters);
+  await client.listMessages({ ...filters, searchMode: "semantic", sortBy: "relevance" });
+  await client.listMessages({ ...filters, searchMode: "semantic", sortBy: "received_at_desc", page: 2 });
+  await client.listMessages({ ...filters, searchMode: "semantic", sortBy: "received_at_asc" });
+  await client.listMessages({ ...filters, searchMode: "keyword", sortBy: "received_at_desc" });
+  await client.listMessages({ ...filters, q: " ", searchMode: "semantic", sortBy: "relevance" });
+  assert.deepEqual(requests.map((params) => [
+    params.get("search_mode"), params.get("sort_by"), params.get("page"), params.get("q"),
+  ]), [
+    [null, null, "1", q],
+    ["semantic", "relevance", "1", q],
+    ["semantic", "received_at_desc", "2", q],
+    ["semantic", "received_at_asc", "1", q],
+    [null, null, "1", q],
+    [null, null, "1", null],
+  ]);
+  for (const params of requests) {
+    assert.equal(params.get("search_scope"), "body");
+    assert.equal(params.get("sender"), "Alex");
+    assert.equal(params.get("has_attachment"), "false");
+  }
+});
+
+test("有查询才按相关度排序，切换模式和移除内容时尊重用户选择的日期顺序", () => {
+  assert.equal(mailFormat.resolveMailSortBy("邀请", "keyword"), "received_at_desc");
+  assert.equal(mailFormat.resolveMailSortBy("邀请", "semantic"), "relevance");
+  assert.equal(mailFormat.resolveMailSortBy("邀请", "semantic", "received_at_desc"), "received_at_desc");
+  assert.equal(mailFormat.resolveMailSortBy("邀请", "semantic", "received_at_asc"), "received_at_asc");
+  assert.equal(mailFormat.resolveMailSortBy("邀请", "keyword", "relevance"), "received_at_desc");
+  assert.equal(mailFormat.resolveMailSortBy("", "semantic", "relevance"), "received_at_desc");
+});
+
 test("getMessageDetail aborts when the selected message changes", async () => {
   const controller = new AbortController();
   const client = createApiClient({
@@ -572,6 +613,18 @@ test("splitSearchTerms and buildHighlightSegments handle regex meta chars and ma
 
   assert.deepEqual(buildHighlightSegments("纯文本内容", []), [
     { text: "纯文本内容", matched: false },
+  ]);
+});
+
+test("语义摘录优先高亮服务端返回的原文词并按字面处理特殊字符", () => {
+  const excerpt = "约我参加 [邀约]+，原文还有邀约和约我。";
+  assert.deepEqual(buildHighlightSegments(excerpt, ["约我"], "[邀约]+"), [
+    { text: "约我参加 ", matched: false },
+    { text: "[邀约]+", matched: true },
+    { text: "，原文还有邀约和约我。", matched: false },
+  ]);
+  assert.deepEqual(buildHighlightSegments("有人邀请", ["邀请"], null), [
+    { text: "有人", matched: false }, { text: "邀请", matched: true },
   ]);
 });
 
