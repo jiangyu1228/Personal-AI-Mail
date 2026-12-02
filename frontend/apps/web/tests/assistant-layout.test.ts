@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { clampAssistantPosition, summarizeAssistantMatches } from "../src/lib/assistant-layout.ts";
+import { clampAssistantPosition, formatAssistantDate, summarizeAssistantMatches } from "../src/lib/assistant-layout.ts";
 
 test("移动浮窗时保留可见边距，截住超出窗口的拖动", () => {
   const viewport = { width: 1280, height: 800 };
@@ -47,4 +47,15 @@ test("摘录分布逐封计数并保留旧列表中缺失的摘录，不夸大�
     { source: "unlabeled", label: "无摘录", count: 2 },
   ]);
   assert.deepEqual(summarizeAssistantMatches([]), []);
+});
+
+test("紧凑时间格式化区分同年与跨年，并安全忽略无效时间", () => {
+  const now = new Date(2026, 11, 2, 10, 0, 0);
+  const sameYear = new Date(2026, 11, 1, 18, 5, 0).toISOString();
+  const prevYear = new Date(2025, 4, 9, 8, 30, 0).toISOString();
+
+  assert.equal(formatAssistantDate(sameYear, now), "12/01 18:05");
+  assert.equal(formatAssistantDate(prevYear, now), "2025/05/09");
+  assert.equal(formatAssistantDate(null, now), "");
+  assert.equal(formatAssistantDate("not-a-date", now), "");
 });

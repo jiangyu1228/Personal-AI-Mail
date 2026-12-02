@@ -29,26 +29,26 @@ export function DictationControl({targetRef, onChange, disabled, compact = false
   const Icon = listening ? Square : Mic;
   const controls = (
     <select aria-label="听写语言" value={language} onChange={event => setLanguage(event.target.value as DictationLanguage)}
-      className={compact ? "h-9 appearance-none rounded-lg bg-transparent pl-7 pr-6 text-foreground outline-offset-2 focus-visible:outline-primary" : undefined}>
+      className={compact ? "h-8 appearance-none rounded-lg bg-transparent pl-7 pr-6 text-foreground outline-offset-2 focus-visible:outline-primary" : undefined}>
       <option className={compact ? "bg-card" : undefined} value="zh-CN">{compact ? "中文" : "中文听写"}</option>
       <option className={compact ? "bg-card" : undefined} value="en-US">{compact ? "English" : "English dictation"}</option>
     </select>
   );
-  return <div className="flex flex-wrap items-center gap-2 text-xs">
+  return <div className="flex flex-wrap items-center gap-1.5 text-xs">
     {compact ? (
       <div className="relative rounded-lg bg-muted/65 text-muted-foreground">
-        <Languages aria-hidden="true" className="pointer-events-none absolute left-2 top-3 size-3.5" />
+        <Languages aria-hidden="true" className="pointer-events-none absolute left-2 top-2.5 size-3.5" />
         {controls}
-        <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-3 size-3.5" />
+        <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-2.5 size-3.5" />
       </div>
     ) : controls}
     <button type="button" disabled={disabled || ["checking", "installing", "stopping"].includes(state.phase)}
       aria-label={compact ? actionLabel : undefined} title={compact ? actionLabel : undefined}
       onClick={() => listening ? session.current?.stop() : downloadable ? void session.current?.install() : void session.current?.start()}
-      className={compact ? `inline-flex h-9 items-center gap-1 rounded-lg px-2 outline-offset-2 hover:bg-muted focus-visible:outline-primary disabled:opacity-50 ${
+      className={compact ? `inline-flex h-8 items-center gap-1 rounded-lg px-2 outline-offset-2 hover:bg-muted focus-visible:outline-primary disabled:opacity-50 ${
         listening ? "bg-accent text-accent-foreground" : "text-muted-foreground hover:text-foreground"
       }` : undefined}>
-      {compact && <Icon className="size-4 shrink-0" aria-hidden="true" />}
+      {compact && <Icon className="size-3.5 shrink-0" aria-hidden="true" />}
       {compact && !listening && !downloadable ? "听写" : actionLabel}
     </button>
     {(listening || state.phase === "checking") && (
