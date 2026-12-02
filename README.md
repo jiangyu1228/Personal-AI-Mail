@@ -1,6 +1,6 @@
 # Personal AI Mail OS
 
-把 QQ 邮箱和 Gmail 放进一个自托管收件箱。你可以一起搜索几个账号的邮件，让 AI 提取摘要和待办，也可以给工资单、验证码等内容设置本地拦截规则。发送邮件或永久删除前，由你确认。
+把 QQ 邮箱和 Gmail 放进一个自托管收件箱。你可以用关键词或本地语义检索跨账号找邮件，通过浮窗邮件助手完成快速查信、中英文设备端听写与快捷拟稿/改稿，让 AI 提取摘要和待办，也可以给工资单、验证码等内容设置本地敏感拦截规则。发信与永久删信前，必须经你人工二次确认。
 
 [快速开始](#快速开始) · [Gmail OAuth 部署](#gmail-oauth-部署) · [开发进度与实测范围](docs/development-progress.md)
 
@@ -44,9 +44,16 @@ flowchart TD
   - 发信（`send_mail`）与永久删信（`delete_mail`）均须经 `approvals` 原子 CAS 状态机（`pending -> approved -> executed / rejected / failed / needs_reconciliation`）并绑定工作区作用域 `idempotency_key` 防重，未经前端人工二次确认绝不触发外发或物理删除。
   - 外部网络结果不明时转入 `needs_reconciliation` 人工核对状态，严禁自动重发；永久删信支持可选远端移入垃圾箱（IMAP 前置探测 `MOVE` / `UIDPLUS`，Gmail API 调用 `messages.trash`），写入 `mail_deletion_tombstones` 墓碑防复活，并在零引用时安全清理本地磁盘文件（附 Outbox 延迟重试队列）。
 
-- **高效检索、批量管理与本地回收站（M4）**
-  - 基于 PostgreSQL `pg_trgm` GIN 索引支持中英文联合检索、多关键词 AND、高级筛选（发件人、附件、日期区间、搜索范围、AI 分类/拦截状态）、`Ctrl+K` 快捷检索与搜索词高亮。
-  - 支持批量已读/未读、星标、本地软删除回收站（不影响远端）与一键恢复。
+- **高效检索、本地语义搜索与本地回收站（M4 / 语义检索）**
+  - **关键词与高级筛选**：基于 PostgreSQL `pg_trgm` GIN 索引支持中英文联合检索、多关键词 AND、高级筛选（发件人、附件、日期区间、搜索范围、AI 分类/拦截状态）、`Ctrl+K` 快捷检索与搜索词高亮。
+  - **本地邮件语义检索**：支持 `search_mode=semantic` 与相关度排序（`sort_by=relevance`），基于本地常见邮件句式与精选同义词词表扩展检索并保留专名、品牌与编号等限定条件；邮件助手无引号查询默认启用语义检索，引号内保留精确关键词查询，高级搜索支持两种模式自由切换并高亮实际命中词（`match_excerpt.matched_term`）。
+  - **批量管理与回收站**：支持批量已读/未读、星标、本地软删除回收站（不影响远端）与一键恢复。
+
+- **浮窗邮件助手、双语听写与快捷拟稿（M7–M9）**
+  - **多形态浮窗与舒展结果布局**：可拖动及键盘移动的圆形悬浮入口，打开后支持桌面自适应浮窗（待命紧凑、有结果自动舒展）、固定侧栏、最大化左右双栏结果视图与移动端底部面板；结果区单层独立滚动，展示命中摘录（`match_excerpt`）、紧凑收件时间/附件数与紧凑型摘录来源分布条（折叠态显示迷你色条预览），切至写信/回复时自动收纳上次结果不干扰编辑。
+  - **中英文设备端听写（M8）**：搜索框、助手指令、拟稿要求与邮件正文均支持中文（`zh-CN`）与英文（`en-US`）设备端识别、按需安装语言包与光标处插入，听写语言与邮件成稿语言相互独立。
+  - **快捷写信、回复与改稿（M9）**：提供 `POST /ai/drafts/compose`，支持自然语言新写、绑定原信回复、指定成稿语言与多轮改稿；严格沿用工作区鉴权、账号 `ai_enabled` 开关与本地敏感拦截，候选稿由用户主动采用并复用既有人工二次确认审批发信流程。
+  - > 当前自动化测试与隔离库/合成邮件验收已覆盖上述能力；手机真机布局、真实浏览器双语录音实测以及真实邮箱/代理联调等剩余验收项详见 [开发进度与实测范围](docs/development-progress.md)。
 
 - **多账户聚合、准实时收信与多用户工作区（M5）**
   - **多账户统一体验**：单工作区绑定多个 QQ / Gmail 账号，支持自定义别名、色标徽章、工作区唯一默认发件账号、写信/回复智能选号与一键全部同步。
@@ -73,8 +80,9 @@ flowchart TD
 ├── docs/
 │   ├── engineering-design-v0.2.md  # 一阶段（M0–M3）基线工程设计
 │   ├── engineering-design-phase2-v0.3.md # 二阶段（M4–M6）架构演进设计
+│   ├── engineering-design-phase3-v0.4.md # 三期（M7–M9）浮窗助手、双语听写与快捷拟稿设计评审稿
 │   ├── architecture-constraints.md # 技术选型、安全红线与工程约束
-│   ├── development-progress.md     # M0–M6 开发进度与验证记录
+│   ├── development-progress.md     # M0–M9 与语义检索开发进度及验证记录
 │   └── engineering-audit-m0-m4-2026-11-27.md # 工程安全与并发审计报告
 ├── backend/
 │   ├── alembic/                    # 数据库迁移脚本（0001–0008）
@@ -84,8 +92,8 @@ flowchart TD
 │   │   ├── accounts/               # QQ/Gmail IMAP 绑定、Google OAuth 回调、别名色标与默认发件设置
 │   │   ├── providers/              # GenericImap/Smtp、QQ/Gmail 协议实现、OAuth2 与 Gmail REST API、凭据信封
 │   │   ├── sync/                   # 倒序分批同步、断点续传、墓碑防复活、historyId 增量与调度器
-│   │   ├── mail/                   # MIME 解析器、pg_trgm 检索、批量操作、统计与附件下载
-│   │   ├── ai/                     # 本地前置拦截（rules/）、OpenAI 兼容客户端（llm/）、提示词与拟稿
+│   │   ├── mail/                   # MIME 解析、pg_trgm 与本地语义检索（lexicon_data/）、批量操作与附件下载
+│   │   ├── ai/                     # 本地前置拦截（rules/）、OpenAI 兼容客户端（llm/）、提示词与快捷拟稿/改稿
 │   │   ├── approvals/              # send_mail / delete_mail CAS 审批机、人工核对与零引用删盘
 │   │   ├── events/                 # 按工作区隔离的 SSE 实时事件流接口
 │   │   ├── models/                 # SQLAlchemy 2.0 业务模型集中定义
@@ -96,7 +104,7 @@ flowchart TD
 │   │   └── main.py                 # FastAPI 应用入口
 │   └── tests/                      # 离线单元测试与集成测试（IMAP/SMTP/OAuth/LLM 全 Mock）
 └── frontend/
-    └── apps/web/                   # Next.js 多账户统一收件箱、账号管理、AI 规则与高危审批 Web 应用
+    └── apps/web/                   # Next.js 多账户收件箱、浮窗邮件助手、双语听写、AI 规则与高危审批 Web 应用
 ```
 
 ## 快速开始
@@ -160,7 +168,7 @@ npm.cmd install
 npm.cmd run dev
 ```
 
-浏览器打开 `http://localhost:3000` 即可登录、绑定 QQ 邮箱或 Gmail（应用专用密码 / Google OAuth 2.0）、触发同步、配置 AI 拦截规则、浏览检索邮件并在人工二次确认后安全发信或永久删信。
+浏览器打开 `http://localhost:3000` 即可登录、绑定 QQ 邮箱或 Gmail（应用专用密码 / Google OAuth 2.0）、触发同步、配置 AI 拦截规则、通过收件箱或右下角浮窗邮件助手进行语义/关键词检索、双语听写与快捷拟稿，并在人工二次确认后安全发信或永久删信。
 
 ### 5. 本地运行测试与构建检查
 
@@ -190,6 +198,7 @@ OAuth 回调的反向代理、网关和 APM 访问日志只记录请求路径及
 
 - 一阶段基线设计（M0–M3）：[`docs/engineering-design-v0.2.md`](docs/engineering-design-v0.2.md)
 - 二阶段演进设计（M4–M6）：[`docs/engineering-design-phase2-v0.3.md`](docs/engineering-design-phase2-v0.3.md)
+- 三期浮窗邮件助手设计评审稿（M7–M9）：[`docs/engineering-design-phase3-v0.4.md`](docs/engineering-design-phase3-v0.4.md)
 - 工程约束与架构规范：[`docs/architecture-constraints.md`](docs/architecture-constraints.md)
 - 开发进度与验证记录：[`docs/development-progress.md`](docs/development-progress.md)
 - M0–M4 工程审计报告：[`docs/engineering-audit-m0-m4-2026-11-27.md`](docs/engineering-audit-m0-m4-2026-11-27.md)
