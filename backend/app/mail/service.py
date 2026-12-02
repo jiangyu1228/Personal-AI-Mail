@@ -3,8 +3,9 @@ import hashlib
 import re
 import uuid
 
-from sqlalchemy import case, exists, func, or_, select, update
+from sqlalchemy import and_, case, exists, func, or_, select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import AppError, NotFoundError
 from app.mail.schemas import (
@@ -17,11 +18,13 @@ from app.mail.schemas import (
     MailMessageDetailOut,
     MailMessageListItemOut,
     MailMessagePageOut,
+    MailSearchMode,
     MailSearchScope,
     MailSortBy,
     MailStatsOut,
     UpdateMailFlagsRequest,
 )
+from app.mail.semantic import semantic_term_groups
 from app.models.ai_approval import AIAnalysis
 from app.models.identity import EmailAccount, utc_now
 from app.models.mail import Attachment, MailFolder, MailMessage
@@ -53,8 +56,10 @@ def _make_match_excerpt(
     ai_summary: str | None,
     scope: MailSearchScope,
     pattern: re.Pattern[str],
+    *,
+    show_matched_term: bool,
 ) -> MailMatchExcerptOut | None:
-    """只在指定字段内截取命中附近的原文；全范围优先正文，其次邮件头，最后 AI 摘要。"""
+    """截取指定字段的命中原文，语义检索额外标出实际命中的措辞。"""
     sources: tuple[tuple[MailMatchSource, str | None], ...] = (
         ("body", message.body_text), ("subject", message.subject),
         ("sender", message.sender), ("ai", ai_summary),
@@ -74,7 +79,11 @@ def _make_match_excerpt(
             excerpt = "…" + excerpt
         if stop < len(text):
             excerpt += "…"
-        return MailMatchExcerptOut(source=source, text=excerpt)
+        return MailMatchExcerptOut(
+            source=source,
+            text=excerpt,
+            matched_term=" ".join(match.group().split()) if show_matched_term else None,
+        )
     return None
 
 
@@ -84,7 +93,8 @@ def _normalize_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
-def _build_term_filter(term: str, search_scope: MailSearchScope):
+def _build_term_filter(term: str, search_scope: MailSearchScope) -> ColumnElement[bool]:
+    """以普通文本匹配指定字段，用户输入与扩展词都不能充当 SQL 通配符。"""
     escaped = _escape_like_pattern(term)
     kw = f"%{escaped}%"
     if search_scope == "subject":
@@ -101,6 +111,27 @@ def _build_term_filter(term: str, search_scope: MailSearchScope):
         MailMessage.body_text.ilike(kw, escape="\\"),
         AIAnalysis.summary.ilike(kw, escape="\\"),
     )
+
+
+def _match_term_groups(groups: list[list[str]], scope: MailSearchScope) -> ColumnElement[bool]:
+    """每个查询概念都要命中，同一概念的不同表达可以匹配该范围内的任一字段。"""
+    return and_(*(
+        or_(*(_build_term_filter(term, scope) for term in group))
+        for group in groups
+    ))
+
+
+def _relevance_score(query: str, groups: list[list[str]], scope: MailSearchScope) -> ColumnElement[int]:
+    """优先完整原词，其次优先主题同义命中；指定字段时只从该字段计算相关度。"""
+    literal = _build_term_filter(query, scope)
+    if scope == "all":
+        return case(
+            (_build_term_filter(query, "subject"), 3),
+            (literal, 2),
+            (_match_term_groups(groups, "subject"), 1),
+            else_=0,
+        )
+    return case((literal, 1), else_=0)
 
 
 def list_mail_messages(
@@ -121,12 +152,13 @@ def list_mail_messages(
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     search_scope: MailSearchScope = "all",
-    sort_by: MailSortBy = "received_at_desc",
+    search_mode: MailSearchMode = "keyword",
+    sort_by: MailSortBy | None = None,
     page: int = 1,
     page_size: int = 20,
     include_match_excerpt: bool = True,
 ) -> MailMessagePageOut:
-    """分页查询同工作区邮件及账号展示信息，可为本页的关键词命中附加摘录。"""
+    """在工作区和结构化筛选内检索、排序和分页；默认保留关键词与时间倒序契约。"""
     safe_page = max(1, page)
     safe_size = max(1, min(page_size, 100))
 
@@ -163,9 +195,18 @@ def list_mail_messages(
         filters.append(MailMessage.received_at >= _normalize_utc(date_from))
     if date_to is not None:
         filters.append(MailMessage.received_at <= _normalize_utc(date_to))
-    terms = _split_search_terms(query or "")
-    for term in terms:
-        filters.append(_build_term_filter(term, search_scope))
+    raw_query = (query or "").strip()
+    if search_mode == "semantic" and raw_query:
+        groups = semantic_term_groups(raw_query) or [[raw_query]]
+        expanded = _match_term_groups(groups, search_scope)
+        if len(groups) == 1 and raw_query in groups[0]:
+            filters.append(expanded)
+        else:
+            filters.append(or_(_build_term_filter(raw_query, search_scope), expanded))
+    else:
+        groups = [[term] for term in _split_search_terms(raw_query)]
+        if groups:
+            filters.append(_match_term_groups(groups, search_scope))
 
     ai_join_cond = (AIAnalysis.message_id == MailMessage.id) & (
         AIAnalysis.workspace_id == workspace_id
@@ -178,10 +219,12 @@ def list_mail_messages(
     total = int(db.scalar(count_stmt) or 0)
 
     order_clauses = (
-        (MailMessage.received_at.asc(), MailMessage.created_at.asc())
+        (MailMessage.received_at.asc(), MailMessage.created_at.asc(), MailMessage.id.asc())
         if sort_by == "received_at_asc"
-        else (MailMessage.received_at.desc(), MailMessage.created_at.desc())
+        else (MailMessage.received_at.desc(), MailMessage.created_at.desc(), MailMessage.id.desc())
     )
+    if groups and (sort_by == "relevance" or (sort_by is None and search_mode == "semantic")):
+        order_clauses = (_relevance_score(raw_query, groups, search_scope).desc(), *order_clauses)
 
     stmt = (
         select(
@@ -221,10 +264,15 @@ def list_mail_messages(
         ).all()
         att_counts = {msg_id: int(cnt or 0) for msg_id, cnt in att_rows}
 
-    excerpt_pattern = (
-        re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
-        if rows and terms and include_match_excerpt else None
-    )
+    excerpt_pattern = None
+    if rows and groups and include_match_excerpt:
+        terms = dict.fromkeys(term for group in groups for term in group)
+        if search_mode == "semantic":
+            terms[raw_query] = None
+        excerpt_pattern = re.compile(
+            "|".join(map(re.escape, sorted(terms, key=len, reverse=True))),
+            re.IGNORECASE,
+        )
     items: list[MailMessageListItemOut] = []
     for msg, ai, account_email, account_display_name, account_color_tag, account_provider in rows:
         ai_summary = ai.summary if ai is not None else None
@@ -242,7 +290,10 @@ def list_mail_messages(
                 sender=msg.sender,
                 snippet=_make_snippet(msg.body_text),
                 match_excerpt=(
-                    _make_match_excerpt(msg, ai_summary, search_scope, excerpt_pattern)
+                    _make_match_excerpt(
+                        msg, ai_summary, search_scope, excerpt_pattern,
+                        show_matched_term=search_mode == "semantic",
+                    )
                     if excerpt_pattern is not None else None
                 ),
                 received_at=msg.received_at,

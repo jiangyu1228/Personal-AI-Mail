@@ -74,6 +74,7 @@ import {
   isViewUnchanged,
   LatestRequestGate,
   pruneSelectedIds,
+  resolveMailSortBy,
   splitSearchTerms,
 } from "@/lib/format";
 
@@ -181,6 +182,7 @@ export default function InboxHomePage() {
   const loadedViewRef = useRef<string | null>(null);
   const lastListRefreshAtRef = useRef(0);
 
+  const currentSortBy = resolveMailSortBy(appliedQuery, advancedFilters.searchMode, advancedFilters.sortBy);
   const currentViewSignature = buildMailViewSignature({
     accountId: selectedAccountId,
     quickFilter,
@@ -191,7 +193,8 @@ export default function InboxHomePage() {
     dateFrom: advancedFilters.dateFrom,
     dateTo: advancedFilters.dateTo,
     searchScope: advancedFilters.searchScope,
-    sortBy: advancedFilters.sortBy,
+    searchMode: advancedFilters.searchMode,
+    sortBy: currentSortBy,
     page,
   });
   const viewSignatureRef = useRef(currentViewSignature);
@@ -255,7 +258,8 @@ export default function InboxHomePage() {
             : advancedFilters.hasAttachment === "yes",
         ...bounds,
         searchScope: advancedFilters.searchScope,
-        sortBy: advancedFilters.sortBy,
+        searchMode: advancedFilters.searchMode,
+        sortBy: currentSortBy,
         page,
         pageSize,
         signal,
@@ -311,6 +315,7 @@ export default function InboxHomePage() {
     aiFilter,
     appliedQuery,
     advancedFilters,
+    currentSortBy,
     page,
   ]);
 
@@ -798,10 +803,22 @@ export default function InboxHomePage() {
     }
   }
 
+  /** 应用收件箱或助手的查询，清除文本时恢复关键词模式并保留其他筛选。 */
+  function applyMailSearch(query: string, filters: AdvancedFilterState) {
+    setSearchInput(query);
+    setAppliedQuery(query);
+    setAdvancedFilters(
+      !query.trim() && filters.searchMode === "semantic"
+        ? { ...filters, searchMode: "keyword" }
+        : filters
+    );
+    setPage(1);
+  }
+
+  /** 提交搜索栏已经校验的查询。 */
   function handleSearchSubmit(e: FormEvent) {
     e.preventDefault();
-    setPage(1);
-    setAppliedQuery(searchInput);
+    applyMailSearch(searchInput.trim(), advancedFilters);
   }
 
   /** 让悬浮窗、收件箱与恢复草稿共享同一编辑器，换信时先处理现有草稿。 */
@@ -845,7 +862,9 @@ export default function InboxHomePage() {
   const failedCount = activeRuns.filter((run) => run.status === "failed").length;
   const savedCount = activeRuns.reduce((sum, run) => sum + (run.progress?.saved ?? 0), 0);
   const isTrashView = quickFilter === "trash";
-  const appliedTerms = splitSearchTerms(appliedQuery);
+  const appliedTerms = advancedFilters.searchMode === "semantic"
+    ? (appliedQuery ? [appliedQuery] : [])
+    : splitSearchTerms(appliedQuery);
   const allOnPageSelected =
     messages.length > 0 && messages.every((m) => selectedIds.includes(m.id));
   const accountStatsMap = new Map(
@@ -1574,6 +1593,7 @@ export default function InboxHomePage() {
                           <HighlightedText
                             text={previewText}
                             terms={appliedTerms}
+                            matchedTerm={msg.match_excerpt?.matched_term}
                           />
                         </p>
                       </button>
@@ -1929,9 +1949,7 @@ export default function InboxHomePage() {
         error={bannerError} total={total} page={page} pages={totalPages}
         selected={!loadingDetail && detail?.id === selectedMessageId ? detail : null}
         hasDraft={hasDraft}
-        onSearch={(query, filters) => {
-          setSearchInput(query); setAppliedQuery(query); setAdvancedFilters(filters); setPage(1);
-        }}
+        onSearch={applyMailSearch}
         onSelect={(message) => void handleSelectMessage(message)}
         onUnselect={() => {
           detailGateRef.current.next(); setDetail(null); setSelectedMessageId(null); setLoadingDetail(false);

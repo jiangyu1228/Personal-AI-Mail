@@ -71,6 +71,15 @@ test("isViewUnchanged and LatestRequestGate.isLatestForView guard ticket and vie
   assert.equal(gate.isLatestForView(ticket2, sigTrash, sigTrash), true);
 });
 
+test("相同词和时间排序切换到语义模式时，关键词视图的迟到响应被丢弃", () => {
+  const params = createViewParams({ appliedQuery: "邀请" });
+  const keyword = buildMailViewSignature(params);
+  const semantic = buildMailViewSignature({ ...params, searchMode: "semantic" });
+  const gate = new LatestRequestGate();
+  assert.equal(buildMailViewSignature({ ...params, searchMode: "keyword" }), keyword);
+  assert.equal(gate.isLatestForView(gate.next(), keyword, semantic), false);
+});
+
 test("pruneSelectedIds retains only selections still visible in latest list", () => {
   assert.deepEqual(pruneSelectedIds([], ["m-1", "m-2"]), []);
   assert.deepEqual(

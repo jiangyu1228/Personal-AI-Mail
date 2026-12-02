@@ -7,8 +7,8 @@ import { DictationControl } from "./dictation-control";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { MailSearchScope, MailSortBy } from "@/lib/api-client";
-import { buildHighlightSegments } from "@/lib/format";
+import type { MailSearchMode, MailSearchScope, MailSortBy } from "@/lib/api-client";
+import { buildHighlightSegments, mailSearchLengthError, resolveMailSortBy } from "@/lib/format";
 
 /**
  * 渲染带安全关键词高亮的文本片段（兼顾浅色与暗夜玻璃主题对比度）。
@@ -16,14 +16,16 @@ import { buildHighlightSegments } from "@/lib/format";
 export function HighlightedText({
   text,
   terms,
+  matchedTerm,
 }: {
   text: string;
   terms: string[];
+  matchedTerm?: string | null;
 }) {
-  if (!text || terms.length === 0) {
+  if (!text || (terms.length === 0 && !matchedTerm)) {
     return <>{text}</>;
   }
-  const segments = buildHighlightSegments(text, terms);
+  const segments = buildHighlightSegments(text, terms, matchedTerm);
   return (
     <>
       {segments.map((seg, idx) =>
@@ -43,36 +45,44 @@ export function HighlightedText({
 }
 
 export interface AdvancedFilterState {
+  searchMode: MailSearchMode;
   searchScope: MailSearchScope;
   sender: string;
   hasAttachment: "any" | "yes" | "no";
   dateFrom: string;
   dateTo: string;
-  sortBy: MailSortBy;
+  sortBy?: MailSortBy;
 }
 
 export const DEFAULT_ADVANCED_FILTERS: AdvancedFilterState = {
+  searchMode: "keyword",
   searchScope: "all",
   sender: "",
   hasAttachment: "any",
   dateFrom: "",
   dateTo: "",
-  sortBy: "received_at_desc",
 };
 
-export function countActiveAdvancedFilters(f: AdvancedFilterState): number {
+/** 统计区别于默认邮件列表的筛选设置。 */
+export function countActiveAdvancedFilters(filters: AdvancedFilterState): number {
   let count = 0;
-  if (f.searchScope !== "all") count += 1;
-  if (f.sender.trim()) count += 1;
-  if (f.hasAttachment !== "any") count += 1;
-  if (f.dateFrom) count += 1;
-  if (f.dateTo) count += 1;
-  if (f.sortBy !== "received_at_desc") count += 1;
+  if (filters.searchMode === "semantic") count += 1;
+  if (filters.searchScope !== "all") count += 1;
+  if (filters.sender.trim()) count += 1;
+  if (filters.hasAttachment !== "any") count += 1;
+  if (filters.dateFrom) count += 1;
+  if (filters.dateTo) count += 1;
+  if (
+    filters.sortBy === "received_at_asc" ||
+    (filters.searchMode === "semantic" && filters.sortBy === "received_at_desc")
+  ) {
+    count += 1;
+  }
   return count;
 }
 
 /**
- * 收件箱高效检索与高级筛选栏：支持 Ctrl+K / `/` 快捷聚焦、多词联合检索与可折叠筛选抽屉。
+ * 收件箱搜索栏提供快捷聚焦、关键词和语义模式，以及可折叠筛选条件。
  */
 export function AdvancedSearchPanel({
   searchInput,
@@ -97,6 +107,10 @@ export function AdvancedSearchPanel({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeFilterCount = countActiveAdvancedFilters(filters);
   const hasAnyActive = Boolean(appliedQuery.trim()) || activeFilterCount > 0;
+  const semanticMode = filters.searchMode === "semantic";
+  const allowRelevance = semanticMode && Boolean(appliedQuery.trim());
+  const sortBy = resolveMailSortBy(appliedQuery, filters.searchMode, filters.sortBy);
+  const queryError = mailSearchLengthError(searchInput);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -127,7 +141,17 @@ export function AdvancedSearchPanel({
 
   return (
     <div className="space-y-2">
-      <form onSubmit={onSubmit} className="flex items-center gap-1.5">
+      <form
+        onSubmit={(event) => {
+          if (queryError) {
+            event.preventDefault();
+            inputRef.current?.focus();
+            return;
+          }
+          onSubmit(event);
+        }}
+        className="flex items-center gap-1.5"
+      >
         <Button
           type="button"
           variant="ghost"
@@ -145,9 +169,11 @@ export function AdvancedSearchPanel({
             ref={inputRef}
             value={searchInput}
             onChange={(e) => onSearchInputChange(e.target.value)}
-            placeholder="多词空格搜索（主题/发件人/正文/AI摘要）…"
+            placeholder={semanticMode ? "描述你要找的邮件…" : "多个关键词用空格分隔…"}
             className="pl-8 pr-14 text-xs"
             aria-label="搜索邮件"
+            aria-invalid={Boolean(queryError)}
+            aria-describedby={queryError ? "mail-search-error" : undefined}
           />
           <kbd className="pointer-events-none absolute right-2 top-2 hidden rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
             Ctrl K
@@ -174,12 +200,21 @@ export function AdvancedSearchPanel({
         </Button>
       </form>
       <DictationControl targetRef={inputRef} value={searchInput} onChange={onSearchInputChange} />
+      {queryError && (
+        <p id="mail-search-error" role="alert" className="text-xs text-destructive">
+          {queryError}
+        </p>
+      )}
 
       {hasAnyActive && (
         <div className="flex flex-wrap items-center justify-between gap-1.5 px-0.5 text-[11px]">
-          <div className="flex flex-wrap items-center gap-1">
-            {appliedQuery.trim() && (
-              <Badge variant="outline">关键词: {appliedQuery.trim()}</Badge>
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            {(appliedQuery.trim() || semanticMode) && (
+              <Badge variant="outline" className="max-w-full">
+                <span className="truncate">
+                  {semanticMode ? "语义搜索" : "关键词"}{appliedQuery && ` · ${appliedQuery}`}
+                </span>
+              </Badge>
             )}
             {filters.searchScope !== "all" && (
               <Badge variant="outline">范围: {filters.searchScope}</Badge>
@@ -213,6 +248,23 @@ export function AdvancedSearchPanel({
         <div className="glass-subcard space-y-2.5 rounded-xl p-3 text-xs">
           <div className="grid grid-cols-2 gap-2">
             <label className="space-y-1">
+              <span className="text-[11px] text-muted-foreground">搜索模式</span>
+              <select
+                value={filters.searchMode}
+                onChange={(e) =>
+                  onFiltersChange({
+                    ...filters,
+                    searchMode: e.target.value as MailSearchMode,
+                  })
+                }
+                className="h-8 w-full rounded-lg border border-input bg-background/70 px-2 text-xs"
+              >
+                <option value="keyword">关键词</option>
+                <option value="semantic">语义搜索</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
               <span className="text-[11px] text-muted-foreground">检索范围</span>
               <select
                 value={filters.searchScope}
@@ -231,11 +283,13 @@ export function AdvancedSearchPanel({
                 <option value="ai">仅 AI 摘要</option>
               </select>
             </label>
+          </div>
 
+          <div className="grid grid-cols-2 gap-2">
             <label className="space-y-1">
               <span className="text-[11px] text-muted-foreground">排序方式</span>
               <select
-                value={filters.sortBy}
+                value={sortBy}
                 onChange={(e) =>
                   onFiltersChange({
                     ...filters,
@@ -244,23 +298,10 @@ export function AdvancedSearchPanel({
                 }
                 className="h-8 w-full rounded-lg border border-input bg-background/70 px-2 text-xs"
               >
+                {allowRelevance && <option value="relevance">相关度</option>}
                 <option value="received_at_desc">时间由近到远</option>
                 <option value="received_at_asc">时间由远到近</option>
               </select>
-            </label>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            <label className="space-y-1">
-              <span className="text-[11px] text-muted-foreground">发件人过滤</span>
-              <Input
-                value={filters.sender}
-                onChange={(e) =>
-                  onFiltersChange({ ...filters, sender: e.target.value })
-                }
-                placeholder="邮箱或姓名片段"
-                className="h-8 text-xs"
-              />
             </label>
 
             <label className="space-y-1">
@@ -281,6 +322,18 @@ export function AdvancedSearchPanel({
               </select>
             </label>
           </div>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] text-muted-foreground">发件人过滤</span>
+            <Input
+              value={filters.sender}
+              onChange={(e) =>
+                onFiltersChange({ ...filters, sender: e.target.value })
+              }
+              placeholder="邮箱或姓名片段"
+              className="h-8 text-xs"
+            />
+          </label>
 
           <div className="grid grid-cols-2 gap-2">
             <label className="space-y-1">

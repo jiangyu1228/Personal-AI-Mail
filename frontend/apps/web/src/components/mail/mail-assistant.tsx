@@ -5,7 +5,7 @@ import { ArrowUp, ArrowUpRight, ChartBar, ChevronDown, ChevronLeft, ChevronRight
 
 import { detectAssistantAction, type AssistantAction } from "@/lib/assistant-actions";
 import { assistantMatchSourceLabels, clampAssistantPosition, summarizeAssistantMatches, type AssistantPosition } from "@/lib/assistant-layout";
-import { parseAssistantSearch, type AssistantSearchResult } from "@/lib/assistant-search";
+import { assistantSearchError, parseAssistantSearch, type AssistantSearchResult } from "@/lib/assistant-search";
 import type { MailMessageDetail, MailMessageListItem } from "@/lib/api-client";
 import { splitSearchTerms } from "@/lib/format";
 import { HighlightedText, type AdvancedFilterState } from "./advanced-search-panel";
@@ -63,9 +63,10 @@ function visiblePosition(target: HTMLElement, position: AssistantPosition) {
 
 /** 将查询状态映射到可移除的条件，同时保留现有收件箱的账号、分类和回收站范围。 */
 function searchChips(query: string, filters: AdvancedFilterState, apply: AssistantProps["onSearch"]) {
-  const terms = splitSearchTerms(query);
+  const semantic = filters.searchMode === "semantic";
+  const terms = semantic ? (query ? [query] : []) : splitSearchTerms(query);
   const chips = terms.map((term, index) => ({
-    label: term,
+    label: semantic ? `语义搜索 · ${term}` : term,
     remove: () => apply(terms.filter((_, position) => position !== index).join(" "), filters),
   }));
   if (filters.sender) chips.push({ label: `发件人 ${filters.sender}`, remove: () => apply(query, { ...filters, sender: "" }) });
@@ -326,11 +327,12 @@ export function MailAssistant(props: AssistantProps) {
       return;
     }
     setPendingChoices(null);
-    if (parsed.query.length > 200 || parsed.query.trim().split(/\s+/).length > 5) {
-      setNotice("请将关键词缩短至 200 个字符、五个词以内。");
+    const validationError = assistantSearchError(parsed);
+    if (validationError) {
+      setNotice(validationError);
       return;
     }
-    const next = { ...filters };
+    const next = { ...filters, searchMode: parsed.searchMode };
     if (parsed.sender !== undefined) next.sender = parsed.sender;
     if (parsed.hasAttachment !== undefined) next.hasAttachment = parsed.hasAttachment ? "yes" : "no";
     if (parsed.dateFrom || parsed.dateTo) {
@@ -366,7 +368,9 @@ export function MailAssistant(props: AssistantProps) {
   );
 
   const chips = searchChips(query, filters, onSearch);
-  const searchTerms = splitSearchTerms(query);
+  const searchTerms = filters.searchMode === "semantic"
+    ? (query ? [query] : [])
+    : splitSearchTerms(query);
   const floating = !maximized && !pinned;
   const movedStyle = floating && windowPosition ? ({
     "--assistant-left": `${windowPosition.left}px`,
@@ -446,7 +450,7 @@ export function MailAssistant(props: AssistantProps) {
           <form className="space-y-2" onSubmit={(event) => { event.preventDefault(); submit(); }}>
             <div className="overflow-hidden rounded-xl border bg-card focus-within:border-primary/60">
               <textarea ref={inputRef} aria-label="邮件助手指令" value={input} maxLength={500} rows={2}
-                placeholder={mode === "search" ? "例如：找 Alex 上周发来的报价邮件" : "输入要求，或使用麦克风口述…"}
+                placeholder={mode === "search" ? "找 Alex 上周发来的报价邮件…" : "输入要求，或使用麦克风口述…"}
                 onChange={(event) => { setInput(event.target.value); setReplacement(null); }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -526,7 +530,7 @@ export function MailAssistant(props: AssistantProps) {
                           </span>
                           <span className="block truncate text-xs text-muted-foreground">{message.sender}</span>
                           {snippet && <span className="line-clamp-2 break-words text-xs text-muted-foreground">
-                            <HighlightedText text={snippet} terms={searchTerms} />
+                            <HighlightedText text={snippet} terms={searchTerms} matchedTerm={excerpt?.matched_term} />
                           </span>}
                         </span>
                         <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
